@@ -1025,12 +1025,9 @@ def _do_index_sync(upload_id: str, filepath: str, filename: str,
 
     # ── 发布段（索引锁串行化；锁只保护发布段，候选期不占锁）──
     sync_emit("embedding", "候选索引完成，正在发布...")
-    lock_fd = facade.acquire_index_lock(filepath)
+    lock_fd, _heartbeat_stop = facade._acquire_index_lock_with_heartbeat(
+        filepath)
     try:
-        # 心跳启动夹在锁获取与 try 之间曾留下窗口：启动失败则 fd 不释放、
-        # .lock 文件残留至 stale TTL，期间该文件所有发布被拒
-        _heartbeat_stop = threading.Event()
-        facade._start_lock_heartbeat(filepath + ".lock", _heartbeat_stop)
         old_row = reg.get_by_path(filepath)
         try:
             _raw_old = (old_row or {}).get("chunk_ids") or "[]"
@@ -1093,8 +1090,10 @@ def _do_index_sync(upload_id: str, filepath: str, filename: str,
                 f"{status_error}")
         raise
     finally:
-        _heartbeat_stop.set()
-        facade.release_index_lock(lock_fd, filepath)
+        try:
+            _heartbeat_stop.set()
+        finally:
+            facade.release_index_lock(lock_fd, filepath)
 
     # 上传后刷新本进程内存检索对象（跨进程刷新由 C 阶段热刷新承担）
     try:

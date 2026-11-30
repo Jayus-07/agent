@@ -76,6 +76,7 @@ def test_facade_symbols_re_exported():
         "sha256_of_file",
         "release_index_lock",
         "_start_lock_heartbeat",
+        "_acquire_index_lock_with_heartbeat",
         "cleanup_stale_upload_artifacts",
         "cleanup_expired_progress_queues",
         "progress_queue_gc_loop",
