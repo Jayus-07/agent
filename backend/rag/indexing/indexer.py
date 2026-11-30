@@ -168,10 +168,16 @@ def _processing_config_snapshot() -> dict[str, Any]:
 
 def _embedding_model_identity(embedding: Any) -> ModelIdentity:
     if embedding is None:
-        return ModelIdentity()
+        return ModelIdentity(role="embedding", engine_type="embedding")
     name = str(getattr(embedding, "model", "") or getattr(embedding, "model_name", "") or "")
     rev = str(getattr(embedding, "model_version", "") or getattr(embedding, "version", "") or "")
-    return ModelIdentity(model_name=name, model_revision=rev)
+    return ModelIdentity(
+        role="embedding",
+        engine_type="embedding",
+        provider=str(getattr(embedding, "provider", "") or "") or None,
+        model_name=name or None,
+        model_revision=rev or None,
+    )
 
 
 def _enforce_prepaid_content_integrity(
@@ -236,6 +242,11 @@ class IncrementalIndexer:
     # F6: 从解析器注册表派生（单一来源）；旧硬编码名单缺 .markdown，
     # 导致磁盘扫描路径与解析能力不一致
     SUPPORTED_EXTS = set(PARSABLE_EXTS)
+
+    @staticmethod
+    def _embedding_model_identity(embedding: Any) -> ModelIdentity:
+        """提供文档级向量入库的身份快照，供 PersistStage 记录血缘。"""
+        return _embedding_model_identity(embedding)
 
     def __init__(
         self,

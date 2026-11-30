@@ -10,6 +10,18 @@ from backend.rag.indexing.processing_lineage_recorder import ProcessingRunRecord
 from backend.shared.processing_context import get_processing_binding
 
 
+def test_incremental_indexer_exposes_embedding_identity_without_embedder():
+    indexer = object.__new__(indexer_module.IncrementalIndexer)
+
+    identity_fn = getattr(indexer, "_embedding_model_identity", None)
+
+    assert callable(identity_fn)
+    assert identity_fn(None) == ModelIdentity(
+        role="embedding",
+        engine_type="embedding",
+    )
+
+
 def test_doc_summary_embedding_is_bound_to_processing_run(monkeypatch):
     run = ProcessingRunContext.create(
         doc_id="doc-test",
@@ -50,6 +62,9 @@ def test_doc_summary_embedding_is_bound_to_processing_run(monkeypatch):
             model_name="bge-m3",
         ),
     )
+    indexer = object.__new__(indexer_module.IncrementalIndexer)
+    identity_fn = getattr(indexer, "_embedding_model_identity", None)
+    assert callable(identity_fn)
 
     chunk_step, chunk_started_at = recorder.begin_stage(
         "embedding",
@@ -76,6 +91,7 @@ def test_doc_summary_embedding_is_bound_to_processing_run(monkeypatch):
         {"doc_id": "doc-test"},
         lineage_recorder=recorder,
         embedding=object(),
+        embedding_model_identity_fn=identity_fn,
     )
 
     assert ids == ["summary-vector"]
