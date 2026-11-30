@@ -59,7 +59,7 @@ def add_doc_level_vector_with_lineage(
         model_id = (
             embedding_model_identity_fn(embedding)
             if embedding_model_identity_fn
-            else ModelIdentity()
+            else ModelIdentity(role="embedding", engine_type="embedding")
         )
         lineage = lineage_recorder.begin_stage(
             "document_summary_embedding",

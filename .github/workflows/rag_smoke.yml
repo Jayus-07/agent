@@ -275,6 +275,8 @@ jobs:
             backend/tests/rag/test_processing_lineage_pg.py::test_chunking_fallback_stats_do_not_signal_production_upgrade_for_test_kb \
             backend/tests/rag/test_processing_lineage_pg.py::test_candidate_run_lookup_is_scoped_and_returns_latest_per_upload \
             backend/tests/rag/test_processing_lineage_pg.py::test_candidate_run_scope_requires_matching_tenant_kb_doc_and_run \
+            backend/tests/rag/test_doc_summary_embedding_lineage.py::test_incremental_indexer_exposes_embedding_identity_without_embedder \
+            backend/tests/rag/test_doc_summary_embedding_lineage.py::test_doc_summary_embedding_is_bound_to_processing_run \
             backend/tests/api/test_rag_processing_lineage_api.py::test_llm_chunking_fallback_stats_route_uses_visible_scope \
             backend/tests/api/test_rag_processing_lineage_api.py::test_unpublished_candidate_run_detail_is_authorized_and_labeled \
             backend/tests/api/test_rag_processing_lineage_api.py::test_unpublished_candidate_run_detail_hides_out_of_scope_candidate \
