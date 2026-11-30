@@ -103,7 +103,8 @@ services:
     environment: *python
     deploy:
       resources:
-        limits: { memory: 768m, cpus: "1" }
+        # 768 MiB 在生产索引任务中多次触发 OOM；按 500 页 PDF 836 MiB 峰值验证留出余量。
+        limits: { memory: 2g, cpus: "1" }
   rag-service:
     <<: *runtime
     cpu_shares: 768

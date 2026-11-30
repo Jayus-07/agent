@@ -16,8 +16,8 @@
 | PgBouncer | 64 | 0.2 | client=200、pool=15+3；应用是否经池化仍取既有开关 |
 | API | 768 | 1.5 | 单 uvicorn 进程 |
 | Agent worker | 768 | 1.0 | 并发 1；真实主图与检查点运行时预留空间 |
-| 索引 worker | 768 | 1.0 | 并发 1；外部 embedding 服务 |
-| RAG 服务 | 512 | 1.0 | 与当前 remote 请求链路一致 |
+| 索引 worker | 2048 | 1.0 | 并发 1；按 500 页 PDF 实测峰值 836 MiB 配置，避免 768 MiB 下 OOM |
+| RAG 服务 | 1280 | 1.0 | D8 实测 18,643 篇文档基线峰值 953 MiB |
 | MCP 服务 | 224 | 0.4 | 工具接入 |
 | 维护 worker | 384 | 0.3 | 并发 1，常驻实测约 280MiB |
 | 报表 worker | 512 | 0.5 | 并发 1；与 Agent worker 调整分配，整机总预算不变 |
@@ -25,12 +25,12 @@
 | 客服 dispatcher | 192 | 0.3 | 单副本；不保留单机多副本冗余 |
 | PostgreSQL 备份 | 96 | 0.2 | 每日基础备份；外部异地备份仍需配置 |
 | 三个 Next.js 前端 | 768 | 各 0.5 | 每个 256MiB、生产 standalone；不在服务器运行 next dev |
-| **常驻服务合计** | **7168** | 共享 4 核 | 包含全部三个前端和备份服务 |
-| **系统预留** | **1024** | — | 合计 8192MiB |
+| **核心服务容器限额合计** | **9216** | 共享 4 核 | 包含全部三个前端和备份服务；这是各容器上限之和，不代表预留内存 |
+| **主机物理内存** | **8192** | — | 单索引 worker 上限为 2 GiB；需结合实际 MemAvailable 监控，避免多个服务同时逼近限额 |
 
-迁移容器 512MiB 是启动期一次性任务，迁移完成后才启动应用 worker。开发业务 mock 额外 128MiB，不在生产启动清单中。Kafka、Ollama、metadata-shadow、外部 MCP 12306 和完整 observability profiles 默认不启动；启用前必须重新核算预算，不能叠加到本档位。
+迁移容器 512MiB 是启动期一次性任务，迁移完成后才启动应用 worker。开发业务 mock 额外 128MiB，不在生产启动清单中。生产 Prometheus 使用独立 Compose 项目，当前容器上限另有 1024MiB；Kafka、Ollama、metadata-shadow、外部 MCP 12306 和完整 observability profiles 默认不启动。容器限额可以超过物理内存，但同时达到限额会触发主机 OOM；启用可选服务或提高并发前，必须按真实负载重新核算。
 
-本机其他操作已启动的12306适配器可保留并受128MiB/0.2CPU约束，归入travel-adapter可选profile；它和业务mock不属于7168MiB生产基线。生产启用适配器时须额外预留128MiB或关闭不使用的前端，不能把可选服务算作零成本。
+本机其他操作已启动的 12306 适配器可保留并受 128MiB/0.2CPU 约束，归入 travel-adapter 可选 profile；它和业务 mock 不属于生产核心服务限额。生产启用适配器时仍需检查实际 MemAvailable，不能把可选服务算作零成本。
 
 API/worker 的每进程数据库池为 min=1/max=2；请求全局闸门为 12。索引任务复用独立队列、Celery prefetch=1、单索引 worker。普通文档索引批间并发为 1；全量向量重建当前固定最多 8 条/批、串行生成，不受 EMBED_BATCH_CONCURRENCY 控制。容器日志轮转为每份 10MiB × 3。
 
