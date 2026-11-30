@@ -1,13 +1,12 @@
 # RAG PDF Worker 隔离测试覆盖（2026-10-18）
 #
-# 背景：生产 4C8G 覆盖层把 rag-index-worker 压到 768m；500 页 PDF 实测
+# 背景：生产 4C8G 覆盖层原把 rag-index-worker 压到 768m；500 页 PDF 实测
 # parse_and_chunk_full 峰值 836.2MB，超出后被 cgroup OOM SIGKILL（Celery
 # 子进程消失、父进程存活、容器 OOMKilled=false），上传没有最终 IndexRun/
-# 终态/Search。
+# 终态/Search。2026-11-30 生产限额按该实测调整为 2g。
 #
-# 本覆盖层只用于隔离测试/本机验证：并发 1 + 2g 上限（覆盖 836MB 峰值与
-# 父进程开销，并留安全余量），不改生产全局档，也不把其他服务的内存预算
-# 挪给 RAG。
+# 本覆盖层仍只用于隔离压力测试/本机验证：并发 1 + 2g 上限与生产索引
+# worker 对齐，覆盖 836MB 峰值、父进程开销并留安全余量；它不改生产配置。
 #
 # 用法（仓库根目录，按 4C8G 本地档叠加）：
 #   docker compose -f docker-compose.yml \
