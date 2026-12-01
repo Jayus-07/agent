@@ -53,6 +53,7 @@ _try_create_lock = lock._try_create_lock
 acquire_index_lock = lock.acquire_index_lock
 release_index_lock = lock.release_index_lock
 _start_lock_heartbeat = lock._start_lock_heartbeat
+_acquire_index_lock_with_heartbeat = lock._acquire_index_lock_with_heartbeat
 _validate_ocr_page_budget = validation._validate_ocr_page_budget
 _pdf_has_text_layer = validation._pdf_has_text_layer
 sha256_of_file = validation.sha256_of_file

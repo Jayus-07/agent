@@ -149,11 +149,32 @@ def _start_lock_heartbeat(lock_path: str, stop_event: threading.Event) -> thread
     return t
 
 
+def _acquire_index_lock_with_heartbeat(
+    filepath: str,
+) -> tuple[int, threading.Event]:
+    """获取索引发布锁并启动心跳，启动失败时释放文件锁。
+
+    先创建停止事件，再获取锁，避免事件分配失败时拿到的文件锁无法释放。
+    """
+    stop_event = threading.Event()
+    lock_fd = facade.acquire_index_lock(filepath)
+    try:
+        facade._start_lock_heartbeat(filepath + ".lock", stop_event)
+    except BaseException:
+        try:
+            stop_event.set()
+        finally:
+            facade.release_index_lock(lock_fd, filepath)
+        raise
+    return lock_fd, stop_event
+
+
 for _fn in [
     _lock_age_seconds,
     _try_create_lock,
     acquire_index_lock,
     release_index_lock,
-    _start_lock_heartbeat
+    _start_lock_heartbeat,
+    _acquire_index_lock_with_heartbeat,
 ]:
     facade.register(_fn.__name__, _fn)

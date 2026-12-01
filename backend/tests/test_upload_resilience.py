@@ -15,6 +15,7 @@ import pytest
 from types import SimpleNamespace
 
 import backend.app.api.routes.rag_upload as ru
+import backend.app.api.routes.rag_upload_subroutes.lock as upload_lock
 from backend.app.api.routes.rag_upload import (
     _pdf_has_text_layer,
     _start_lock_heartbeat,
@@ -128,6 +129,40 @@ class TestLockHeartbeat:
         time.sleep(0.25)  # 心跳应静默退出而非重建锁文件
         stop.set()
         assert not os.path.exists(lock), "心跳不得复活已释放的锁文件"
+
+    def test_event_allocation_failure_does_not_acquire_lock(
+        self, tmp_path, monkeypatch
+    ):
+        """停止事件分配失败时应发生在加锁前，不留下 sidecar 锁文件。"""
+        filepath = str(tmp_path / "event-failure.md")
+
+        def _fail_event_allocation():
+            raise MemoryError("simulated event allocation failure")
+
+        monkeypatch.setattr(upload_lock.threading, "Event", _fail_event_allocation)
+        with pytest.raises(MemoryError, match="simulated event allocation failure"):
+            ru._acquire_index_lock_with_heartbeat(filepath)
+
+        assert not os.path.exists(filepath + ".lock")
+
+    def test_heartbeat_start_failure_releases_acquired_lock(
+        self, tmp_path, monkeypatch
+    ):
+        """心跳线程启动失败时应释放已取得的文件锁，允许后续请求继续。"""
+        filepath = str(tmp_path / "heartbeat-failure.md")
+
+        def _fail_heartbeat_start(*_args):
+            raise RuntimeError("simulated heartbeat startup failure")
+
+        monkeypatch.setattr(ru, "_start_lock_heartbeat", _fail_heartbeat_start)
+        with pytest.raises(
+            RuntimeError, match="simulated heartbeat startup failure"
+        ):
+            ru._acquire_index_lock_with_heartbeat(filepath)
+
+        assert not os.path.exists(filepath + ".lock")
+        lock_fd = ru.acquire_index_lock(filepath)
+        ru.release_index_lock(lock_fd, filepath)
 
 
 # ============ 3. 索引并发闸门 ============
