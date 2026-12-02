@@ -114,3 +114,13 @@ confirm_router.include_router(confirm.router)
 router.include_router(user_messages.router)
 router.include_router(handoff.router)
 router.include_router(conversations.router)
+
+# 管理端 BFF 使用 redirect=manual；无尾斜杠路径需直接命中，
+# 避免 307 被当成空列表。
+router.add_api_route(
+    "",
+    list_conversations,
+    methods=["GET"],
+    response_model=PaginatedConversations,
+    include_in_schema=False,
+)
