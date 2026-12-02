@@ -767,7 +767,9 @@ async def _async_get_conversation(conversation_id: str, run_sync):
             select(CSHandoff.handoff_id).where(
                 CSHandoff.tenant_id == conv.tenant_id,
                 CSHandoff.conversation_id == conv.conversation_id,
-                CSHandoff.handoff_state.in_(("agent_offered", "human_active")),
+                CSHandoff.handoff_state.in_(
+                    ("waiting_human", "agent_offered", "human_active"),
+                ),
             ).order_by(CSHandoff.id.desc()).limit(1)
         )
 
