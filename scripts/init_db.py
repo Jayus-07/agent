@@ -397,6 +397,8 @@ MIGRATION_TARGETS: dict[str, str] = {
     "156_rag_vectors_tsv_gin.sql": "memory",
     # MCP 外部连接 OAuth OBO 委托配置，沿用 114 的 memory 库归属。
     "158_mcp_oauth_on_behalf_of.sql": "memory",
+    # 超时工单摘要任务持久化，确保 LLM 超时或 worker 重启后可以续跑。
+    "159_cs_timeout_ticket_summary_jobs.sql": "memory",
 }
 
 # 数字排序之外需要压到最后执行的（依赖其它迁移先建好的对象）。

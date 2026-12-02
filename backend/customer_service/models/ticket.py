@@ -7,12 +7,17 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     Column,
     DateTime,
+    ForeignKeyConstraint,
     Index,
+    Integer,
     String,
     Text,
+    text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 
 from backend.customer_service.models.conversation import CSBase
 
@@ -69,3 +74,51 @@ class CSTicket(CSBase):
                         nullable=False)
     resolved_at = Column(DateTime(timezone=True), nullable=True)
     closed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class CSTimeoutTicketSummaryJob(CSBase):
+    """超时工单摘要的持久任务；只保存消息引用，不复制客户原文。"""
+
+    __tablename__ = "timeout_ticket_summary_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'completed', 'superseded')",
+            name="ck_cs_timeout_summary_status",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0", name="ck_cs_timeout_summary_attempts",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "ticket_id"],
+            [
+                "customer_service.tickets.tenant_id",
+                "customer_service.tickets.ticket_id",
+            ],
+            ondelete="CASCADE",
+            name="fk_cs_timeout_ticket_summary_jobs_ticket",
+        ),
+        Index(
+            "idx_cs_timeout_summary_pending",
+            "next_attempt_at",
+            "lease_until",
+            postgresql_where=text("status = 'pending'"),
+        ),
+        {"schema": "customer_service"},
+    )
+
+    tenant_id = Column(String(64), primary_key=True)
+    ticket_id = Column(String(64), primary_key=True)
+    conversation_id = Column(String(64), nullable=False)
+    message_ids = Column(JSONB, nullable=False, default=list)
+    fallback_hash = Column(String(64), nullable=False)
+    footer = Column(Text, nullable=True)
+    status = Column(String(16), nullable=False, default="pending")
+    attempt_count = Column(Integer, nullable=False, default=0)
+    next_attempt_at = Column(
+        DateTime(timezone=True), nullable=False, default=_now,
+    )
+    lease_until = Column(DateTime(timezone=True), nullable=True)
+    last_error_code = Column(String(64), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=_now)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
