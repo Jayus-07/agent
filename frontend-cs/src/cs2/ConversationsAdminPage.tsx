@@ -173,7 +173,7 @@ export default function ConversationsAdminPage() {
                 type="button"
                 className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-40"
                 disabled={!handoffId}
-                title={handoffId ? undefined : '仅已派单或人工处理中的会话可重派'}
+                title={handoffId ? undefined : '会话尚未创建人工工单，不能重派'}
                 onClick={() => setReassignOpen(true)}
               >
                 重派

@@ -42,8 +42,8 @@ EVENT_CLAIMED = "conversation.claimed"
 EVENT_REASSIGNED = "conversation.reassigned"
 EVENT_OFFERED = "conversation.offered"
 
-# 可被主管重派解除的状态：已派出但未接单、或已在人工处理中。
-_REASSIGNABLE_STATES = (OFFERED_STATE, ACTIVE_STATE)
+# 可被主管重派的状态：等待接入、已派出但未接单、或已在人工处理中。
+_REASSIGNABLE_STATES = (WAITING_STATE, OFFERED_STATE, ACTIVE_STATE)
 
 
 class OfferNotFound(LookupError):  # noqa: N818 - API contract name

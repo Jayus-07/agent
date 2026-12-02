@@ -405,6 +405,81 @@ async def test_reassign_to_target_issues_directed_offer(scenario: Scenario) -> N
     assert events[1].target_agent_id == "agent-2"
 
 
+async def test_reassign_waiting_handoff_to_target_issues_directed_offer(
+    scenario: Scenario,
+) -> None:
+    from backend.customer_service.models.agent import CSAgent
+
+    scenario.handoff.handoff_state = "waiting_human"
+    scenario.handoff.assigned_agent_id = None
+    scenario.handoff.offered_at = None
+    scenario.handoff.offer_expires_at = None
+    scenario.assignments.clear()
+    scenario.conversation.assigned_agent_id = None
+    scenario.target_agent = CSAgent(
+        enabled=True, available=True, accepting=True, status="online",
+        max_conversations=10,
+    )
+
+    result = await offers.reassign_handoff(
+        scenario.session,
+        tenant_id=TENANT,
+        supervisor_agent_id="sup-1",
+        handoff_id="hd-1",
+        target_agent_id="agent-2",
+        now=NOW,
+    )
+
+    assert result.handoff_state == "agent_offered"
+    assert result.agent_id == "agent-2"
+    assert scenario.handoff.assignment_version == 4
+    assert scenario.handoff.assigned_agent_id == "agent-2"
+    assert scenario.conversation.assigned_agent_id == "agent-2"
+
+    assignments = [
+        obj for obj in scenario.session.added if isinstance(obj, CSAssignment)
+    ]
+    assert len(assignments) == 1
+    assert assignments[0].agent_id == "agent-2"
+    assert assignments[0].assigned_by == "sup-1"
+
+    events = scenario.outbox_events()
+    assert [event.type for event in events] == [
+        "conversation.reassigned",
+        "conversation.offered",
+    ]
+    assert events[1].target_agent_id == "agent-2"
+
+
+async def test_reassign_waiting_handoff_keeps_target_eligibility_checks(
+    scenario: Scenario,
+) -> None:
+    from backend.customer_service.models.agent import CSAgent
+
+    scenario.handoff.handoff_state = "waiting_human"
+    scenario.handoff.assigned_agent_id = None
+    scenario.assignments.clear()
+    scenario.conversation.assigned_agent_id = None
+    scenario.target_agent = CSAgent(
+        enabled=True, available=True, accepting=True, status="offline",
+        max_conversations=10,
+    )
+
+    with pytest.raises(offers.ReassignConflict, match="当前不可接单"):
+        await offers.reassign_handoff(
+            scenario.session,
+            tenant_id=TENANT,
+            supervisor_agent_id="sup-1",
+            handoff_id="hd-1",
+            target_agent_id="agent-2",
+            now=NOW,
+        )
+
+    assert scenario.handoff.handoff_state == "waiting_human"
+    assert scenario.handoff.assignment_version == 3
+    assert not scenario.session.added
+
+
 @pytest.mark.parametrize(("status", "load", "message"), [
     ("offline", 0, "当前不可接单"),
     ("online", 10, "已达到同时接单上限"),
