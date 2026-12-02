@@ -95,6 +95,18 @@ def _make_summary(**overrides):
 
 class TestListConversations:
 
+    def test_list_paths_do_not_redirect(self, client, monkeypatch):
+        """管理端会话列表的两种斜杠形式都应直接返回结果。"""
+        async def fake_list(**kwargs):
+            return cs_admin.PaginatedConversations(items=[], total=0, has_more=False)
+
+        monkeypatch.setattr(cs_admin, "_async_list_conversations", fake_list)
+        for path in ("/cs/conversations", "/cs/conversations/"):
+            resp = client.get(path, follow_redirects=False)
+            assert resp.status_code == 200
+            assert not resp.history
+            assert resp.json()["items"] == []
+
     def test_empty_list(self, client, monkeypatch):
         """No conversations → empty items, total=0, has_more=False."""
         async def fake_list(**kwargs):

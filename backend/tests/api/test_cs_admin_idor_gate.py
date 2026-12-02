@@ -94,9 +94,10 @@ def _stub_traces(monkeypatch):
 class TestViewerMatrix:
     """普通用户（viewer，无客服域角色）。"""
 
-    def test_viewer_list_403(self, client, monkeypatch):
+    @pytest.mark.parametrize("path", ["/cs/conversations", "/cs/conversations/"])
+    def test_viewer_list_403(self, client, monkeypatch, path):
         _patch_identity(monkeypatch, _identity("user-a"))
-        resp = client.get("/cs/conversations?limit=5")
+        resp = client.get(f"{path}?limit=5", follow_redirects=False)
         assert resp.status_code == 403
 
     def test_viewer_global_stats_403(self, client, monkeypatch):
