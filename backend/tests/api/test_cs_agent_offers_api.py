@@ -72,6 +72,12 @@ class _Txn:
 
 
 class _Session:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
     def begin(self) -> _Txn:
         return _Txn()
 
@@ -160,6 +166,7 @@ async def test_reassign_requires_supervisor_role(
     bound_agent, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """普通 agent 角色（且非平台 admin）重派 → 403。"""
+    monkeypatch.setattr(routes, "AsyncSessionLocal", _Session)
     monkeypatch.setattr(
         routes, "resolve_identity", lambda request: _identity(roles=("agent",))
     )

@@ -22,10 +22,10 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-it('对人工处理中的会话重派，展示满载原因并允许重试', async () => {
+it('等待队列中的会话可定向重派，并显示服务端拒绝原因', async () => {
   const conversation = {
     conversation_id: 'test-conversation', user_id: 'test-user',
-    summary: '派单验收', conversation_status: 'open', handling_mode: 'human_active',
+    summary: '派单验收', conversation_status: 'open', handling_mode: 'waiting_human',
     handoff_id: 'test-handoff', messages: [],
   }
   const reassign = vi.fn()
