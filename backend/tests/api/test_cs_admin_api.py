@@ -176,6 +176,69 @@ class TestListConversations:
 
 class TestGetConversation:
 
+    def test_detail_includes_waiting_handoff_for_supervisor_reassign(
+        self, monkeypatch,
+    ):
+        """主管详情要返回排队中 handoff ID，才能定向重派。"""
+        import asyncio
+        from types import SimpleNamespace
+
+        from backend.app.api.routes.cs_admin_subroutes.conversations import (
+            _async_get_conversation,
+        )
+
+        now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        conv = SimpleNamespace(
+            conversation_id="conv-waiting",
+            user_id="user-1",
+            tenant_id="default",
+            conversation_status="open",
+            handling_mode="waiting_human",
+            priority="normal",
+            channel="web",
+            summary="派单验收",
+            context_summary=None,
+            trace_count=0,
+            last_trace_id=None,
+            created_at=now,
+            last_activity_at=now,
+        )
+
+        class _Result:
+            def scalar_one_or_none(self):
+                return conv
+
+            def scalars(self):
+                return self
+
+            def all(self):
+                return []
+
+        class _DB:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def execute(self, _query):
+                return _Result()
+
+            async def scalar(self, query):
+                sql = str(query.compile(compile_kwargs={"literal_binds": True}))
+                return "handoff-waiting" if "waiting_human" in sql else None
+
+        monkeypatch.setattr(
+            "backend.memory.database.AsyncSessionLocal", lambda: _DB(),
+        )
+
+        detail = asyncio.run(
+            _async_get_conversation("conv-waiting", run_sync=None)
+        )
+
+        assert detail is not None
+        assert detail.handoff_id == "handoff-waiting"
+
     def test_returns_detail(self, client, monkeypatch):
         """Existing conversation → 200 with messages（admin 免归属限制）。"""
         monkeypatch.setattr(
