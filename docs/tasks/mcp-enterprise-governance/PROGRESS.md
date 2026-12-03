@@ -1109,4 +1109,6 @@
 
 - PR #610 已关联到当前任务，首轮检查发现密钥扫描和管理端依赖审计失败。密钥扫描的 8 个命中都来自新增契约测试中的哨兵文本，不是真实凭据；将哨兵改为明显示例值后，相关测试 `15 passed`，本机全仓工作树扫描 `0` 命中，未放宽扫描器规则。
 - 管理端依赖门禁确认 `next@15.5.28` 与 `ws@8.22.0` 落在受影响范围内。将 Next.js 固定版本更新到 `15.5.29`，锁文件中的 `ws` 更新到 `8.23.1`；使用 CI 同一官方 npm registry 执行 high 级别审计，结果 `0 vulnerabilities`。修复版本依据：[Next.js GHSA-7qx7-33qx-rqx2](https://github.com/advisories/GHSA-7qx7-33qx-rqx2)、[ws GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)。
-- 契约测试、全仓工作树敏感信息扫描和 npm 审计均为本地实测通过；修复提交尚待推送并由 PR CI 复验。容器重建、正式安全扫描及生产真实 IdP、Gate 13、峰值容量和回滚验收仍未完成，生产环境未修改。
+- 提交 `7def85b` 已推送到 PR #610。复验中 `scan`、`frontend-admin-security`、`SQL & Planner Smoke Gate`、`contract-check`、`static-structure` 和 Evaluation V2 free contract checks 通过；两个前端安装 job 因锁文件缺少 CI 环境需要的可选包记录而失败。
+- 首次锁文件由本机 npm 11 生成，遗漏 Tailwind WASI bundle 中的 `@emnapi/core@1.11.3` 与 `@emnapi/wasi-threads@1.2.3`。改用 CI 同版本 npm `10.9.9` 对齐锁文件，并补齐这两个 bundle 版本；`npm ci --dry-run --include=optional --os=linux --cpu=x64` 通过，官方 registry 的 high 级别审计为 `0 vulnerabilities`。此修复尚未提交/推送，等待 PR CI 复验。
+- 容器重建、正式安全扫描及生产真实 IdP、Gate 13、峰值容量和回滚验收仍未完成，生产环境未修改。
