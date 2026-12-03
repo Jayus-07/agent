@@ -1,0 +1,25 @@
+# Progress: Tier 15 RAG Pipeline 模块化解耦重构 (pipeline.py)
+
+- [x] 独立 Git 工作树 `agent-rag-pipeline` 创建完成（分支 `refactor/rag-pipeline-modular` @ `d947438`）
+- [x] 与远端最新 `main`（`1aa3693`）同步对齐，零冲突合并
+- [x] 配置环境与测试隔离准备（UTF-8 `.env` 注释 `GATEWAY_TRUST_SECRET`）
+- [x] 存量测试基线确认及全仓 monkeypatch 引用排查
+- [x] Pipeline 阶段与专职子模块拆解（`backend/rag/pipeline_modules/`）：
+  - `models.py`: AskOutcome 数据模型与 PipelineNotReadyError 异常
+  - `compat.py`: 存量测试模块级符号与 monkeypatch 穿透适配器（`get_pipeline_attr`）
+  - `singleton.py`: 线程安全单例控制、失败退避自愈与异步非阻塞状态查询
+  - `store_builder.py`: 存储准备、全量/增量向量库初始化、Registry 快照恢复与检索器装配
+  - `index_manager.py`: 旧版 BM25 索引管理、热代次切换刷新、人名倒排与一致性审计
+  - `qa_orchestrator.py`: 问答生命周期编排、多知识库/主体路由过滤、首轮问答缓存与元数据快照
+  - `retrieval_service.py`: 文档级/知识级授权检索服务（双腿召回与审核可见性收口）
+  - `__init__.py`: 专职子包统一聚合导出
+- [x] 门面瘦身与 100% 契约重导出：
+  - `backend/rag/pipeline.py` 从 1873 行压缩至 363 行（消减 80.6%）；
+  - 保留并重导出全部公开/内部常量、方法、异常与状态变量，实现全链路动态 mock 穿透兼容；
+- [x] 架构守卫测试编写与 CI 清单更新：
+  - `backend/tests/rag/test_rag_pipeline_modular_architecture.py`（4 项守卫测试全部通过）；
+  - 接入 `.github/workflows/rag_smoke.yml` 定向回归清单；
+- [x] 本地全量回归验证：
+  - 13 个核心测试套件共 131 项用例全部通过（`131 passed in 250.96s`）；
+  - `ruff check` 静态规范检查 100% 通过（All checks passed）；
+- [ ] PR 提交、CI 门禁与合并收尾
