@@ -536,11 +536,14 @@ class DashScopeReranker(BaseDocumentCompressor):
                 metrics["provider_call_started"] = True
                 provider_started = time.monotonic()
                 is_local = any(h in self._endpoint for h in ("127.0.0.1", "localhost", "host.docker.internal"))
-                resp = requests.post(
-                    self._endpoint, json=payload, headers=self._headers,
-                    timeout=self.timeout if timeout is None else timeout,
-                    proxies={"http": None, "https": None} if is_local else None,
-                )
+                post_kwargs: dict[str, Any] = {
+                    "json": payload,
+                    "headers": self._headers,
+                    "timeout": self.timeout if timeout is None else timeout,
+                }
+                if is_local:
+                    post_kwargs["proxies"] = {"http": None, "https": None}
+                resp = requests.post(self._endpoint, **post_kwargs)
                 provider_elapsed = (time.monotonic() - provider_started) * 1000
                 metrics["provider_call_ms"] = round(provider_elapsed, 1)
                 metrics["provider_response_ms"] = round(provider_elapsed, 1)
