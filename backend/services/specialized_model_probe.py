@@ -81,9 +81,11 @@ async def probe_specialized(
             elapsed_ms=0,
         )
     try:
+        private_scope = (network_scope or "public").strip().lower() == "private"
         assert_url_allowed(
             base_url,
-            allow_private=(network_scope or "public").lower() == "private",
+            allow_private=private_scope,
+            allow_local_model_endpoint=private_scope,
         )
         protocol_adapter = get_adapter(adapter)
         request = protocol_adapter.build_probe_request(

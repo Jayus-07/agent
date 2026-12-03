@@ -103,3 +103,38 @@ def test_probe_returns_elapsed_time_and_provider_error(monkeypatch) -> None:
     assert result.elapsed_ms >= 0
     assert "InvalidApiKey" in result.detail
     assert "sk-test-placeholder" not in result.detail
+
+
+def test_probe_allows_documented_local_endpoint_only_for_private_scope(monkeypatch) -> None:
+    fake_client = _Client()
+    monkeypatch.setattr(
+        "backend.services.specialized_model_probe.httpx.AsyncClient",
+        lambda **kwargs: fake_client,
+    )
+
+    public_result = asyncio.run(
+        probe_specialized(
+            role="embedding",
+            adapter="dashscope_embedding",
+            base_url="http://127.0.0.1:8088/v1",
+            api_key="local-test-key",
+            model_name="bge-m3",
+            network_scope="public",
+        )
+    )
+    assert public_result.ok is False
+    assert public_result.summary == "地址被安全策略拦截"
+    assert fake_client.last_request is None
+
+    private_result = asyncio.run(
+        probe_specialized(
+            role="embedding",
+            adapter="dashscope_embedding",
+            base_url="http://127.0.0.1:8088/v1",
+            api_key="local-test-key",
+            model_name="bge-m3",
+            network_scope="private",
+        )
+    )
+    assert private_result.ok is True
+    assert fake_client.last_request["url"] == "http://127.0.0.1:8088/v1/embeddings"

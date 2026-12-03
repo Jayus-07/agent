@@ -1122,3 +1122,10 @@
 - 正式 Codex Security 差异扫描再次未能启动：扫描工具返回 `Review changes requires a non-bare Git worktree with a resolvable HEAD.`；本机已核实目标是非裸 Git 工作树且 HEAD `f4fe707` 可解析。工具未返回 scan ID 或报告，因此安全扫描仍为 `UNVERIFIED`，没有伪造替代报告。
 - `85389df` 已推送到 PR #610。隔离 CI 复验通过：RAG Smoke 预检 `5m25s`（含定向回归及真实 Celery Worker MCP 会话撤销 E2E）、SQL/Planner、前端安全/功能、管理端构建、Evaluation V2 契约、静态结构、密钥扫描与合同检查均通过；PR 同仓不运行的 8 条付费真实 API 评测按规则跳过。
 - PR 保持打开且未合并。生产分域、真实 IdP/OBO 用户租户 canary、Gate 13、峰值容量和回滚仍需各自在获批目标环境验收；生产未修改。
+
+### 修复自动评审发现的本机专项模型地址误拦（2026-12-04）
+
+- PR #610 的自动评审指出：显式选择 `network_scope=private` 后，通用 URL 守卫仍会拒绝仓库文档约定的 `http://127.0.0.1:8088`，使本机 Embedding/Rerank Provider 无法通过探测和保存。
+- 增加仅供专项模型探测使用的显式例外；必须同时是私网范围，且目标精确为明文 HTTP `127.0.0.1:8088`。其他 loopback、其他端口、MCP 出站和固定目标传输仍按原规则拒绝。补充 URL 守卫与专项探测回归用例。
+- 本机定向验证：`backend/tests/test_url_guard.py` 与 `backend/tests/services/test_specialized_model_probe.py` 共 `40 passed`；四个变更 Python 文件 `py_compile` 和聚焦 Ruff 检查通过，`git diff --check` 通过。PR 当前 HEAD `d9e0405` 的既有必需检查已通过；本次修复推送后需由 PR CI 在隔离服务中复验。
+- 验证边界：本机 pytest 的全局会话收尾钩子会执行 `cleanup_residue()`，该钩子调用 `task_service.ensure_schema()`；本次日志确认它对本机配置的共享 PostgreSQL `localhost:5433/agent_memory` 执行了任务表幂等 schema ensure。没有出现残留清理计数输出，表示未报告测试残留行的删除或更新。发现该行为后不再本机重跑这组 pytest，后续验证交给隔离 CI；没有连接生产或启动/重建容器。

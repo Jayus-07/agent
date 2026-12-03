@@ -70,6 +70,31 @@ class TestAssertUrl:
         ):
             assert assert_url_allowed(url, allow_private=True) == url
 
+    def test_local_model_loopback_requires_private_scope_and_exact_endpoint(self):
+        url = "http://127.0.0.1:8088/v1"
+        with pytest.raises(UrlBlockedError):
+            assert_url_allowed(url)
+        with pytest.raises(UrlBlockedError):
+            assert_url_allowed(url, allow_private=True)
+        assert assert_url_allowed(
+            url,
+            allow_private=True,
+            allow_local_model_endpoint=True,
+        ) == url
+
+        for blocked_url in (
+            "http://127.0.0.1:8089/v1",
+            "http://127.0.0.2:8088/v1",
+            "https://127.0.0.1:8088/v1",
+            "http://localhost:8088/v1",
+        ):
+            with pytest.raises(UrlBlockedError):
+                assert_url_allowed(
+                    blocked_url,
+                    allow_private=True,
+                    allow_local_model_endpoint=True,
+                )
+
     def test_explicit_private_scope_still_blocks_special_addresses(self):
         for url in (
             "http://127.0.0.1/",

@@ -25,7 +25,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import socket
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 from backend.shared.logger import logger
 
@@ -110,6 +110,23 @@ def _is_forbidden_ip(ip: ipaddress._BaseAddress) -> bool:
 # 它是「取实例凭据」的入口，泄露后果与「访问内网 LLM」完全不成比例，
 # 故即便调用方显式放行私网也**永远拦截** —— 自建 LLM 服务不可能部署在这里。
 _METADATA_IPS = frozenset({"169.254.169.254", "fd00:ec2::254"})
+_LOCAL_MODEL_HOST = "127.0.0.1"
+_LOCAL_MODEL_PORT = 8088
+
+
+def _is_local_model_endpoint(parsed: ParseResult) -> bool:
+    """只识别文档约定的本机 embedding/rerank 服务地址。"""
+    if (
+        parsed.scheme.lower() != "http"
+        or parsed.hostname != _LOCAL_MODEL_HOST
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return False
+    try:
+        return parsed.port == _LOCAL_MODEL_PORT
+    except ValueError:
+        return False
 
 
 def _blocked_reason(ip: ipaddress._BaseAddress, *, allow_private: bool) -> str | None:
@@ -177,6 +194,7 @@ def _check_resolved_ips(
 
 def assert_url_allowed(
     url: str, *, allow_private: bool = False, allow_trusted_hosts: bool = True,
+    allow_local_model_endpoint: bool = False,
 ) -> str:
     """校验 URL 是否允许出站抓取。通过则原样返回，否则抛 UrlBlockedError。
 
@@ -201,6 +219,9 @@ def assert_url_allowed(
       - ⚠️ 调用方必须让本参数来自一个**显式、可审计的选择**（DB 的
         `network_scope='private'`），**绝不可**写成「解析出来是私网就自动放行」——
         那会让「公网域名解析到内网 IP」的 DNS rebinding 直接绕过防护
+      - 本机专项模型探测可以额外设置 `allow_local_model_endpoint=True`；只有同时
+        显式选择私网范围且目标精确为 `http://127.0.0.1:8088` 时才放行。其他
+        loopback、MCP 出站和固定目标传输仍按原规则拦截
     """
     if not url or not isinstance(url, str):
         raise UrlBlockedError("URL 为空或类型非法")
@@ -223,6 +244,13 @@ def assert_url_allowed(
     host = parsed.hostname
     if not host:
         raise UrlBlockedError("URL 缺少 host")
+
+    if (
+        allow_private
+        and allow_local_model_endpoint
+        and _is_local_model_endpoint(parsed)
+    ):
+        return url
 
     # 可信域名后缀跳过 IP 段检查（scheme 白名单仍然生效）
     if allow_trusted_hosts and _is_trusted_host(host):
