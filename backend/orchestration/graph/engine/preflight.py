@@ -334,6 +334,7 @@ class PreflightResult:
         merged_q: Any | None = None,
         ctx: dict | None = None,
         streamed: list[bool] | None = None,
+        tool_confirmation_id: str = "",
     ) -> None:
         self.short_circuit = short_circuit
         self.events = events or []
@@ -348,6 +349,8 @@ class PreflightResult:
         self.merged_q = merged_q
         self.ctx = ctx or {}
         self.streamed = streamed or [False]
+        # 仅供当前在线图执行器使用，不能进入 initial_state/checkpoint。
+        self.tool_confirmation_id = tool_confirmation_id or ""
 
 
 def run_preflight(
@@ -376,6 +379,7 @@ def run_preflight(
     import queue
     from backend.config.llm import ENABLE_TOKEN_STREAMING
     from backend.core.product_context import namespace_session_id, product_by_id
+    from backend.core.request_context import get_tool_confirmation_id
     from backend.orchestration.request_context import RequestContext, put_context
     from backend.core.tool_runtime.deadline import RequestDeadline
     from backend.observability.tracer import SpanKind, trace_collector
@@ -494,6 +498,19 @@ def run_preflight(
 
     # 5. 启动 Trace 与预算先行绑定
     trace = trace_collector.start(question, product_session_id, workflow_name="agent")
+    try:
+        from backend.security.delegated_token_context import (
+            register_subject_token_for_trace,
+        )
+
+        registered = register_subject_token_for_trace(
+            trace.id, user_id=str(user_id or ""),
+            tenant_id=str(tenant_id or "default"),
+        )
+        if not registered:
+            logger.debug("[MCP-OBO] 当前请求没有可登记的用户委托令牌")
+    except Exception:
+        logger.debug("[MCP-OBO] 用户委托令牌登记失败", exc_info=True)
     trace.metadata["entry_timing"] = {
         **entry_stages,
         "before_trace_ms": round((time.perf_counter() - entry_started) * 1000, 1),
@@ -638,10 +655,12 @@ def run_preflight(
     for _early in drain_pending_events(scope=context_event_scope):
         merged_q.put(("evt", {"event": "context", "data": _early}))
 
+    tool_confirmation_id = get_tool_confirmation_id()
     request_ctx = RequestContext(
         session_id=product_session_id, user_id=user_id, kb_id=kb_id,
         tenant_id=tenant_id, domain_hint=domain_hint,
         idempotency_key=idempotency_key,
+        tool_confirmation_ref=uuid.uuid4().hex if tool_confirmation_id else "",
         department=department, permissions=permissions,
         roles=tuple(roles),
         data_scope=widest_data_scope(tuple(roles)) or "",
@@ -699,4 +718,5 @@ def run_preflight(
         merged_q=merged_q,
         ctx=ctx,
         streamed=streamed,
+        tool_confirmation_id=tool_confirmation_id,
     )

@@ -37,6 +37,7 @@ class McpConnectionRuntime:
     network_scope: str
     secret_cipher: str = ""  # '' = 无凭据；密文仅在调用点解密，不进日志
     transport: str = "streamable_http"  # streamable_http | http_api
+    auth_config: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,15 @@ class McpRegistrySnapshot:
     def signature(self) -> str:
         payload = (
             sorted(self.tools.keys()),
-            sorted(self.connections.keys()),
+            tuple(sorted(
+                (
+                    key, value.base_url, value.auth_type, value.network_scope,
+                    value.transport,
+                    hashlib.sha256(value.secret_cipher.encode()).hexdigest()[:16],
+                    json.dumps(value.auth_config, sort_keys=True, default=str),
+                )
+                for key, value in self.connections.items()
+            )),
             sorted(self.grants),
             self.errors,
             tuple(sorted(self.capability_decls.keys())),
@@ -88,7 +97,7 @@ class McpRegistrySnapshot:
 
 
 _SELECT_CONNECTIONS = """
-SELECT c.id, c.base_url, c.auth_type, c.network_scope, c.transport,
+SELECT c.id, c.base_url, c.auth_type, c.auth_config, c.network_scope, c.transport,
        c.tenant_id, k.secret_cipher
 FROM ai.mcp_connections c
 LEFT JOIN ai.mcp_connection_credentials k ON k.connection_id = c.id
@@ -202,8 +211,8 @@ async def load_snapshot() -> McpRegistrySnapshot:
     global _last_rows
     from sqlalchemy import text
 
-    from backend.memory.database import get_session
     from backend.infra.mcp_registry import specs as spec_lib
+    from backend.memory.database import get_session
 
     try:
         async for session in get_session():
@@ -235,6 +244,7 @@ async def load_snapshot() -> McpRegistrySnapshot:
             network_scope=str(row["network_scope"] or "public"),
             secret_cipher=str(row["secret_cipher"] or ""),
             transport=str(row["transport"] or "streamable_http"),
+            auth_config=dict(row.get("auth_config") or {}),
         )
 
     tools: dict[str, McpToolRuntime] = {}
@@ -441,13 +451,68 @@ def dynamic_capabilities() -> list[str]:
     return sorted(snapshot().tools.keys())
 
 
-def resolve_headers(capability: str) -> dict[str, str] | None:
+def resolve_headers(
+    capability: str,
+    *,
+    user_id: str = "",
+    tenant_id: str = "",
+) -> dict[str, str] | None:
     """调用点解密连接凭据 → HTTP 头。解密失败显式抛错（绝不静默无凭据调用）。"""
     runtime = get_runtime(capability)
     if runtime is None:
         return None
     conn = snapshot().connections.get(runtime.connection_id)
-    if conn is None or conn.auth_type != "static_bearer" or not conn.secret_cipher:
+    if conn is None:
+        return None
+    if conn.auth_type == "oauth_on_behalf_of":
+        from backend.infra.mcp_registry.oauth import (
+            McpOAuthExchangeError,
+            exchange_on_behalf_of,
+        )
+        from backend.observability.tracer import current_trace_context
+        from backend.security.delegated_token_context import (
+            active_local_access_token_claims,
+            get_current_subject_token,
+            get_subject_token_for_trace,
+        )
+
+        if not user_id or not tenant_id:
+            from backend.core.request_context import (
+                get_tool_tenant_id,
+                get_tool_user_id,
+            )
+
+            user_id = user_id or get_tool_user_id()
+            tenant_id = tenant_id or get_tool_tenant_id()
+        trace_id, _session_id = current_trace_context()
+        subject_token = get_subject_token_for_trace(
+            trace_id, user_id=user_id, tenant_id=tenant_id,
+        ) or get_current_subject_token(user_id=user_id, tenant_id=tenant_id)
+        if not subject_token:
+            raise McpOAuthExchangeError("oauth_delegation_context_missing")
+        if active_local_access_token_claims(
+            subject_token, user_id=user_id, tenant_id=tenant_id,
+        ) is None:
+            raise McpOAuthExchangeError("oauth_delegation_context_inactive")
+        if not conn.secret_cipher:
+            raise McpOAuthExchangeError("oauth_client_secret_missing")
+        from backend.shared.crypto import SecretCryptoError, decrypt_secret
+
+        try:
+            client_secret = decrypt_secret(conn.secret_cipher)
+        except SecretCryptoError:
+            raise McpOAuthExchangeError("oauth_client_secret_unavailable") from None
+        config = conn.auth_config or {}
+        return exchange_on_behalf_of(
+            token_url=str(config.get("token_url") or ""),
+            client_id=str(config.get("client_id") or ""),
+            client_secret=client_secret,
+            audience=str(config.get("audience") or ""),
+            scope=str(config.get("scope") or ""),
+            subject_token=subject_token,
+            network_scope=conn.network_scope,
+        )
+    if conn.auth_type != "static_bearer" or not conn.secret_cipher:
         return None
     from backend.shared.crypto import SecretCryptoError, decrypt_secret
 

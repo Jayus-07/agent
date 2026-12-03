@@ -7,8 +7,10 @@ tool 层改参数（如 kb_id 增加枚举）→ MCP tools/list 自动同步。
 from typing import Any
 
 
-def _json_type(pyl_type: str) -> str:
+def _json_type(pyl_type: Any) -> str:
     """JSON Schema 类型映射（pydantic v2 → JSON Schema 基本类型）。"""
+    if isinstance(pyl_type, list):
+        pyl_type = next((item for item in pyl_type if item != "null"), "string")
     return {
         "string": "string",
         "integer": "integer",
@@ -16,6 +18,7 @@ def _json_type(pyl_type: str) -> str:
         "boolean": "boolean",
         "array": "array",
         "object": "object",
+        "null": "null",
     }.get(pyl_type, "string")
 
 
@@ -32,20 +35,30 @@ def langchain_tool_to_mcp_meta(
         description: 覆写描述（MCP 面向外部 client，可与面向 Planner 的描述不同）
     """
     parameters: dict[str, Any] = {}
+    schema = (
+        tool.args_schema.model_json_schema()
+        if tool.args_schema is not None else {}
+    )
+    input_schema: dict[str, Any] = dict(schema) if schema else {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    }
     if tool.args_schema is not None:
-        schema = tool.args_schema.model_json_schema()
         required = set(schema.get("required", []))
         for pname, prop in schema.get("properties", {}).items():
-            entry: dict[str, Any] = {
-                "type": _json_type(prop.get("type", "string")),
-                "required": pname in required,
-                "description": prop.get("description", ""),
-            }
-            if "default" in prop:
-                entry["default"] = prop["default"]
+            # 完整保留枚举、范围、正则和嵌套项等 Schema 约束；旧式
+            # `required` 标志只作为 manager.discover() 的兼容字段。
+            entry: dict[str, Any] = dict(prop)
+            if "type" in prop:
+                entry["type"] = _json_type(prop["type"])
+            entry["required"] = pname in required
+            entry["description"] = prop.get("description", "")
             parameters[pname] = entry
     return {
         "name": name or tool.name,
         "description": (description or (tool.description or "")).strip(),
         "parameters": parameters,
+        "input_schema": input_schema,
     }

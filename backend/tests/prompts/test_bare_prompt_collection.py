@@ -119,9 +119,12 @@ def capture_render_sync(monkeypatch):
 class TestRegistryFirst:
     def test_tool_selector_uses_registry(self, capture_render_sync):
         from backend.orchestration.graph import tool_selector
+        from backend.security.mcp_prompt_policy import (
+            append_mcp_untrusted_data_policy,
+        )
 
         assert tool_selector._selector_system_prompt() == (
-            "SENTINEL::router.tool_selector"
+            append_mcp_untrusted_data_policy("SENTINEL::router.tool_selector")
         )
         assert capture_render_sync == ["router.tool_selector"]
 
@@ -185,9 +188,14 @@ class TestDegradedFallback:
 
     def test_tool_selector_falls_back_to_constant(self, monkeypatch):
         from backend.orchestration.graph import tool_selector
+        from backend.security.mcp_prompt_policy import (
+            append_mcp_untrusted_data_policy,
+        )
 
         self._broken_render_sync(monkeypatch)
-        assert tool_selector._selector_system_prompt() == tool_selector._SYSTEM_PROMPT
+        assert tool_selector._selector_system_prompt() == (
+            append_mcp_untrusted_data_policy(tool_selector._SYSTEM_PROMPT)
+        )
 
     def test_general_chat_falls_back_to_constant(self, monkeypatch):
         from backend.orchestration.graph import general_chat_node

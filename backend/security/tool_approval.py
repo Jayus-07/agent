@@ -20,7 +20,7 @@ consume 按 user_id 过滤双重绑定，防止审批单被其他用户以相同
 旧单 TTL 短，影响有限）。
 
 存储: PostgreSQL ai.tool_approval_requests（agent_business 库）。
-连接失败降级进程内存存储（单进程审批可用；多 worker 部署需修复 DB）。
+通用列表查询仍可降级到进程内存；任何用户确认或管理员审批的写操作门在持久库不可用时拒绝，不以内存记录授权副作用。
 """
 import hashlib
 import json
@@ -36,6 +36,12 @@ STATUS_PENDING = "pending"
 STATUS_APPROVED = "approved"
 STATUS_REJECTED = "rejected"
 STATUS_EXECUTED = "executed"
+KIND_ADMIN_APPROVAL = "admin_approval"
+KIND_USER_CONFIRMATION = "user_confirmation"
+
+
+class ApprovalStorageUnavailableError(RuntimeError):
+    """持久审批/确认存储不可用；高风险操作必须 fail-closed。"""
 
 
 # =====================================================
@@ -50,28 +56,51 @@ class _MemoryApprovalStore:
         self._records: dict[str, dict] = {}
 
     def create(self, tool_name: str, action: str, fingerprint: str,
-               detail: dict, user_id: str, tenant_id: str = "default") -> dict:
-        rid = str(uuid.uuid4())
+               detail: dict, user_id: str, tenant_id: str = "default", *,
+               kind: str = KIND_ADMIN_APPROVAL, request_id: str | None = None,
+               expires_at: datetime | None = None) -> dict:
+        rid = request_id or str(uuid.uuid4())
         rec = {
             "id": rid, "tool_name": tool_name, "action": action,
             "fingerprint": fingerprint, "detail": detail, "user_id": user_id,
             "tenant_id": tenant_id or "default",
+            "kind": kind,
             "status": STATUS_PENDING, "reviewer": None, "reason": None,
             "created_at": _now_iso(), "decided_at": None, "executed_at": None,
+            "expires_at": expires_at.isoformat() if expires_at else None,
         }
         with self._lock:
             self._records[rid] = rec
         return dict(rec)
 
-    def find_pending_by_fingerprint(self, fingerprint: str) -> dict | None:
+    def find_pending_by_fingerprint(
+        self, fingerprint: str, kind: str = KIND_ADMIN_APPROVAL,
+    ) -> dict | None:
         with self._lock:
             for rec in self._records.values():
-                if rec["fingerprint"] == fingerprint and rec["status"] == STATUS_PENDING:
+                if (rec["fingerprint"] == fingerprint
+                        and rec["kind"] == kind
+                        and rec["status"] == STATUS_PENDING):
                     return dict(rec)
         return None
 
+    def expire_pending_user_confirmation(self, fingerprint: str) -> None:
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            for rec in self._records.values():
+                expiry = rec.get("expires_at")
+                if (rec["fingerprint"] == fingerprint
+                        and rec["kind"] == KIND_USER_CONFIRMATION
+                        and rec["status"] == STATUS_PENDING
+                        and expiry and _parse_iso(expiry) <= now):
+                    rec["status"] = STATUS_REJECTED
+                    rec["reason"] = "confirmation_expired"
+                    rec["decided_at"] = _now_iso()
+
     def consume_approved(self, fingerprint: str, ttl_seconds: int,
-                         user_id: str | None = None) -> dict | None:
+                         user_id: str | None = None, *,
+                         kind: str = KIND_ADMIN_APPROVAL,
+                         tenant_id: str | None = None) -> dict | None:
         """取 TTL 内已批准的同指纹审批单并标记已执行；无则 None。
 
         user_id 非 None 时强制核对归属（审查 #3：防止跨用户消耗他人审批单）。
@@ -81,7 +110,9 @@ class _MemoryApprovalStore:
             candidates = [
                 r for r in self._records.values()
                 if r["fingerprint"] == fingerprint and r["status"] == STATUS_APPROVED
+                and r.get("kind", KIND_ADMIN_APPROVAL) == kind
                 and (user_id is None or r.get("user_id") == user_id)
+                and (tenant_id is None or r.get("tenant_id") == tenant_id)
                 and r["decided_at"] and _parse_iso(r["decided_at"])
                 and now - _parse_iso(r["decided_at"]) < timedelta(seconds=ttl_seconds)
             ]
@@ -93,11 +124,18 @@ class _MemoryApprovalStore:
             return dict(rec)
 
     def decide(self, request_id: str, approve: bool, reviewer: str,
-               reason: str, tenant_id: str = "default") -> dict | None:
+               reason: str, tenant_id: str = "default", *,
+               kind: str = KIND_ADMIN_APPROVAL,
+               user_id: str | None = None) -> dict | None:
         with self._lock:
             rec = self._records.get(request_id)
             if (rec is None or rec["status"] != STATUS_PENDING
-                    or rec.get("tenant_id", "default") != tenant_id):
+                    or rec.get("tenant_id", "default") != tenant_id
+                    or rec.get("kind", KIND_ADMIN_APPROVAL) != kind
+                    or (user_id is not None and rec.get("user_id") != user_id)
+                    or (rec.get("expires_at")
+                        and _parse_iso(rec["expires_at"])
+                        <= datetime.now(timezone.utc))):
                 return None
             rec["status"] = STATUS_APPROVED if approve else STATUS_REJECTED
             rec["reviewer"] = reviewer
@@ -106,7 +144,8 @@ class _MemoryApprovalStore:
             return dict(rec)
 
     def list(self, status: str | None = None, limit: int = 50,
-             tool: str | None = None, tenant_id: str = "default") -> list[dict]:
+             tool: str | None = None, tenant_id: str = "default",
+             kind: str = KIND_ADMIN_APPROVAL) -> list[dict]:
         with self._lock:
             recs = [dict(r) for r in self._records.values()]
         recs.sort(key=lambda r: r["created_at"], reverse=True)
@@ -115,7 +154,32 @@ class _MemoryApprovalStore:
         if tool:
             recs = [r for r in recs if r.get("tool_name") == tool]
         recs = [r for r in recs if r.get("tenant_id", "default") == tenant_id]
+        recs = [r for r in recs if r.get("kind", KIND_ADMIN_APPROVAL) == kind]
         return recs[:limit]
+
+    def get(self, request_id: str) -> dict | None:
+        with self._lock:
+            rec = self._records.get(request_id)
+            return dict(rec) if rec else None
+
+    def consume_user_confirmation(
+        self, request_id: str, fingerprint: str, user_id: str, tenant_id: str,
+    ) -> bool:
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            rec = self._records.get(request_id)
+            if not rec or rec.get("expires_at") is None:
+                return False
+            if (rec["kind"] != KIND_USER_CONFIRMATION
+                    or rec["status"] != STATUS_APPROVED
+                    or rec["fingerprint"] != fingerprint
+                    or rec["user_id"] != user_id
+                    or rec["tenant_id"] != tenant_id
+                    or _parse_iso(rec["expires_at"]) <= now):
+                return False
+            rec["status"] = STATUS_EXECUTED
+            rec["executed_at"] = _now_iso()
+            return True
 
 
 class _PgApprovalStore:
@@ -147,12 +211,20 @@ class _PgApprovalStore:
     @contextmanager
     def _cursor(self):
         """借出池连接的游标上下文（调用方用法与裸连接版完全一致）。"""
-        with self._pool.connection() as conn:
-            with conn.cursor() as cur:
-                yield cur
+        from psycopg import InterfaceError, OperationalError
+        from psycopg_pool import PoolTimeout
+
+        try:
+            with self._pool.connection() as conn:
+                with conn.cursor() as cur:
+                    yield cur
+        except (InterfaceError, OperationalError, PoolTimeout):
+            raise ApprovalStorageUnavailableError(
+                "持久审批存储暂不可用，高风险操作已拒绝"
+            ) from None
 
     def _ensure_table(self):
-        """建表幂等自愈（生产仍以 migrations/007_tool_approval.sql 为准）。"""
+        """建表幂等自愈；生产结构以 migrations/007 和 /157 为准。"""
         with self._cursor() as cur:
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS ai.tool_approval_requests (
@@ -174,6 +246,14 @@ class _PgApprovalStore:
             cur.execute(
                 "ALTER TABLE ai.tool_approval_requests "
                 "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'"
+            )
+            cur.execute(
+                "ALTER TABLE ai.tool_approval_requests "
+                "ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'admin_approval'"
+            )
+            cur.execute(
+                "ALTER TABLE ai.tool_approval_requests "
+                "ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ"
             )
             cur.execute(
                 "UPDATE ai.tool_approval_requests SET tenant_id = 'default' "
@@ -199,23 +279,24 @@ class _PgApprovalStore:
             """)
 
     def create(self, tool_name, action, fingerprint, detail, user_id,
-               tenant_id="default") -> dict:
-        rid = str(uuid.uuid4())
+               tenant_id="default", *, kind=KIND_ADMIN_APPROVAL,
+               request_id=None, expires_at=None) -> dict:
+        rid = request_id or str(uuid.uuid4())
         try:
             with self._cursor() as cur:
                 cur.execute(
                     """INSERT INTO ai.tool_approval_requests
                        (id, tool_name, action, fingerprint, detail, user_id,
-                        tenant_id, status, created_at)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())""",
+                        tenant_id, kind, expires_at, status, created_at)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())""",
                     (rid, tool_name, action, fingerprint,
                      json.dumps(detail, ensure_ascii=False), user_id,
-                     tenant_id or "default", STATUS_PENDING),
+                     tenant_id or "default", kind, expires_at, STATUS_PENDING),
                 )
         except Exception:
             # 并发下同指纹 pending 已存在（uq_tool_approval_fingerprint_pending）：
             # 复用现有单，不重复建单
-            existing = self.find_pending_by_fingerprint(fingerprint)
+            existing = self.find_pending_by_fingerprint(fingerprint, kind=kind)
             if existing is not None:
                 return existing
             raise
@@ -223,6 +304,7 @@ class _PgApprovalStore:
             "id": rid, "tool_name": tool_name, "action": action,
             "fingerprint": fingerprint, "detail": detail, "user_id": user_id,
             "tenant_id": tenant_id or "default",
+            "kind": kind, "expires_at": expires_at,
             "status": STATUS_PENDING, "reviewer": None, "reason": None,
             "created_at": _now_iso(), "decided_at": None, "executed_at": None,
         }
@@ -239,14 +321,17 @@ class _PgApprovalStore:
             return None
         return _row_to_record(dict(zip(cols, row)))
 
-    def find_pending_by_fingerprint(self, fingerprint: str) -> dict | None:
+    def find_pending_by_fingerprint(
+        self, fingerprint: str, kind: str = KIND_ADMIN_APPROVAL,
+    ) -> dict | None:
         """同指纹 pending 去重：返回最新一条，避免重复审批单。"""
         with self._cursor() as cur:
             cur.execute(
                 """SELECT * FROM ai.tool_approval_requests
                    WHERE fingerprint = %s AND status = %s
+                     AND kind = %s
                    ORDER BY created_at DESC LIMIT 1""",
-                (fingerprint, STATUS_PENDING),
+                (fingerprint, STATUS_PENDING, kind),
             )
             row = cur.fetchone()
             if row is None:
@@ -254,8 +339,20 @@ class _PgApprovalStore:
             cols = [d[0] for d in cur.description]
         return _row_to_record(dict(zip(cols, row)))
 
+    def expire_pending_user_confirmation(self, fingerprint: str) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """UPDATE ai.tool_approval_requests
+                   SET status = %s, reason = 'confirmation_expired', decided_at = now()
+                   WHERE fingerprint = %s AND kind = %s AND status = %s
+                     AND expires_at IS NOT NULL AND expires_at <= now()""",
+                (STATUS_REJECTED, fingerprint, KIND_USER_CONFIRMATION, STATUS_PENDING),
+            )
+
     def consume_approved(self, fingerprint: str, ttl_seconds: int,
-                         user_id: str | None = None) -> dict | None:
+                         user_id: str | None = None, *,
+                         kind: str = KIND_ADMIN_APPROVAL,
+                         tenant_id: str | None = None) -> dict | None:
         # 动态拼接：user_id 非 None 时强制核对归属（审查 #3）
         sql = """UPDATE ai.tool_approval_requests
                    SET status = %s, executed_at = now()
@@ -264,10 +361,16 @@ class _PgApprovalStore:
                        WHERE fingerprint = %s AND status = %s
                          AND decided_at > now() - (%s || ' seconds')::interval
                    """
-        params: list = [STATUS_EXECUTED, fingerprint, STATUS_APPROVED, str(ttl_seconds)]
+        params: list = [
+            STATUS_EXECUTED, fingerprint, STATUS_APPROVED, str(ttl_seconds), kind,
+        ]
+        sql += "                         AND kind = %s\n"
         if user_id is not None:
             sql += "                         AND user_id = %s\n"
             params.append(user_id)
+        if tenant_id is not None:
+            sql += "                         AND tenant_id = %s\n"
+            params.append(tenant_id)
         sql += """                       ORDER BY decided_at DESC LIMIT 1
                        FOR UPDATE SKIP LOCKED
                    )
@@ -281,17 +384,23 @@ class _PgApprovalStore:
         return _row_to_record(dict(zip(cols, row)))
 
     def decide(self, request_id: str, approve: bool, reviewer: str,
-               reason: str, tenant_id: str = "default") -> dict | None:
+               reason: str, tenant_id: str = "default", *,
+               kind: str = KIND_ADMIN_APPROVAL,
+               user_id: str | None = None) -> dict | None:
+        sql = """UPDATE ai.tool_approval_requests
+                 SET status = %s, reviewer = %s, reason = %s, decided_at = now()
+                 WHERE id = %s AND status = %s AND tenant_id = %s AND kind = %s
+                   AND (expires_at IS NULL OR expires_at > now())"""
+        params: list = [
+            STATUS_APPROVED if approve else STATUS_REJECTED,
+            reviewer, reason, request_id, STATUS_PENDING, tenant_id or "default", kind,
+        ]
+        if user_id is not None:
+            sql += " AND user_id = %s"
+            params.append(user_id)
+        sql += " RETURNING *"
         with self._cursor() as cur:
-            cur.execute(
-                """UPDATE ai.tool_approval_requests
-                   SET status = %s, reviewer = %s, reason = %s, decided_at = now()
-                   WHERE id = %s AND status = %s AND tenant_id = %s
-                   RETURNING *""",
-                (STATUS_APPROVED if approve else STATUS_REJECTED,
-                 reviewer, reason, request_id, STATUS_PENDING,
-                 tenant_id or "default"),
-            )
+            cur.execute(sql, params)
             row = cur.fetchone()
             if row is None:
                 return None
@@ -299,9 +408,12 @@ class _PgApprovalStore:
         return _row_to_record(dict(zip(cols, row)))
 
     def list(self, status: str | None = None, limit: int = 50,
-             tool: str | None = None, tenant_id: str = "default") -> list[dict]:
+             tool: str | None = None, tenant_id: str = "default",
+             kind: str = KIND_ADMIN_APPROVAL) -> list[dict]:
         # 动态 WHERE：status/tool 都是可选筛选，条件顺序与参数顺序对齐
-        conds, params = ["tenant_id = %s"], [tenant_id or "default"]
+        conds, params = ["tenant_id = %s", "kind = %s"], [
+            tenant_id or "default", kind,
+        ]
         if status:
             conds.append("status = %s")
             params.append(status)
@@ -319,6 +431,22 @@ class _PgApprovalStore:
             cols = [d[0] for d in cur.description]
         return [_row_to_record(dict(zip(cols, r))) for r in rows]
 
+    def consume_user_confirmation(
+        self, request_id: str, fingerprint: str, user_id: str, tenant_id: str,
+    ) -> bool:
+        with self._cursor() as cur:
+            cur.execute(
+                """UPDATE ai.tool_approval_requests
+                   SET status = %s, executed_at = now()
+                   WHERE id = %s AND kind = %s AND status = %s
+                     AND fingerprint = %s AND user_id = %s AND tenant_id = %s
+                     AND expires_at IS NOT NULL AND expires_at > now()
+                   RETURNING id""",
+                (STATUS_EXECUTED, request_id, KIND_USER_CONFIRMATION,
+                 STATUS_APPROVED, fingerprint, user_id, tenant_id),
+            )
+            return cur.fetchone() is not None
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -332,7 +460,7 @@ def _row_to_record(row: dict) -> dict:
     """PG 行 → API dict（UUID/时间统一字符串，detail 解析 JSON）。"""
     rec = dict(row)
     rec["id"] = str(rec.get("id"))
-    for k in ("created_at", "decided_at", "executed_at"):
+    for k in ("created_at", "decided_at", "executed_at", "expires_at"):
         if rec.get(k) is not None and not isinstance(rec[k], str):
             rec[k] = rec[k].isoformat()
     if isinstance(rec.get("detail"), str):
@@ -348,21 +476,39 @@ _store_lock = threading.Lock()
 _store_degraded = False
 
 
-def get_store():
-    """审批存储单例：PG 优先，连接失败降级内存（只告警一次）。"""
+def get_store(*, require_durable: bool = False):
+    """审批存储单例；要求持久化的确认流程在 PG 不可用时直接失败。"""
     global _store, _store_degraded
-    if _store is not None:
+
+    def _store_is_ready() -> bool:
+        return _store is not None and not (require_durable and _store_degraded)
+
+    if _store_is_ready():
         return _store
     with _store_lock:
-        if _store is not None:
+        if _store_is_ready():
             return _store
         try:
-            _store = _PgApprovalStore()
-            logger.info("[ToolApproval] 存储就绪 (PostgreSQL ai.tool_approval_requests)")
+            pg_store = _PgApprovalStore()
         except Exception as e:
-            _store = _MemoryApprovalStore()
             _store_degraded = True
+            if require_durable:
+                raise ApprovalStorageUnavailableError(
+                    "持久审批存储不可用，高风险操作已拒绝"
+                ) from None
+            _store = _MemoryApprovalStore()
             logger.warning(f"[ToolApproval] PG 存储初始化失败,降级内存存储: {e}")
+            return _store
+
+        was_degraded = _store_degraded
+        _store = pg_store
+        _store_degraded = False
+        if was_degraded:
+            logger.info("[ToolApproval] PostgreSQL 存储已恢复")
+        else:
+            logger.info(
+                "[ToolApproval] 存储就绪 (PostgreSQL ai.tool_approval_requests)"
+            )
         return _store
 
 
@@ -388,6 +534,114 @@ def _fingerprint(tool_name: str, action: str, detail: dict,
         ensure_ascii=False, sort_keys=True,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _preview_from_record(record: dict, fallback=None):
+    """从审批记录恢复 Prepare 预览，供并发创建时复用已存在记录。"""
+    from backend.core.tool_governance.models import OperationPreview
+
+    detail = record.get("detail") or {}
+    data = detail.get("preview") if isinstance(detail, dict) else None
+    if not isinstance(data, dict):
+        return fallback
+    try:
+        return OperationPreview(
+            confirmation_id=str(data["confirmation_id"]),
+            capability=str(data["capability"]),
+            operation=str(data["operation"]),
+            reason=str(data["reason"]),
+            target=dict(data.get("target") or {}),
+            impact=dict(data.get("impact") or {}),
+            preview=dict(data.get("preview") or {}),
+            args_hash=str(data["args_hash"]),
+            expires_at=float(data["expires_at"]),
+            tool_spec_version=int(data["tool_spec_version"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return fallback
+
+
+def prepare_user_confirmation(preview, *, user_id: str, tenant_id: str):
+    """持久化待确认操作，并按参数指纹复用尚未过期的 Prepare 记录。"""
+    uid = str(user_id or "").strip()
+    tenant = str(tenant_id or "").strip()
+    if not uid or not tenant:
+        raise ApprovalStorageUnavailableError("确认操作缺少可信用户或租户身份")
+    store = get_store(require_durable=True)
+    fingerprint = preview.args_hash
+    store.expire_pending_user_confirmation(fingerprint)
+    existing = store.find_pending_by_fingerprint(
+        fingerprint, kind=KIND_USER_CONFIRMATION,
+    )
+    if existing is not None:
+        return _preview_from_record(existing, fallback=preview)
+
+    expires_at = datetime.fromtimestamp(preview.expires_at, tz=timezone.utc)
+    record = store.create(
+        preview.capability,
+        preview.operation,
+        fingerprint,
+        {"preview": preview.to_dict()},
+        uid,
+        tenant_id=tenant,
+        kind=KIND_USER_CONFIRMATION,
+        request_id=preview.confirmation_id,
+        expires_at=expires_at,
+    )
+    return _preview_from_record(record, fallback=preview)
+
+
+def confirm_user_request(
+    request_id: str, *, user_id: str, tenant_id: str,
+) -> dict | None:
+    """仅允许发起人确认所属租户内、仍有效的 Prepare 请求。"""
+    uid = str(user_id or "").strip()
+    tenant = str(tenant_id or "").strip()
+    if not uid or not tenant:
+        return None
+    record = get_store(require_durable=True).decide(
+        request_id,
+        approve=True,
+        reviewer=f"user:{uid}",
+        reason="发起用户确认",
+        tenant_id=tenant,
+        kind=KIND_USER_CONFIRMATION,
+        user_id=uid,
+    )
+    if record is None:
+        return None
+    return _preview_from_record(record)
+
+
+def is_user_confirmation_approved(
+    request_id: str, fingerprint: str, *, user_id: str, tenant_id: str,
+) -> bool:
+    """检查确认单的身份、租户、参数指纹和有效期。"""
+    record = get_store(require_durable=True).get(request_id)
+    if not record:
+        return False
+    expiry = record.get("expires_at")
+    if not expiry:
+        return False
+    if not isinstance(expiry, str):
+        expiry = expiry.isoformat()
+    return bool(
+        record.get("kind") == KIND_USER_CONFIRMATION
+        and record.get("status") == STATUS_APPROVED
+        and record.get("fingerprint") == fingerprint
+        and record.get("user_id") == user_id
+        and record.get("tenant_id") == tenant_id
+        and _parse_iso(expiry) > datetime.now(timezone.utc)
+    )
+
+
+def consume_user_confirmation(
+    request_id: str, fingerprint: str, *, user_id: str, tenant_id: str,
+) -> bool:
+    """原子地把一次性用户确认标记为已执行。"""
+    return bool(get_store(require_durable=True).consume_user_confirmation(
+        request_id, fingerprint, user_id, tenant_id,
+    ))
 
 
 def ensure_approved(tool_name: str, action: str,
@@ -419,10 +673,15 @@ def ensure_approved(tool_name: str, action: str,
     tenant_id = get_tool_tenant_id() or "default"
 
     fp = _fingerprint(tool_name, action, detail, uid, tenant_id)
-    store = get_store()
+    store = get_store(require_durable=True)
 
     # 1) 审批通过后的重试：消费 TTL 内 approved 单 → 放行（并核对归属）
-    consumed = store.consume_approved(fp, TOOL_APPROVAL_TTL_SECONDS, user_id=uid)
+    consumed = store.consume_approved(
+        fp,
+        TOOL_APPROVAL_TTL_SECONDS,
+        user_id=uid,
+        tenant_id=tenant_id,
+    )
     if consumed is not None:
         logger.info(f"[ToolApproval] 审批单已批准,放行执行: {tool_name}.{action} "
                     f"(id={consumed['id']}, user={user_id})")
@@ -459,7 +718,7 @@ def decide_request(request_id: str, approve: bool,
                    reviewer: str = "admin", reason: str = "",
                    tenant_id: str = "default") -> dict | None:
     """批准/驳回审批单。返回更新后的单据；单不存在或非 pending 返回 None。"""
-    rec = get_store().decide(
+    rec = get_store(require_durable=True).decide(
         request_id, approve, reviewer, reason, tenant_id=tenant_id,
     )
     if rec is not None:

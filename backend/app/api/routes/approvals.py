@@ -17,7 +17,12 @@ from backend.app.api.deps import (
     resolve_operator_role,
 )
 from backend.app.api.identity import require_product_identity, resolve_identity
-from backend.security.tool_approval import decide_request, is_degraded, list_requests
+from backend.security.tool_approval import (
+    ApprovalStorageUnavailableError,
+    decide_request,
+    is_degraded,
+    list_requests,
+)
 
 router = APIRouter(prefix="/approvals", tags=["工具审批"])
 
@@ -48,6 +53,20 @@ def _require_admin(operator: OperatorIdentity) -> None:
         raise HTTPException(403, f"仅 admin 可处置审批单（当前角色 {operator.role}）")
 
 
+def _decide_request(request_id: str, *, approve: bool, reviewer: str,
+                    reason: str, tenant_id: str):
+    try:
+        return decide_request(
+            request_id,
+            approve=approve,
+            reviewer=reviewer,
+            reason=reason,
+            tenant_id=tenant_id,
+        )
+    except ApprovalStorageUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
 @router.get("")
 async def list_approvals(
     request: Request, status: str = "", limit: int = 50, tool: str = "",
@@ -72,9 +91,13 @@ async def approve(request_id: str, body: ApprovalDecision, request: Request,
                   principal=Depends(require_product_identity)):
     """批准审批单。批准后 TTL 内重试相同操作即可执行（仅 admin）。"""
     _require_admin(operator)
-    rec = decide_request(request_id, approve=True,
-                         reviewer=_resolve_reviewer(request, body, operator), reason=body.reason,
-                         tenant_id=principal.tenant_id)
+    rec = _decide_request(
+        request_id,
+        approve=True,
+        reviewer=_resolve_reviewer(request, body, operator),
+        reason=body.reason,
+        tenant_id=principal.tenant_id,
+    )
     if rec is None:
         raise HTTPException(404, "审批单不存在或已处理")
     return {"ok": True, "request": rec}
@@ -86,9 +109,13 @@ async def reject(request_id: str, body: ApprovalDecision, request: Request,
                  principal=Depends(require_product_identity)):
     """驳回审批单。被驳回的指纹再次触发不会重复建单前需先处理 pending（仅 admin）。"""
     _require_admin(operator)
-    rec = decide_request(request_id, approve=False,
-                         reviewer=_resolve_reviewer(request, body, operator), reason=body.reason,
-                         tenant_id=principal.tenant_id)
+    rec = _decide_request(
+        request_id,
+        approve=False,
+        reviewer=_resolve_reviewer(request, body, operator),
+        reason=body.reason,
+        tenant_id=principal.tenant_id,
+    )
     if rec is None:
         raise HTTPException(404, "审批单不存在或已处理")
     return {"ok": True, "request": rec}

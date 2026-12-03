@@ -1,28 +1,35 @@
 """模型治理中心 - 专精模型（Embedding / Rerank 专用通道）配置。"""
 from __future__ import annotations
 
-import asyncio
-from typing import Any
+import json
 from collections.abc import Mapping
+from typing import Any
+
 from sqlalchemy import text
 
 from backend.infra.llm import registry_store as _real_registry_store
 from backend.memory.database import get_session as _real_get_session
 from backend.services import (
     specialized_model_adapters as _real_specialized_model_adapters,
+)
+from backend.services import (
     specialized_model_probe as _real_specialized_model_probe,
 )
 from backend.services.model_governance.base import (
+    _SPECIALIZED_ROLES,
     DependencyProxy,
     ModelConfigConflict,
-    ModelConfigNotFound,
-    _SPECIALIZED_ROLES,
     _iso,
     _provider_slug,
     _valid_base_url,
 )
 from backend.shared.crypto import (
     encrypt_secret as _real_encrypt_secret,
+)
+from backend.shared.crypto import (
+    fingerprint as _real_fingerprint,
+)
+from backend.shared.crypto import (
     last4 as _real_last4,
 )
 
@@ -31,6 +38,7 @@ registry_store = DependencyProxy("registry_store", _real_registry_store)
 specialized_model_adapters = DependencyProxy("specialized_model_adapters", _real_specialized_model_adapters)
 specialized_model_probe = DependencyProxy("specialized_model_probe", _real_specialized_model_probe)
 encrypt_secret = DependencyProxy("encrypt_secret", _real_encrypt_secret)
+fingerprint = DependencyProxy("fingerprint", _real_fingerprint)
 last4 = DependencyProxy("last4", _real_last4)
 
 

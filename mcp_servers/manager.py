@@ -6,9 +6,12 @@ MCP Manager — 管理 MCP Server 生命周期
   - MCPManager: 注册/发现/路由多个 MCPServer
   - manager: 全局单例（在 server.py 启动时 register 各 Server）
 """
+import json
+import re
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from typing import Dict, List, Any
+from typing import Any, Dict, List
 
 from backend.shared.logger import logger
 
@@ -38,13 +41,51 @@ class MCPToolError(Exception):
     不能保证 str(e) 不含敏感数据（任何代码/三方库都可能让任意类型携带
     服务器路径、用户内容或密钥）。只有构造时显式声明 safe_message 与
     code 的本类型才对外透传；其余异常一律映射为稳定错误码 + 通用文案。
-    str(e) = "[{code}] {safe_message}"，恒可安全进入日志与响应。
+    标准 MCP 边界把异常序列化为 error_code/reason/retryable/next_step；
+    所有字段必须在构造时显式声明为安全文本。
     """
 
-    def __init__(self, safe_message: str, code: str = "tool_failed"):
-        super().__init__(f"[{code}] {safe_message}")
+    def __init__(
+        self,
+        safe_message: str,
+        code: str = "tool_failed",
+        *,
+        retryable: bool | None = None,
+        next_step: str = "",
+        trace_id: str = "",
+    ):
+        if retryable is None:
+            retryable = code in {
+                "service_unavailable", "rate_limited",
+            }
+        if not next_step:
+            next_step = {
+                "invalid_arguments": "按工具参数定义修正字段、类型或取值后重试",
+                "permission_denied": "检查当前用户/租户授权；需要时联系管理员",
+                "service_unavailable": "稍后重试；持续失败时联系平台管理员",
+                "timeout": "先查询业务状态确认原调用是否完成；确认前不要再次执行",
+                "rate_limited": "等待限流窗口结束后重试",
+                "tool_not_found": "先调用 tools/list 并使用清单中的工具名",
+                "result_not_found": "重新执行原查询以生成新的结果引用",
+            }.get(code, "检查工具参数和当前授权后重试；持续失败时联系管理员")
+        super().__init__(safe_message)
         self.safe_message = safe_message
         self.code = code
+        self.retryable = bool(retryable)
+        self.next_step = next_step
+        self.trace_id = trace_id
+
+    def to_payload(self, *, trace_id: str = "") -> dict[str, Any]:
+        return {
+            "error_code": self.code,
+            "reason": self.safe_message,
+            "retryable": self.retryable,
+            "next_step": self.next_step,
+            "trace_id": trace_id or self.trace_id or None,
+        }
+
+    def __str__(self) -> str:
+        return json.dumps(self.to_payload(), ensure_ascii=False)
 
 
 def _safe_error_location(exc: Exception) -> str:
@@ -56,6 +97,22 @@ def _safe_error_location(exc: Exception) -> str:
         return "unknown"
     last = tb[-1]
     return f"{last.filename}:{last.lineno}:{last.name}"
+
+
+def _error_trace_id(preferred: str = "") -> str:
+    """为每个 MCP 错误提供可检索的 Trace 关联号。"""
+    try:
+        from backend.observability.tracer import current_trace_context
+
+        trace_id, _ = current_trace_context()
+    except Exception:  # noqa: BLE001 - 诊断上下文不可用时仍生成关联号
+        trace_id = ""
+    for candidate in (trace_id, preferred):
+        if isinstance(candidate, str) and re.fullmatch(
+            r"[A-Za-z0-9._:-]{1,128}", candidate,
+        ):
+            return candidate
+    return uuid.uuid4().hex
 
 
 class MCPManager:
@@ -77,12 +134,17 @@ class MCPManager:
         tools = []
         for server_name, server in self._servers.items():
             for tool in server.list_tools():
-                tools.append({
+                item = {
                     "server": server_name,
                     "name": tool["name"],
                     "description": tool.get("description", ""),
                     "parameters": tool.get("parameters", {}),
-                })
+                }
+                if "audit" in tool:
+                    item["audit"] = tool["audit"]
+                if "input_schema" in tool:
+                    item["input_schema"] = tool["input_schema"]
+                tools.append(item)
         return tools
 
     def list_servers(self) -> List[dict]:
@@ -115,40 +177,69 @@ class MCPManager:
                     future = _CALL_EXECUTOR.submit(
                         _ctx.run, server.call_tool, tool_name, params)
                     result = future.result(timeout=MCP_TOOL_TIMEOUT)
+                    if tool_name != "get_result_page":
+                        from mcp_servers.output import compact_mcp_output
+
+                        result = compact_mcp_output(result)
                     return {"ok": True, "tool": tool_name, "server": server.name, "result": result}
                 except FutureTimeoutError:
                     future.cancel()
-                    logger.error(f"[MCP] {tool_name} 调用超时（>{MCP_TOOL_TIMEOUT}s）")
+                    trace_id = _error_trace_id()
+                    logger.error(
+                        "[MCP] 工具调用超时，执行状态未知 "
+                        f"trace={trace_id}（后台线程可能仍在执行）"
+                    )
                     return {"ok": False, "tool": tool_name,
-                            "error": f"MCP 工具调用超时（>{MCP_TOOL_TIMEOUT}s）"}
+                            "error": "MCP 工具调用超时，执行状态未知",
+                            "error_code": "timeout", "retryable": False,
+                            "next_step": (
+                                "先查询业务状态确认原调用是否完成；确认前不要再次执行"
+                            ),
+                            "trace_id": trace_id}
                 except MCPToolError as e:
                     # 受控业务异常：safe_message 构造时已声明无敏感数据，
-                    # 可透传、可落日志（str(e) = "[code] safe_message"）
-                    from backend.observability.tracer import current_trace_context
-
-                    trace_id, _ = current_trace_context()
-                    logger.error(f"[MCP] {tool_name} 受控失败: {e} "
-                                 f"trace={trace_id or '-'}")
+                    # 可透传；响应与日志共用请求 Trace 或新生成的关联号。
+                    trace_id = _error_trace_id(e.trace_id)
+                    logger.error(
+                        f"[MCP] {tool_name} 受控失败 trace={trace_id}"
+                    )
                     return {"ok": False, "tool": tool_name,
                             "error": e.safe_message, "error_code": e.code,
-                            "trace_id": trace_id or None}
+                            "retryable": e.retryable,
+                            "next_step": e.next_step,
+                            "trace_id": trace_id}
                 except Exception as e:
                     # 异常防泄漏（复核修正）：异常类型不能保证 str(e) 无敏感
                     # 数据——一律不透传原文，只回稳定错误码 + 通用文案 +
                     # trace_id；日志记录类型与发生位置（不含消息原文），
                     # 保留安全诊断能力。
-                    from backend.observability.tracer import current_trace_context
-
-                    trace_id, _ = current_trace_context()
+                    trace_id = _error_trace_id()
                     logger.error(
                         f"[MCP] {tool_name} 调用失败 {type(e).__name__} "
                         f"at {_safe_error_location(e)} "
                         f"trace={trace_id or '-'}（异常消息不出日志/边界）")
                     return {"ok": False, "tool": tool_name,
-                            "error": "工具执行失败（内部错误），请稍后重试或联系管理员",
-                            "error_code": f"internal:{type(e).__name__}",
-                            "trace_id": trace_id or None}
-        return {"ok": False, "error": f"Tool not found: {tool_name}"}
+                            "error": (
+                                "工具执行失败（内部错误），请勿自动重试；"
+                                "请将 trace_id 提供给平台管理员排查"
+                            ),
+                            "error_code": "internal_error",
+                            "retryable": False,
+                            "next_step": (
+                                "不要自动重复执行；将此响应的 trace_id "
+                                "提供给平台管理员排查"
+                            ),
+                            "trace_id": trace_id}
+        trace_id = _error_trace_id()
+        logger.info(f"[MCP] 工具目录未命中 trace={trace_id}")
+        return {
+            "ok": False,
+            "error": "未找到请求的工具",
+            "error_code": "tool_not_found",
+            "retryable": False,
+            "next_step": "先调用 tools/list 并使用清单中的工具名",
+            "trace_id": trace_id,
+        }
 
 
 # 全局单例（在 server.py 启动时 register 各 Server）

@@ -32,6 +32,13 @@
 python -m pytest backend/tests/<受影响路径> -q --no-cov
 ~~~
 
+`backend/tests/test_mcp_dynamic_e2e.py` 会删除专用测试租户的旧数据，运行前必须让
+`MEMORY_PGDATABASE` / `BUSINESS_PGDATABASE` 指向隔离的 `*_test` 数据库，并设置匹配的
+`MCP_E2E_TEST_PGDATABASE` / `MCP_E2E_TEST_BUSINESS_PGDATABASE`；普通本机 `agent_memory`、
+`agent_business` 以及固定名 `agent_memory_test` / `agent_business_test` 都会被本地守卫拒绝，
+本地必须使用每次新建、带 12 位随机后缀的 `mcp_e2e_*_test` 数据库。GitHub Actions 才允许
+Job 自有 PostgreSQL 服务中的固定 `agent_memory_test` / `agent_business_test`。
+
 前端使用对应应用的 Vitest 脚本，并明确测试文件；类型变化可另运行 TypeScript 检查。按需读取该应用的 package.json 确认脚本。
 
 ## CI 诊断资产与 Redis 测试库约定

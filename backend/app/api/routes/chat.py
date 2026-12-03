@@ -289,28 +289,45 @@ async def chat(req: ChatRequest, request: Request,
     kb_id = req.kb_id or "*"
     ident, user_id = _chat_identity(request, product)
     session_id = req.session_id
+    from backend.core.request_context import scoped_tool_confirmation_id
+    from backend.security.delegated_token_context import (
+        scoped_request_subject_token,
+        verified_local_access_token,
+    )
+    confirmation_id = request.headers.get("X-Tool-Confirmation-ID", "").strip()
+    subject_token = verified_local_access_token(
+        request.headers.get("authorization"),
+        user_id=user_id,
+        tenant_id=ident.tenant_id or "default",
+    )
     try:
         # E3（2026-09-23）：sources 随返回值带回——不再读 MultiAgentSystem
         # 单例的 _last_sources（并发请求互相覆盖串扰）
         # 任务 9 域归因：同步入口与 /chat/agent 归 main，客服入口归
         # customer_service（to_thread 复制当前上下文，线程内可见）
-        with llm_attribution_scope(
-            agent_domain=(
-                "customer_service"
-                if product is CUSTOMER_SERVICE_PRODUCT else "main"
-            )
+        with scoped_request_subject_token(
+            subject_token,
+            user_id=user_id,
+            tenant_id=ident.tenant_id or "default",
         ):
-            outcome = await asyncio.to_thread(
-                agent.ask_result, req.question, session_id, kb_id=kb_id,
-                user_id=user_id, department=ident.department,
-                permissions=ident.permissions, model=req.model or "",
-                domain_hint=product.domain_hint, tenant_id=ident.tenant_id,
-                idempotency_key=_product_idempotency_key(
-                    product, request.headers.get("Idempotency-Key"),
-                ),
-                roles=ident.roles, product_id=product.product_id,
-                product_source=product.source,
-                persist_memory=product.persist_memory)
+            with scoped_tool_confirmation_id(confirmation_id):
+                with llm_attribution_scope(
+                    agent_domain=(
+                        "customer_service"
+                        if product is CUSTOMER_SERVICE_PRODUCT else "main"
+                    )
+                ):
+                    outcome = await asyncio.to_thread(
+                        agent.ask_result, req.question, session_id, kb_id=kb_id,
+                        user_id=user_id, department=ident.department,
+                        permissions=ident.permissions, model=req.model or "",
+                        domain_hint=product.domain_hint, tenant_id=ident.tenant_id,
+                        idempotency_key=_product_idempotency_key(
+                            product, request.headers.get("Idempotency-Key"),
+                        ),
+                        roles=ident.roles, product_id=product.product_id,
+                        product_source=product.source,
+                        persist_memory=product.persist_memory)
         chat_request_total.labels(status="ok").inc()
         return ChatResponse(
             answer=outcome.answer,
@@ -411,6 +428,13 @@ async def chat_stream(
     product = _product_for_chat_route(r)
     _validate_model_override(req.model, product_id=product.product_id)
     ident, user_id = _chat_identity(r, product)
+    confirmation_id = r.headers.get("X-Tool-Confirmation-ID", "").strip()
+    from backend.security.delegated_token_context import verified_local_access_token
+    subject_token = verified_local_access_token(
+        r.headers.get("authorization"),
+        user_id=user_id,
+        tenant_id=ident.tenant_id or "default",
+    )
     session_id = req.session_id
     product_session_id = _product_session_id(product, session_id)
 
@@ -568,6 +592,18 @@ async def chat_stream(
         # P1-3：进入 worker 线程即活跃（finally 对称 dec）；wait 在此观测
         chat_sse_executor_active.inc()
         _record_executor_wait(pool_wait_anchor.get("submitted_at"))
+        from backend.core.request_context import scoped_tool_confirmation_id
+        from backend.security.delegated_token_context import (
+            scoped_request_subject_token,
+        )
+        _confirmation_scope = scoped_tool_confirmation_id(confirmation_id)
+        _confirmation_scope.__enter__()
+        _subject_scope = scoped_request_subject_token(
+            subject_token,
+            user_id=user_id,
+            tenant_id=ident.tenant_id or "default",
+        )
+        _subject_scope.__enter__()
         try:
             if product == AGENT_PRODUCT:
                 cancel_previous(ident, req.session_id)
@@ -637,6 +673,8 @@ async def chat_stream(
             _emit_error_frame(_sse_error_event(exc))
 
         finally:
+            _confirmation_scope.__exit__(None, None, None)
+            _subject_scope.__exit__(None, None, None)
             _domain_scope.__exit__(None, None, None)  # 任务 9:域归因对称退出
             _put_final_frame(aq, loop, stop_event, None)  # sentinel
             record.finish()

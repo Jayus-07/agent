@@ -1,7 +1,7 @@
 """run_tool_selector_eval.py — FC 工具选择（tool_selector 节点）离线评测跑批
 
 用法（项目根目录）:
-    python backend/evaluation/run_tool_selector_eval.py                # 全量 67 条
+    python backend/evaluation/run_tool_selector_eval.py                # 全量 63 条
     python backend/evaluation/run_tool_selector_eval.py --limit 10     # 冒烟
     python backend/evaluation/run_tool_selector_eval.py --model deepseek-v4-flash
 
@@ -76,7 +76,14 @@ def run_case(case: dict) -> dict:
     try:
         out = tool_selector_node(state)
     except Exception as e:
-        return {"id": case["id"], "error": str(e)[:200], "elapsed_s": round(time.time() - t0, 2)}
+        return {
+            "id": case["id"],
+            "error": str(e)[:200],
+            "elapsed_s": round(time.time() - t0, 2),
+            "selector_invocation_attempts": None,
+            "selector_reported_total_tokens": None,
+            "selector_usage_complete": None,
+        }
     sel = out.get("_tool_selection") or {}
     resolved = out.get("resolved_params")
     return {
@@ -88,6 +95,11 @@ def run_case(case: dict) -> dict:
         "selected": sel.get("capability") or out.get("route_decision", {}).get("candidates", [{}])[0].get("name"),
         "resolved_params": resolved,
         "attempts": sel.get("attempts"),
+        "selector_invocation_attempts": sel.get(
+            "selector_invocation_attempts"),
+        "selector_reported_total_tokens": sel.get(
+            "selector_reported_total_tokens"),
+        "selector_usage_complete": sel.get("selector_usage_complete"),
         "elapsed_s": round(time.time() - t0, 2),
     }
 
@@ -148,6 +160,28 @@ def summarize(results: list[dict]) -> dict:
         if r.get("params_ok") is True:
             stat["params_ok"] += 1
 
+    usage_reported = [
+        r for r in results if r.get("selector_usage_complete") is True
+    ]
+    usage_incomplete = [
+        r for r in results if r.get("selector_usage_complete") is False
+    ]
+    selector_usage = {
+        "invocation_attempts": sum(
+            int(r.get("selector_invocation_attempts") or 0)
+            for r in results
+        ),
+        "provider_reported_total_tokens": sum(
+            int(r.get("selector_reported_total_tokens") or 0)
+            for r in results
+        ),
+        "cases_with_complete_usage": len(usage_reported),
+        "cases_with_incomplete_usage": len(usage_incomplete),
+        "cases_without_usage_observation": (
+            len(results) - len(usage_reported) - len(usage_incomplete)
+        ),
+    }
+
     return {
         "total": len(results),
         "errors": len(errors),
@@ -164,6 +198,8 @@ def summarize(results: list[dict]) -> dict:
         "no_match_accuracy": round(
             sum(1 for r in no_match_rows if r.get("no_match_ok")) / len(no_match_rows), 3)
         if no_match_rows else 0,
+        "candidate_source": "fixed_dataset_snapshot",
+        "selector_usage": selector_usage,
         "by_category": by_category,
     }
 
@@ -197,7 +233,19 @@ def main() -> int:
               f"{result.get('elapsed_s', 0)}s")
 
     summary = summarize(results)
-    report = {"dataset": str(args.dataset), "summary": summary, "results": results}
+    report = {
+        "dataset": str(args.dataset),
+        "evaluation_scope": {
+            "candidate_source": "fixed_dataset_snapshot",
+            "router_called": False,
+            "usage_semantics": (
+                "selector invocation attempts and response-reported tokens; "
+                "not a billed-call ledger"
+            ),
+        },
+        "summary": summary,
+        "results": results,
+    }
 
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     out_path = REPORT_DIR / f"tool_selector_{time.strftime('%Y%m%d_%H%M%S')}.json"

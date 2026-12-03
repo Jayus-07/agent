@@ -1,6 +1,6 @@
 """services/task_service.py — 任务持久层（agent_memory 库）。
 
-职责：tasks / agent_checkpoints 两张表的 CRUD。
+职责：管理 tasks / agent_checkpoints，并以独立密文表管理短期任务身份委托。
 - 连接：psycopg3 直连 MEMORY_DB_CONFIG（与主图 checkpointer 同库同源）
 - 建表：ensure_schema() 幂等 DDL（首次调用自动执行，见 tasks/schema.sql）
 - 隔离：所有用户维度查询强制 WHERE user_id = %s（禁止跨用户读）
@@ -15,6 +15,7 @@ import os
 import threading
 import uuid
 from contextlib import contextmanager, nullcontext
+from datetime import datetime
 from pathlib import Path
 
 from backend.config.database import DB_CONNECT_TIMEOUT, MEMORY_DB_CONFIG
@@ -25,6 +26,8 @@ _SCHEMA_PATH = Path(__file__).resolve().parents[1] / "tasks" / "schema.sql"
 
 _schema_lock = threading.Lock()
 _schema_ready = False
+_SCHEMA_LOCK_NAMESPACE = "agent.task_service.schema"
+_SCHEMA_LOCK_KEY = 1
 
 # 审计 P2 批次（2026-11-03）：心跳路径（renew_lease 每 15s/任务）此前每次
 # 新建完整 TCP+auth 握手。池化后高频 with 场景走 _pooled_conn()（借出前探活、
@@ -87,7 +90,7 @@ def _pooled_conn():
 
 
 def ensure_schema() -> None:
-    """幂等建表（进程内只执行一次；多进程并发安全由 IF NOT EXISTS 保证）。"""
+    """幂等建表；进程锁加 PostgreSQL advisory lock 串行化多实例初始化。"""
     global _schema_ready
     if _schema_ready:
         return
@@ -97,9 +100,20 @@ def ensure_schema() -> None:
         try:
             sql = _SCHEMA_PATH.read_text(encoding="utf-8")
             with _pooled_conn() as conn, conn.cursor() as cur:
-                cur.execute(sql)
+                cur.execute(
+                    "SELECT pg_advisory_lock(hashtext(%s), %s)",
+                    (_SCHEMA_LOCK_NAMESPACE, _SCHEMA_LOCK_KEY),
+                )
+                try:
+                    cur.execute(sql)
+                finally:
+                    cur.execute(
+                        "SELECT pg_advisory_unlock(hashtext(%s), %s)",
+                        (_SCHEMA_LOCK_NAMESPACE, _SCHEMA_LOCK_KEY),
+                    )
             _schema_ready = True
-            logger.info("[TaskService] schema ensured (tasks + agent_checkpoints)")
+            logger.info(
+                "[TaskService] schema ensured (tasks + checkpoints + delegation)")
         except Exception as e:
             # 建表失败不静默：任务系统不可用必须可见
             logger.error("[TaskService] ensure_schema failed: %s", e)
@@ -150,6 +164,138 @@ def create_task(user_id: str, query: str, *, tenant_id: str = "default",
                           thread_id=thread_id, biz_type=biz_type, biz_id=biz_id,
                           max_retries=CELERY_MAX_RETRIES)
     return get_task(task_id)  # type: ignore[return-value]
+
+
+def store_task_delegated_credential(
+    task_id: str,
+    user_id: str,
+    tenant_id: str,
+    token_cipher: str,
+    expires_at: datetime,
+) -> None:
+    """只为待执行的 Agent 长任务保存身份匹配的加密委托凭证。
+
+    先锁定任务行，使凭证写入与状态迁移串行化；否则并发终态触发器可能
+    先于尚未提交的凭证执行，留下无法被触发器清除的密文。
+    """
+    ensure_schema()
+    # 任务连接池启用 autocommit；显式事务让行锁覆盖后续凭证写入。
+    with _pooled_conn() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id FROM tasks
+            WHERE id = %s AND user_id = %s AND tenant_id = %s
+              AND biz_type = 'agent_chat_long' AND status = 'PENDING'
+            FOR UPDATE
+            """,
+            (task_id, user_id, tenant_id),
+        )
+        if cur.fetchone() is None:
+            raise LookupError("任务身份或状态不允许保存委托凭证")
+
+        # 只清该任务的过期凭证，避免在持有任务行锁时批量锁其他任务记录。
+        cur.execute(
+            "DELETE FROM task_delegated_credentials "
+            "WHERE task_id = %s AND expires_at <= now()",
+            (task_id,),
+        )
+        cur.execute(
+            """
+            INSERT INTO task_delegated_credentials (
+                task_id, user_id, tenant_id, token_cipher, expires_at
+            ) VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (task_id) DO NOTHING
+            """,
+            (task_id, user_id, tenant_id, token_cipher, expires_at),
+        )
+        if cur.rowcount != 1:
+            raise LookupError("任务身份或状态不允许保存委托凭证")
+
+
+def refresh_task_delegated_credential(
+    task_id: str,
+    user_id: str,
+    tenant_id: str,
+    token_cipher: str,
+    expires_at: datetime,
+) -> None:
+    """用户本人恢复暂停任务时，替换为当前有效的短期委托密文。
+
+    锁定任务行后再替换，避免与 resume、取消或终态清理并发交错。
+    """
+    ensure_schema()
+    # 任务连接池启用 autocommit；显式事务让行锁覆盖后续凭证刷新。
+    with _pooled_conn() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id FROM tasks
+            WHERE id = %s AND user_id = %s AND tenant_id = %s
+              AND biz_type = 'agent_chat_long'
+              AND status IN ('PAUSED', 'WAITING_USER')
+            FOR UPDATE
+            """,
+            (task_id, user_id, tenant_id),
+        )
+        if cur.fetchone() is None:
+            raise LookupError("任务身份或状态不允许更新委托凭证")
+
+        cur.execute(
+            """
+            INSERT INTO task_delegated_credentials (
+                task_id, user_id, tenant_id, token_cipher, expires_at
+            ) VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (task_id) DO UPDATE SET
+                token_cipher = EXCLUDED.token_cipher,
+                expires_at = EXCLUDED.expires_at,
+                created_at = now()
+            WHERE task_delegated_credentials.user_id = EXCLUDED.user_id
+              AND task_delegated_credentials.tenant_id = EXCLUDED.tenant_id
+            """,
+            (task_id, user_id, tenant_id, token_cipher, expires_at),
+        )
+        if cur.rowcount != 1:
+            raise LookupError("任务身份或状态不允许更新委托凭证")
+
+
+def get_task_delegated_credential(
+    task_id: str,
+    user_id: str,
+    tenant_id: str,
+) -> tuple[str, datetime] | None:
+    """读取同用户、同租户且未到期的任务密文；终态任务不可读取。"""
+    ensure_schema()
+    with _pooled_conn() as conn, conn.cursor() as cur:
+        _delete_expired_task_delegated_credentials(cur)
+        cur.execute(
+            """
+            SELECT c.token_cipher, c.expires_at
+            FROM task_delegated_credentials c
+            JOIN tasks t ON t.id = c.task_id
+            WHERE c.task_id = %s AND c.user_id = %s AND c.tenant_id = %s
+              AND t.user_id = %s AND t.tenant_id = %s
+              AND t.biz_type = 'agent_chat_long'
+              AND t.status IN ('PENDING', 'RUNNING', 'PAUSED', 'WAITING_USER')
+              AND c.expires_at > now()
+            """,
+            (task_id, user_id, tenant_id, user_id, tenant_id),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return None
+    return str(row[0] or ""), row[1]
+
+
+def _delete_expired_task_delegated_credentials(cursor) -> int:
+    cursor.execute(
+        "DELETE FROM task_delegated_credentials WHERE expires_at <= now()")
+    return max(0, int(cursor.rowcount or 0))
+
+
+def cleanup_expired_task_delegated_credentials() -> int:
+    """定期清除已超过 JWT 有效期的任务委托密文。"""
+    ensure_schema()
+    with _pooled_conn() as conn, conn.cursor() as cur:
+        return _delete_expired_task_delegated_credentials(cur)
 
 
 def mark_queued(task_id: str, celery_task_id: str, *,

@@ -161,6 +161,7 @@ jobs:
       IMAGE_ADMIN: ${{ needs.verify-release.outputs.image_admin }}
       IMAGE_CS: ${{ needs.verify-release.outputs.image_cs }}
       IMAGE_SHA: ${{ needs.verify-release.outputs.sha }}
+      COMPOSE_PROFILES: mcp-domains
       AUTO_DEPLOY: ${{ github.event_name == 'workflow_run' }}
     steps:
       - name: Checkout the published commit
@@ -259,7 +260,8 @@ jobs:
 
           docker compose config --quiet
           docker compose pull \
-            app rag-service mcp-service agent-worker rag-index-worker \
+            app rag-service mcp-knowledge mcp-data mcp-results \
+            agent-worker rag-index-worker \
             maintenance-worker report-worker beat cs-dispatcher db-migrate \
             frontend frontend-admin frontend-cs
 
@@ -315,7 +317,15 @@ jobs:
 
           values = dotenv_values(sys.argv[1])
           required = ("PGPASSWORD", "API_KEY")
-          optional = ("PROMETHEUS_URL", "PROMETHEUS_BEARER_TOKEN")
+          optional = (
+              "PROMETHEUS_URL",
+              "PROMETHEUS_BEARER_TOKEN",
+              "MCP_OAUTH_ISSUER_URL",
+              "MCP_OAUTH_RESOURCE_URL",
+              "MCP_OAUTH_RESOURCE_URL_KNOWLEDGE",
+              "MCP_OAUTH_RESOURCE_URL_DATA",
+              "MCP_OAUTH_RESOURCE_URL_RESULTS",
+          )
           missing = [name for name in required if not values.get(name)]
           if missing:
               raise SystemExit("Missing required keys in production environment file")

@@ -73,6 +73,52 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS dispatch_not_before_at TIMESTAMPTZ NU
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pending_recovery_last_at TIMESTAMPTZ NULL;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pending_recovery_count INT NOT NULL DEFAULT 0;
 
+-- 长任务的 MCP 用户委托令牌单独密文保存，不进入 tasks.input / LangGraph
+-- checkpoint。原始令牌只保留到 JWT 自身过期；终态状态更新由触发器立即清理。
+CREATE TABLE IF NOT EXISTS task_delegated_credentials (
+    task_id       UUID PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    user_id       VARCHAR(128) NOT NULL,
+    tenant_id     VARCHAR(128) NOT NULL,
+    token_cipher  TEXT NOT NULL CHECK (token_cipher LIKE 'enc:%'),
+    expires_at    TIMESTAMPTZ NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_delegated_credentials_expiry
+    ON task_delegated_credentials (expires_at);
+
+CREATE OR REPLACE FUNCTION public.clear_terminal_task_delegated_credential()
+RETURNS trigger
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+    IF NEW.status IN ('SUCCESS', 'FAILED', 'CANCELLED') THEN
+        DELETE FROM public.task_delegated_credentials WHERE task_id = NEW.id;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DO $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('agent.task-delegation-trigger'), 1);
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+        WHERE tgname = 'trg_clear_terminal_task_delegated_credential'
+          AND tgrelid = 'tasks'::regclass
+          AND NOT tgisinternal
+    ) THEN
+        EXECUTE $trigger$
+            CREATE TRIGGER trg_clear_terminal_task_delegated_credential
+                AFTER UPDATE OF status ON public.tasks
+                FOR EACH ROW
+                WHEN (NEW.status IN ('SUCCESS', 'FAILED', 'CANCELLED'))
+                EXECUTE FUNCTION public.clear_terminal_task_delegated_credential()
+        $trigger$;
+    END IF;
+END;
+$$;
+
 -- stale recovery sweeper 扫描路径：RUNNING + 租约过期
 CREATE INDEX IF NOT EXISTS idx_tasks_lease_expiry ON tasks (lease_expires_at)
     WHERE status = 'RUNNING';

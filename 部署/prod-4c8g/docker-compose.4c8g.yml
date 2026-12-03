@@ -13,6 +13,12 @@ services:
     <<: *production
   mcp-service:
     <<: *production
+  mcp-knowledge:
+    <<: *production
+  mcp-data:
+    <<: *production
+  mcp-results:
+    <<: *production
   maintenance-worker:
     <<: *production
   report-worker:

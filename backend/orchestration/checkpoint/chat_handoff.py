@@ -12,7 +12,13 @@ def seed_task(task_id: str, state: dict, node: str) -> None:
     snapshot = dict(state)
     context = snapshot.get("request_context")
     if hasattr(context, "checkpoint_safe"):
-        snapshot["request_context"] = context.checkpoint_safe()
+        context = context.checkpoint_safe()
+    if isinstance(context, dict):
+        context = dict(context)
+        # 在线确认只属于当前前台请求；后台任务不得获得确认编号或临时引用。
+        context.pop("tool_confirmation_id", None)
+        context.pop("tool_confirmation_ref", None)
+        snapshot["request_context"] = context
     graph = build_task_graph()
     config = {"configurable": {"thread_id": f"task-{task_id}"}}
     saved = graph.update_state(config, snapshot, as_node=node)

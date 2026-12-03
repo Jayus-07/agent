@@ -113,9 +113,13 @@ def test_unrelated_migrations_do_not_trigger_main_paid_smoke():
         "backend/sql/migrations/058_cs_case.sql",
         "backend/sql/migrations/098_cs_refund_order_unique.sql",
         "backend/sql/migrations/150_retail_erp_pilot_schema.sql",
+        "backend/sql/migrations/157_mcp_user_confirmation_records.sql",
+        "backend/sql/migrations/158_mcp_oauth_on_behalf_of.sql",
     ]
     assert _filter_import(paths) is False
     assert _filter_subprocess(paths) is False
+    assert _filter_import(paths, event="pull_request") is True
+    assert _filter_subprocess(paths, event="pull_request") is True
 
 
 def _run_filter(paths: list[str], event: str):
@@ -188,6 +192,12 @@ def test_migration_classification_categories():
     assert _mod.classify_migration(
         "backend/sql/migrations/154_sys_config_ddl_and_price_seed.sql"
     ) == "paid"
+    assert _mod.classify_migration(
+        "backend/sql/migrations/157_mcp_user_confirmation_records.sql"
+    ) == "non_ai"
+    assert _mod.classify_migration(
+        "backend/sql/migrations/158_mcp_oauth_on_behalf_of.sql"
+    ) == "non_ai"
 
 
 def test_model_price_monitor_changes_do_not_trigger_main_paid_smoke():
@@ -236,6 +246,7 @@ def test_setup_and_workflow_only_changes_run_pr_static_but_not_main_paid_smoke()
         "scripts/release.sh",
         "backend/scripts/verify_release_gate.py",
         "backend/scripts/validate_production_secrets.py",
+        ".github/scripts/validate_production_env.py",
         "backend/tests/scripts/test_release_script_identity.py",
         "backend/tests/scripts/test_validate_production_secrets.py",
         "backend/tests/scripts/test_verify_release_gate_readiness.py",
@@ -289,6 +300,7 @@ def test_eval_contract_tests_are_in_free_pr_workflow():
         "backend/tests/api/test_auth_local.py",
         "backend/tests/test_model_override_validation.py",
         "backend/tests/orchestration/graph/test_clarify_flow.py",
+        "backend/tests/orchestration/router/test_domain_classifier.py",
         "backend/tests/orchestration/router/test_product_scope.py",
     ):
         assert any(registered in step["run"] for step in run_steps), (
@@ -365,11 +377,102 @@ def test_admin_governance_changes_run_pr_static_but_not_main_paid_smoke():
     paths = [
         "backend/app/api/routes/admin_mcp.py",
         "backend/app/api/routes/admin_tools.py",
+        "backend/app/api/routes/approvals.py",
         "backend/shared/admin_llm.py",
         "backend/tests/api/test_admin_mcp_api.py",
+        "backend/tests/api/test_operator_role_rbac.py",
     ]
     assert _filter_import(paths) is False
     assert _filter_subprocess(paths) is False
+    assert _filter_import(paths, event="pull_request") is True
+    assert _filter_subprocess(paths, event="pull_request") is True
+
+
+def test_mcp_governance_changes_run_pr_static_without_paid_rag_smoke():
+    """MCP 治理改动走 PR 免费回归；只有 MCP RAG 工具继续触发付费检索评测。"""
+    paths = [
+        "backend/app/api/routes/admin_mcp_subroutes/tool_routes.py",
+        "backend/app/api/routes/mcp.py",
+        "backend/config/mcp.py",
+        "backend/core/tool_governance/guard.py",
+        "backend/infra/mcp_client.py",
+        "backend/infra/mcp_registry/store.py",
+        "backend/security/task_delegation.py",
+        "backend/skills/mcp_dynamic/skill.py",
+        "backend/tests/api/test_mcp_user_confirmation.py",
+        "backend/tests/mcp_registry/test_persistent_state.py",
+        "backend/tests/test_mcp_dynamic_e2e.py",
+        "mcp_servers/protocol_app.py",
+    ]
+    assert _filter_import(paths) is False
+    assert _filter_subprocess(paths, event="push") is False
+    assert _filter_import(paths, event="pull_request") is True
+    assert _filter_subprocess(paths, event="pull_request") is True
+
+    rag_server = ["mcp_servers/servers/rag.py"]
+    assert _filter_import(rag_server) is True
+    assert _filter_subprocess(rag_server, event="push") is True
+
+
+def test_mcp_boundary_regressions_run_pr_static_without_paid_rag_smoke():
+    """MCP 身份、发布、配额与出站边界测试本身也应触发免费 PR 检查。"""
+    paths = [
+        "backend/tests/api/test_agent_chat_tasks.py",
+        "backend/tests/api/test_apisix_b4_direct_routes.py",
+        "backend/tests/evaluation/test_router_candidate_eval.py",
+        "backend/tests/evaluation/test_tool_selector_eval_reporting.py",
+        "backend/tests/mcp_worker_revocation_task.py",
+        "backend/tests/orchestration/graph/test_tool_selector.py",
+        "backend/tests/orchestration/graph/test_tool_selector_discovery.py",
+        "backend/tests/scripts/test_verify_release_gate_smoke.py",
+        "backend/tests/test_http_tool_client_idempotency.py",
+        "backend/tests/test_planner_tool_search.py",
+        "backend/tests/test_registry_consistency.py",
+        "backend/tests/test_tool_quota_runtime.py",
+        "backend/tests/test_train_mcp_tool.py",
+        "backend/tests/test_url_guard.py",
+        "backend/tests/test_zhihu_search_tool.py",
+        "backend/tests/travel/test_provider_contracts.py",
+    ]
+    assert _filter_import(paths) is False
+    assert _filter_subprocess(paths, event="push") is False
+    assert _filter_import(paths, event="pull_request") is True
+    assert _filter_subprocess(paths, event="pull_request") is True
+
+
+def test_planner_schema_delay_changes_run_pr_static_without_paid_rag_smoke():
+    """Planner 三条提示路径的延迟加载改动走免费 PR 定向回归。"""
+    paths = [
+        "backend/agents/planner/planner.py",
+        "backend/agents/planner/critique.py",
+        "backend/orchestration/discovery/plan_revision.py",
+        "backend/tests/agents/test_planner_critique.py",
+        "backend/tests/test_planner_tool_search.py",
+    ]
+    assert _filter_import(paths) is False
+    assert _filter_subprocess(paths, event="push") is False
+    assert _filter_import(paths, event="pull_request") is True
+    assert _filter_subprocess(paths, event="pull_request") is True
+
+
+def test_router_domain_intent_changes_run_pr_static_without_paid_rag_smoke():
+    """Router 域词和意图变化走免费回归，并运行真实规则边界单测。"""
+    paths = [
+        "backend/orchestration/router/capabilities.yaml",
+        "backend/orchestration/router/domain_classifier.py",
+        "backend/tests/orchestration/router/test_domain_classifier.py",
+    ]
+    assert _filter_import(paths) is False
+    assert _filter_subprocess(paths, event="push") is False
+    assert _filter_import(paths, event="pull_request") is True
+    assert _filter_subprocess(paths, event="pull_request") is True
+
+
+def test_task_delegation_service_runs_pr_static_without_paid_rag_smoke():
+    """长任务委托凭证的任务状态竞争修复走免费 PR 回归，不触发付费 RAG。"""
+    paths = ["backend/services/task_service.py"]
+    assert _filter_import(paths) is False
+    assert _filter_subprocess(paths, event="push") is False
     assert _filter_import(paths, event="pull_request") is True
     assert _filter_subprocess(paths, event="pull_request") is True
 
@@ -390,6 +493,28 @@ def test_tool_list_payload_contract_in_smoke_checklist():
         "backend/tests/api/test_admin_mcp_api.py::TestToolListPayload" in step["run"]
         for step in run_steps
     ), "rag_smoke 定向清单缺少 TestToolListPayload（载荷契约门禁空转）"
+    assert any(
+        "backend/tests/api/test_admin_mcp_api.py::TestAuthenticatedTransport"
+        in step["run"]
+        for step in run_steps
+    ), "rag_smoke 定向清单缺少 MCP 凭据 HTTPS 边界回归"
+
+
+def test_persistent_approval_api_contract_in_smoke_checklist():
+    """审批 API 的持久存储失败语义必须进入 PR 定向回归。"""
+    root = Path(__file__).resolve().parents[1]
+    smoke = yaml.safe_load(
+        (root / ".github/workflows/rag_smoke.yml").read_text(encoding="utf-8")
+    )
+    run_steps = [
+        step for job in smoke["jobs"].values()
+        for step in job.get("steps", [])
+        if isinstance(step, dict) and "run" in step
+    ]
+    required = "backend/tests/api/test_operator_role_rbac.py"
+    assert any(required in step["run"] for step in run_steps), (
+        "rag_smoke 定向清单缺少审批 API 503 回归（触发面与清单脱节）"
+    )
 
 
 def test_empty_diff_skips_smoke():

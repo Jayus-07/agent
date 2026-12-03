@@ -23,6 +23,7 @@ bind 幂等 / stream_sink=None 显式清除陈旧 sink / bind_sink=False 不覆�
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from threading import RLock
 from typing import Any, Callable, Iterator
 
 
@@ -45,6 +46,14 @@ _current_product_source: ContextVar[str] = ContextVar(
 _current_idempotency_key: ContextVar[str] = ContextVar(
     "tool_idempotency_key", default=""
 )
+# 用户确认单仅由认证入口写入；模型参数不能直接声明该值。
+_current_tool_confirmation_id: ContextVar[str] = ContextVar(
+    "tool_confirmation_id", default=""
+)
+# 图执行的 checkpoint 只保留随机引用，不保存可消费的一次性确认编号。
+# 确认编号只在当前进程的在线执行期间通过此表传到 LangGraph 节点线程。
+_tool_confirmation_context_lock = RLock()
+_active_tool_confirmation_contexts: dict[str, tuple[str, str, str]] = {}
 # 当前请求用户部门：检索侧授权（subject_type=employee 时决定可见知识库范围）
 _current_department: ContextVar[str] = ContextVar("tool_department", default="")
 # 当前请求持有的文档级权限；None 表示可信权限未声明，受限文档拒绝
@@ -200,6 +209,81 @@ def get_tool_idempotency_key() -> str:
     return _current_idempotency_key.get()
 
 
+@contextmanager
+def scoped_tool_request_controls(
+    *, idempotency_key: str = "", confirmation_id: str = "",
+) -> Iterator[None]:
+    """临时绑定协议请求控制值，并在请求边界恢复此前上下文。
+
+    这些值由客户端提供，不能单独授予执行权限；治理层仍须核对可信身份、
+    操作指纹、授权和有效期。
+    """
+    idempotency_token = _current_idempotency_key.set(idempotency_key or "")
+    confirmation_token = _current_tool_confirmation_id.set(
+        confirmation_id or "",
+    )
+    try:
+        yield
+    finally:
+        _current_tool_confirmation_id.reset(confirmation_token)
+        _current_idempotency_key.reset(idempotency_token)
+
+
+def set_tool_confirmation_id(confirmation_id: str) -> None:
+    """绑定认证入口传入的用户确认单 ID。"""
+    _current_tool_confirmation_id.set(confirmation_id or "")
+
+
+def get_tool_confirmation_id() -> str:
+    """当前请求携带的确认单 ID；未绑定时返回空串。"""
+    return _current_tool_confirmation_id.get()
+
+
+def register_tool_confirmation_context(
+    context_ref: str, confirmation_id: str, *, user_id: str, tenant_id: str,
+) -> None:
+    """登记当前图执行的临时确认编号；不会写入 checkpoint 或数据库。"""
+    if not context_ref or not confirmation_id:
+        return
+    with _tool_confirmation_context_lock:
+        _active_tool_confirmation_contexts[context_ref] = (
+            confirmation_id, user_id or "", tenant_id or "",
+        )
+
+
+def release_tool_confirmation_context(context_ref: str) -> None:
+    """图执行结束后删除临时确认编号。"""
+    if not context_ref:
+        return
+    with _tool_confirmation_context_lock:
+        _active_tool_confirmation_contexts.pop(context_ref, None)
+
+
+def _resolve_tool_confirmation_context(
+    context_ref: str, *, user_id: str, tenant_id: str,
+) -> str:
+    if not context_ref:
+        return ""
+    with _tool_confirmation_context_lock:
+        entry = _active_tool_confirmation_contexts.get(context_ref)
+    if entry is None:
+        return ""
+    confirmation_id, owner_id, owner_tenant = entry
+    if owner_id != (user_id or "") or owner_tenant != (tenant_id or ""):
+        return ""
+    return confirmation_id
+
+
+@contextmanager
+def scoped_tool_confirmation_id(confirmation_id: str) -> Iterator[None]:
+    """临时绑定一次确认单，并在请求边界恢复此前值。"""
+    token = _current_tool_confirmation_id.set(confirmation_id or "")
+    try:
+        yield
+    finally:
+        _current_tool_confirmation_id.reset(token)
+
+
 def set_tool_department(department: str) -> None:
     _current_department.set(department or "")
 
@@ -279,6 +363,8 @@ class RequestContext:
     domain_hint: str = ""
     product_id: str = "internal"
     product_source: str = "internal_call"
+    # 只保存随机引用；实际确认编号仅留在在线图执行器内存中。
+    tool_confirmation_ref: str = ""
 
     def bind(self) -> None:
         """把上下文绑定到当前线程的 ContextVar（节点入口 / worker 入口调用）。
@@ -324,6 +410,12 @@ class RequestContext:
         set_tool_domain_hint(self.domain_hint)
         set_product_context(self.product_id, self.product_source)
         set_tool_idempotency_key(self.idempotency_key)
+        confirmation_id = _resolve_tool_confirmation_context(
+            self.tool_confirmation_ref,
+            user_id=self.user_id,
+            tenant_id=self.tenant_id,
+        )
+        set_tool_confirmation_id(confirmation_id)
         set_tool_department(self.department)
         set_tool_permissions(self.permissions)
         set_tool_roles(self.roles)
@@ -343,7 +435,7 @@ class RequestContext:
         """checkpointer 序列化安全形态：剔除 trace/sink 等不可序列化对象。"""
         from backend.core.tool_runtime.deadline import RequestDeadline
 
-        return {
+        safe = {
             "session_id": self.session_id,
             "user_id": self.user_id,
             "tenant_id": self.tenant_id,
@@ -365,3 +457,7 @@ class RequestContext:
                 if isinstance(self.deadline, RequestDeadline) else self.deadline
             ),
         }
+        if self.tool_confirmation_ref:
+            # 不保存 confirmation_id：进程重启或请求结束后该引用无法还原。
+            safe["tool_confirmation_ref"] = self.tool_confirmation_ref
+        return safe

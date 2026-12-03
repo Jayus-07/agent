@@ -19,11 +19,20 @@ import json
 
 import pytest
 
-from backend.config import mcp as MCP_CFG
+from backend.config import mcp as MCP_CFG  # noqa: N812
 from backend.infra import mcp_client
 from backend.tools.search import global_search_tool, zhihu_search_tool
-from backend.tools.search import zhihu as ZHIHU
+from backend.tools.search import zhihu as ZHIHU  # noqa: N812
 from backend.tools.tool_registry import tool_registry
+
+
+@pytest.fixture(autouse=True)
+def _pin_fake_mcp_urls(monkeypatch):
+    """这些离线用例替身 MCP DNS，测试业务语义而不访问公网 DNS。"""
+    monkeypatch.setattr(
+        "backend.tools.url_guard.assert_url_allowed_and_resolve",
+        lambda url, **_kwargs: (url, ("203.0.113.10",)),
+    )
 
 
 @pytest.fixture
@@ -145,6 +154,7 @@ class TestUpstreamContract:
         assert call["kw"]["timeout"] == MCP_CFG.ZHIHU_MCP_TIMEOUT
         assert call["kw"]["ttl"] == MCP_CFG.ZHIHU_MCP_CACHE_TTL
         assert call["kw"]["min_interval"] == MCP_CFG.ZHIHU_MCP_MIN_INTERVAL
+        assert call["kw"]["allow_private"] is False
 
     def test_count_clamped_to_upstream_limit(self, enabled, upstream):
         """超该工具上限的请求本地收敛（zhihu≤10），global 上限 20 由校验放行。"""
@@ -226,7 +236,7 @@ class TestClientExtension:
         captured: dict = {}
 
         async def _fake_call_async(base_url, tool_name, arguments, timeout_s,
-                                   headers=None):
+                                   headers=None, **_kwargs):
             captured["headers"] = headers
             return {"code": 0}
 
@@ -242,7 +252,7 @@ class TestClientExtension:
         captured: dict = {}
 
         async def _fake_call_async(base_url, tool_name, arguments, timeout_s,
-                                   headers=None):
+                                   headers=None, **_kwargs):
             captured["headers"] = headers
             captured["timeout_s"] = timeout_s
             return {"ok": 1}

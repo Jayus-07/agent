@@ -258,6 +258,7 @@ def travel_train_search_tool(
     try:
         payload = call_tool(
             MCP_CFG.TRAIN_MCP_BASE_URL, _UPSTREAM_TOOL, arguments,
+            allow_private=True,
         )
     except McpClientError as e:
         logger.warning("[TrainTool] 上游调用失败: %s", e)
@@ -316,6 +317,7 @@ def travel_train_price_tool(
     try:
         payload = call_tool(
             MCP_CFG.TRAIN_MCP_BASE_URL, _UPSTREAM_PRICE_TOOL, arguments,
+            allow_private=True,
         )
     except McpClientError as e:
         logger.warning("[TrainPriceTool] 上游调用失败: %s", e)

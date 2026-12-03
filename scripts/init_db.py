@@ -5,7 +5,7 @@
 背景
 ----
 项目此前有两套初始化入口，且都是「手抄迁移清单」，已经明显落后于
-`backend/sql/migrations/` 里的真实文件（30 个）：
+`backend/sql/migrations/` 里的真实迁移文件（由目录动态扫描）：
 
   - `docker/init-dbs.sh`：由 postgres 镜像 docker-entrypoint-initdb.d 调用，
     只在**数据卷为空的首次启动**执行一次；缺 003_agent_business / 021~024 /
@@ -91,6 +91,8 @@ MIGRATION_TARGETS: dict[str, str] = {
     "022_feedback_review_candidates.sql": "business",
     "106_approval_tenant_isolation.sql": "business",
     "150_retail_erp_pilot_schema.sql": "business",
+    # MCP 用户确认复用 007 建立的业务库审批账本。
+    "157_mcp_user_confirmation_records.sql": "business",
     # ── agent_memory ──
     "002_agent_memory_schema.sql": "memory",
     "003_agent_memory_seed.sql": "memory",
@@ -393,6 +395,8 @@ MIGRATION_TARGETS: dict[str, str] = {
     "155_travel_v2_featured_templates.sql": "memory",
     # RAG 向量表增加 tsvector 与 GIN 倒排索引
     "156_rag_vectors_tsv_gin.sql": "memory",
+    # MCP 外部连接 OAuth OBO 委托配置，沿用 114 的 memory 库归属。
+    "158_mcp_oauth_on_behalf_of.sql": "memory",
 }
 
 # 数字排序之外需要压到最后执行的（依赖其它迁移先建好的对象）。

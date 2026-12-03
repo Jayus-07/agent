@@ -277,12 +277,17 @@ class TestFCSelection:
         assert out["selection_blocked"] is True
         assert out["_tool_selection"]["reason"] == "model_declined"
 
-    def test_llm_exception_passthrough(self):
+    def test_llm_exception_passthrough(self, monkeypatch):
+        monkeypatch.setattr(ts, "_selector_llm_retries", lambda: 1)
         fake = _FakeLLM([RuntimeError("connection refused")])
+        fake.responses.append(RuntimeError("connection refused"))
         with patch.object(ts, "llm", fake):
             out = tool_selector_node(_state([{"name": "report.generate", "score": 0.7}]))
         assert out["_tool_selection"]["reason"] == "llm_failed"
         assert "resolved_params" not in out
+        assert out["_tool_selection"]["selector_invocation_attempts"] == 2
+        assert out["_tool_selection"]["selector_reported_total_tokens"] == 0
+        assert out["_tool_selection"]["selector_usage_complete"] is False
 
     def test_llm_exception_with_multiple_candidates_requires_clarification(self):
         fake = _FakeLLM([RuntimeError("connection refused")])
@@ -470,6 +475,9 @@ class TestTraceObservability:
         assert snap["source"] == "fc"
         assert snap["capability"] == "report.generate"
         assert snap["model"]  # 模型名已标注
+        assert snap["selector_invocation_attempts"] == 1
+        assert snap["selector_reported_total_tokens"] == 0
+        assert snap["selector_usage_complete"] is False
         # LLM span: 开始 + 结束，挂在 tool_selector 下
         kinds = [s[0] for s in spans]
         assert kinds == ["start", "end"]

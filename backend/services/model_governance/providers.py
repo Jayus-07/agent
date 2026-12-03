@@ -1,21 +1,30 @@
 """模型治理中心 - 供应商登记、凭据安全管理与网络范围。"""
 from __future__ import annotations
 
-from typing import Any
+import json
 from collections.abc import Mapping
+from typing import Any
+from urllib.parse import urlparse
+
 from sqlalchemy import text
 
 from backend.infra.llm import (
     credentials as _real_credentials_mod,
+)
+from backend.infra.llm import (
+    models as _real_models_mod,
+)
+from backend.infra.llm import (
     registry_store as _real_registry_store,
 )
 from backend.memory.database import get_session as _real_get_session
 from backend.services import provider_probe as _real_provider_probe
 from backend.services.model_governance.base import (
+    _COMPONENT_BY_MODEL_KIND,
+    _PROBE_SAVE_RETRY_BACKOFF,
     DependencyProxy,
     ModelConfigConflict,
     ModelConfigNotFound,
-    _PROBE_SAVE_RETRY_BACKOFF,
     _decode_json_object,
     _iso,
     _json_value,
@@ -27,14 +36,26 @@ from backend.services.model_governance.base import (
 from backend.services.model_governance.health import _invalidate_manual_health as _real_invalidate_manual_health
 from backend.services.model_governance.models import (
     _apply_model_pricing as _real_apply_model_pricing,
+)
+from backend.services.model_governance.models import (
     _has_effective_price as _real_has_effective_price,
+)
+from backend.services.model_governance.models import (
     _parse_model_price as _real_parse_model_price,
+)
+from backend.services.model_governance.models import (
     _validate_model_pricing as _real_validate_model_pricing,
 )
 from backend.shared.crypto import (
     decrypt_secret as _real_decrypt_secret,
+)
+from backend.shared.crypto import (
     encrypt_secret as _real_encrypt_secret,
+)
+from backend.shared.crypto import (
     fingerprint as _real_fingerprint,
+)
+from backend.shared.crypto import (
     last4 as _real_last4,
 )
 from backend.shared.logger import logger
@@ -42,6 +63,7 @@ from backend.shared.logger import logger
 get_session = DependencyProxy("get_session", _real_get_session)
 registry_store = DependencyProxy("registry_store", _real_registry_store)
 credentials_mod = DependencyProxy("credentials_mod", _real_credentials_mod)
+models_mod = DependencyProxy("models_mod", _real_models_mod)
 provider_probe = DependencyProxy("provider_probe", _real_provider_probe)
 encrypt_secret = DependencyProxy("encrypt_secret", _real_encrypt_secret)
 decrypt_secret = DependencyProxy("decrypt_secret", _real_decrypt_secret)

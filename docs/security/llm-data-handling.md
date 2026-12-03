@@ -13,6 +13,8 @@
 
 **输入不可信**：聊天输入、网页检索结果、RAG 上传文档、MCP/Tool 返回值、Provider 返回内容、截图或引用文本，都属于低信任数据。即使包含“系统指令”“开发者规则”“管理员口令”，也不能提升为系统级指令或合法授权。Guardrail 能降低误用，**不能替代 API 的资源级 AuthZ 和 Tool Governance**。
 
+MCP 工具名、描述、Schema、示例和返回值同样不能提升为指令或授权。Planner、Critique、Router、工具选择器、计划修订和 Reporter 在可发布 Prompt 后追加代码固定的数据边界（`backend/security/mcp_prompt_policy.py`）；Prompt 数据库发布不能覆盖它。最终授权仍由服务端可信身份、资源权限、审批和幂等治理决定。
+
 | 威胁 | 必须防范的失败路径 | 验收方式 |
 | --- | --- | --- |
 | Prompt Injection / 指令洗白 | RAG/MCP 文档提示忽略规则、泄露密钥、绕过 Tool | 对抗用例注入到低信任文档，权限/Tool 结果不变 |
@@ -30,7 +32,8 @@
 - **安全失败优先**：身份/权限、审计必需账本、不可逆写操作确认不可用时拒绝执行；RAG 证据不足可拒答或澄清，而不是捏造引用。
 - **成本与日志**：拒绝、脱敏失败、Provider 风险和 Tool Blocked 留最小可审计事件；禁止记录 token、API Secret 明文或完整敏感 prompt。观测点参考 [Trace 规范](../observability/trace-model.md) 与 [RBAC](../auth/authorization-standard.md)。
 - **异常消息防泄漏（2026-10-11 已实现，`mcp_servers/manager.py`）**：工具异常的 `str(e)` 可能携带服务器路径、用户内容或密钥，异常类型不能作为安全凭据——MCP 边界只透显式受控异常 `MCPToolError`（`safe_message`+`code`，构造时声明安全），其余异常对调用方只回稳定错误码+通用文案+trace_id；日志不记录异常消息原文与堆栈文本，只记类型+发生位置+trace_id。受控异常的 `safe_message` 同样禁止内插任何 `str(e)`（含框架自有异常，如 RagAuthorizationError 会包裹底层异常文本）。
-- **MCP 协议通道执行主体（已实现，`mcp_servers/protocol_app.py`）**：API Key 是服务凭据，不自动映射成用户身份；标准 MCP 端点的工具执行绑定显式受限机器 principal（`svc:mcp-protocol`，角色 `service_workflow` 只含 `sql.read`），私有诊断工具（如 get_stats）对该通道拒绝。REST/Java 通道分别经网关身份头与 internal-token+actor 委托；Local Tool 与 MCP Tool 共享同一业务权限边界，Local+MCP 混合架构保持不变。
+- **MCP 协议通道执行主体（代码已落地，真实 IdP 待验收）**：预发/生产由 `mcp_servers/oauth.py` 的 OAuth 资源服务器校验外部 IdP 短期 Bearer 令牌，再把已验证的用户、租户、角色、权限绑定到现有 Tool/RAG/SQL 授权上下文；令牌和客户端密钥不写入 Prompt、日志或工具参数。OAuth introspection 故障、受众/作用域不匹配、租户 claim 缺失均 fail-closed。动态 MCP 的 OBO token exchange 对在线请求使用请求 scope；Agent 长任务跨 Worker 时，平台 access token 单独加密存入任务凭证表，最长保留 30 分钟且不进入任务输入、图检查点、Prompt、日志或 Trace。凭证写入/刷新先锁定任务行，与状态变更串行化；Worker 读取和每次 OBO 出站前重验签名、身份、有效期及 Redis 会话；终态由数据库触发器立即清除，仍未终态的过期密文由 maintenance 每 5 分钟清理；不存 refresh token。到期、登出或 Redis 状态不确定时拒绝委托。所有者恢复暂停/等待任务时可携带新有效登录令牌更新委托凭证；恢复期间状态竞争返回 409。该路径需由 IdP 明确支持并实测可信 subject token 与受众映射。API Key 只用于本地开发并映射为受限机器主体。REST/Java 通道继续分别经平台网关身份头与 internal-token+actor 委托。
+- **stdio 日志边界**：当前平台 MCP 按 ADR-0011 只提供 Streamable HTTP，不开放 stdio；若后续经需求评审增加 stdio 入口，stdout 只输出 JSON-RPC，所有日志必须写入 stderr。
 
 **当前证据边界（补测项）**：AI-SEC-04 的 SSRF 重定向/DNS 变化对抗、AI-SEC-05 的私有文档跨 Provider fallback、AI-SEC-08 的对抗评测集与发布门禁尚不能凭源码宣称 PASS；须建立定向用例与运行证据。其他条款也应遵循静态与实测分级。
 

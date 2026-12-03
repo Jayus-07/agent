@@ -6,11 +6,14 @@
      （防止 `http://localhost`、`http://192.168.x.x`、`http://169.254.169.254`
        以及「公网域名解析到内网 IP」的 DNS rebinding 初级变种）
 
-已知限制（文档化，不做过度承诺）：
-  - Crawl4AI/Playwright 出站请求及每一跳重定向会在浏览器路由层复检；
-    生产环境仍应配合出口防火墙 / 代理白名单使用。
-  - TOCTOU：校验后到真实发起请求之间 DNS 可能变化（高级 DNS rebinding）。
-    彻底方案需在代理层 pin IP，超出本次改动范围。
+出站行为边界：
+  - 第一方 MCP 客户端调用（动态与静态）、HTTP API、OAuth OBO 和连接探活必须使用
+    assert_url_allowed_and_resolve() 返回的地址，并通过
+    backend.infra.mcp_pinned_transport 固定实际 TCP 目标；TLS SNI/HTTP Host
+    仍使用原域名，且不跟随重定向。
+  - assert_url_allowed() 只做校验，不会把结果绑定到连接。其他出站调用
+    （如 Crawl4AI/Playwright）仍由各自路由守卫逐跳复检；生产还应配合
+    出口防火墙或代理白名单。
 
 用法:
     from backend.tools.url_guard import assert_url_allowed
@@ -37,6 +40,15 @@ _EXTRA_BLOCKED_V4_NETS = tuple(ipaddress.ip_network(n) for n in (
     "0.0.0.0/8",
 ))
 
+# “显式私网”只放行可路由的组织私网段；不能顺带开放 loopback、link-local、
+# 组播、未指定、共享地址或文档保留地址。
+_EXPLICIT_PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "fc00::/7",
+))
+
 # 可信电商域名后缀白名单
 # 这些公网域名的 DNS 可能被本地 VPN / 广告拦截器劫持到保留 IP 段
 # （如 198.18.x.x RFC 2544 基准测试段），对可信域名跳过 IP 段检查
@@ -57,6 +69,7 @@ _TRUSTED_SUFFIXES = tuple(
 # loopback/元数据地址仍照拦；真实出站流量由本地代理接管）。
 _FAKEIP_V4_NET = ipaddress.ip_network("198.18.0.0/15")
 _FAKEIP_V6_NET = ipaddress.ip_network("2001:2::/48")
+_MAX_RESOLVED_URL_ADDRESSES = 32
 
 
 def _fakeip_aware() -> bool:
@@ -102,44 +115,74 @@ _METADATA_IPS = frozenset({"169.254.169.254", "fd00:ec2::254"})
 def _blocked_reason(ip: ipaddress._BaseAddress, *, allow_private: bool) -> str | None:
     """返回该 IP 的拦截原因；None 表示放行。
 
-    `allow_private=True`（显式私网放行，见 `assert_url_allowed`）时跳过
-    网段判定，但元数据地址仍拦。
+    `allow_private=True`（显式私网放行，见 `assert_url_allowed`）只允许
+    RFC1918 IPv4 与 IPv6 ULA 网段；其余特殊地址仍由通用禁止规则拦截。
     """
     if str(ip) in _METADATA_IPS:
         return "云元数据地址（始终禁止）"
-    if allow_private:
+    if allow_private and any(ip in network for network in _EXPLICIT_PRIVATE_NETS):
         return None
     if _is_forbidden_ip(ip):
         return "内网/保留地址"
     return None
 
 
-def _check_resolved_ips(host: str, *, allow_private: bool = False) -> None:
-    """解析 host 并校验全部解析结果 IP。
-
-    `allow_private=True` 时跳过网段检查（**只能由调用方依据显式勾选传入**，
-    见 assert_url_allowed 的说明），但云元数据地址仍拦。
-    """
+def _resolve_host_ips(host: str) -> tuple[str, ...]:
+    """解析 host，去重并限制地址数量，返回稳定的 IP 字符串列表。"""
     try:
         infos = socket.getaddrinfo(host, None)
     except socket.gaierror as e:
         raise UrlBlockedError(f"域名解析失败: {host} ({e})") from e
 
-    seen_ips = {info[4][0] for info in infos}
-    for ip_str in seen_ips:
+    addresses = tuple(dict.fromkeys(
+        str(ipaddress.ip_address(info[4][0])) for info in infos
+    ))
+    if not addresses:
+        raise UrlBlockedError(f"域名解析未返回地址: {host}")
+    if len(addresses) > _MAX_RESOLVED_URL_ADDRESSES:
+        raise UrlBlockedError(
+            f"域名解析地址数超过 {_MAX_RESOLVED_URL_ADDRESSES}: {host}"
+        )
+    return addresses
+
+
+def _validate_resolved_ips(
+    host: str, addresses: tuple[str, ...], *, allow_private: bool = False,
+) -> None:
+    """校验全部解析结果 IP，不因一个可用公网地址忽略危险地址。"""
+    for ip_str in addresses:
         try:
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
-            raise UrlBlockedError(f"非常规地址格式: {ip_str}")
+            raise UrlBlockedError(f"非常规地址格式: {ip_str}") from None
         reason = _blocked_reason(ip, allow_private=allow_private)
         if reason is not None:
-            raise UrlBlockedError(f"目标 {host} 解析到{reason} {ip}，已拦截（SSRF 防护）")
+            raise UrlBlockedError(
+                f"目标 {host} 解析到{reason} {ip}，已拦截（SSRF 防护）"
+            )
+
+
+def _check_resolved_ips(
+    host: str, *, allow_private: bool = False,
+) -> tuple[str, ...]:
+    """解析 host 并校验全部解析结果 IP。
+
+    `allow_private=True` 时只放行 RFC1918 / IPv6 ULA 地址；loopback、
+    link-local、组播、未指定、保留和云元数据地址仍会被拦截。
+    """
+    addresses = _resolve_host_ips(host)
+    _validate_resolved_ips(host, addresses, allow_private=allow_private)
+    return addresses
 
 
 def assert_url_allowed(
     url: str, *, allow_private: bool = False, allow_trusted_hosts: bool = True,
 ) -> str:
     """校验 URL 是否允许出站抓取。通过则原样返回，否则抛 UrlBlockedError。
+
+    本函数不固定后续 HTTP 连接使用的 DNS 地址。需要消除校验与连接之间
+    的 DNS rebinding 窗口时，使用 assert_url_allowed_and_resolve() 并将返回
+    的地址传给固定目标传输层。
 
     校验内容：
       1. URL 可解析、scheme 在白名单（http/https）
@@ -153,7 +196,8 @@ def assert_url_allowed(
     的 provider 实例使用（自托管 vLLM / Ollama / 内网中转站）。语义边界：
 
       - 只放开 **IP 网段**，不放开协议：scheme 白名单、控制字符拦截**照常生效**
-      - 云元数据地址（`_METADATA_IPS`）**始终拦截**，与本参数无关
+      - 只放行 RFC1918 IPv4 与 IPv6 ULA；loopback、link-local、组播、
+        未指定、保留和云元数据地址仍**始终拦截**
       - ⚠️ 调用方必须让本参数来自一个**显式、可审计的选择**（DB 的
         `network_scope='private'`），**绝不可**写成「解析出来是私网就自动放行」——
         那会让「公网域名解析到内网 IP」的 DNS rebinding 直接绕过防护
@@ -198,6 +242,46 @@ def assert_url_allowed(
         _check_resolved_ips(host, allow_private=allow_private)
 
     return url
+
+
+def assert_url_allowed_and_resolve(
+    url: str, *, allow_private: bool = False, allow_trusted_hosts: bool = True,
+) -> tuple[str, tuple[str, ...]]:
+    """校验 URL 并返回本次请求必须使用的已校验目标 IP。
+
+    需要绑定到实际 TCP 连接的出站调用应使用此函数，并把返回的 IP 集合交给
+    固定目标传输层；这样 DNS 在校验后变化也不会改变实际连接地址。TLS 的 SNI
+    与 HTTP Host 仍由原 URL 域名提供。
+    """
+    if not url or not isinstance(url, str):
+        raise UrlBlockedError("URL 为空或类型非法")
+    url = url.strip()
+    if any(ord(c) < 0x20 for c in url):
+        raise UrlBlockedError("URL 含控制字符")
+    try:
+        parsed = urlparse(url)
+    except ValueError as e:
+        raise UrlBlockedError(f"URL 解析失败: {e}") from e
+    if parsed.scheme.lower() not in ALLOWED_SCHEMES:
+        raise UrlBlockedError(
+            f"不允许的 scheme: {parsed.scheme or '(空)'}（白名单: http/https）"
+        )
+    host = parsed.hostname
+    if not host:
+        raise UrlBlockedError("URL 缺少 host")
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        addresses = (str(ip),)
+    else:
+        addresses = _resolve_host_ips(host)
+
+    if not (allow_trusted_hosts and _is_trusted_host(host)):
+        _validate_resolved_ips(host, addresses, allow_private=allow_private)
+    return url, addresses
 
 
 def is_url_allowed(url: str, *, allow_private: bool = False) -> bool:

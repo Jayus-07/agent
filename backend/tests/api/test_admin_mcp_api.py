@@ -84,6 +84,7 @@ class TestSsrfGuard:
         assert r.status_code == 400
         assert "SSRF" in r.json()["message"]
 
+
     def test_create_connection_blocks_metadata_url(self, client):
         r = client.post(
             "/admin/mcp/connections", headers=ADMIN_HEADERS,
@@ -127,6 +128,67 @@ class TestSsrfGuard:
             json={"base_url": "http://192.168.1.1:8000/mcp",
                   "network_scope": "public"})
         assert r.status_code == 400
+
+
+class TestAuthenticatedTransport:
+    def test_create_connection_rejects_bearer_over_http_in_production(
+        self, client, monkeypatch,
+    ):
+        from backend.app.api.routes.admin_mcp_subroutes import connection_routes
+
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        monkeypatch.setattr(
+            connection_routes, "_validate_connection_url",
+            lambda *_args: None,
+        )
+        monkeypatch.setattr(
+            connection_routes, "_validate_egress_allowlist",
+            lambda *_args: None,
+        )
+
+        response = client.post(
+            "/admin/mcp/connections",
+            headers=ADMIN_HEADERS,
+            json={
+                "name": "insecure-bearer",
+                "base_url": "http://mcp.example.test/mcp",
+                "auth_type": "static_bearer",
+                "secret": "test-token",
+            },
+        )
+
+        assert response.status_code == 400
+        assert "必须使用 HTTPS" in response.json()["message"]
+
+    def test_update_cannot_add_bearer_to_http_connection(
+        self, client, monkeypatch,
+    ):
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        monkeypatch.setattr(
+            admin_mcp,
+            "_load_connection",
+            lambda *_args: {
+                "id": "mcp_conn_http",
+                "name": "legacy-http",
+                "base_url": "http://mcp.example.test/mcp",
+                "transport": "streamable_http",
+                "auth_type": "none",
+                "auth_config": {},
+                "network_scope": "public",
+                "enabled": True,
+                "status": "connected",
+                "secret_fingerprint": None,
+            },
+        )
+
+        response = client.put(
+            "/admin/mcp/connections/mcp_conn_http",
+            headers=ADMIN_HEADERS,
+            json={"auth_type": "static_bearer", "secret": "test-token"},
+        )
+
+        assert response.status_code == 400
+        assert "必须使用 HTTPS" in response.json()["message"]
 
 
 class TestEgressAllowlist:
@@ -201,6 +263,7 @@ class TestEgressAllowlist:
     def test_validate_function_exact_wildcard_case_insensitive(self, monkeypatch):
         from backend.app.api.routes.admin_mcp import _validate_egress_allowlist
 
+        monkeypatch.setenv("ENVIRONMENT", "development")
         monkeypatch.setenv("MCP_EGRESS_ALLOWLIST", self.ALLOWLIST)
         # 命中：精确 / 后缀通配 / 大小写不敏感 —— 全部不抛
         _validate_egress_allowlist("https://mcp.example.com/mcp")
@@ -213,12 +276,29 @@ class TestEgressAllowlist:
         with pytest.raises(ValueError, match="出口白名单"):
             _validate_egress_allowlist("https://trusted.io/mcp")
 
+    def test_production_egress_allowlist_requires_exact_hosts(self, monkeypatch):
+        from backend.app.api.routes.admin_mcp import _validate_egress_allowlist
+
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        monkeypatch.setenv("MCP_EGRESS_ALLOWLIST", "*.com")
+        with pytest.raises(ValueError, match="精确 Host"):
+            _validate_egress_allowlist("https://api.example.com/mcp")
+
     def test_validate_function_noop_when_unset(self, monkeypatch):
         from backend.app.api.routes.admin_mcp import _validate_egress_allowlist
 
         monkeypatch.delenv("MCP_EGRESS_ALLOWLIST", raising=False)
-        # 未配置 = 不启用：任意 host 不抛（历史行为零变化）
+        monkeypatch.setenv("ENVIRONMENT", "development")
+        # 开发环境允许无白名单联调。
         _validate_egress_allowlist("https://anything.example.net/mcp")
+
+    def test_deployment_requires_allowlist(self, monkeypatch):
+        from backend.app.api.routes.admin_mcp import _validate_egress_allowlist
+
+        monkeypatch.delenv("MCP_EGRESS_ALLOWLIST", raising=False)
+        monkeypatch.setenv("ENVIRONMENT", "staging")
+        with pytest.raises(ValueError, match="白名单未配置"):
+            _validate_egress_allowlist("https://mcp.example.com/mcp")
 
 
 class TestInputValidation:

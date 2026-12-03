@@ -5,12 +5,13 @@
   - 参数渲染严格按 invocation 模板：path/query/headers 只允许 {name} 引用
     已声明参数；POST 的 JSON body 取 body_from 指定的参数整体；
   - 未在模板中引用的参数不进请求（防参数走私），缺模板参数显式报错；
-  - httpx trust_env=False 直连（与 mcp_client 同模式，防止系统代理架空
-    url_guard 的逐 IP SSRF 校验）；目标 URL 的最终校验在调用点由
-    skill 层完成（连接登记时已过 url_guard，此处防 DNS rebinding）。
+  - httpx trust_env=False 直连（与 mcp_client 同模式，避免系统代理改变目标）；
+    动态 MCP 调用传入运行时重新校验的 DNS 地址，并固定到实际 TCP 连接，
+    目标域名仍用于 HTTP Host 与 TLS SNI。
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from typing import Any
@@ -19,10 +20,15 @@ from urllib.parse import quote
 from backend.shared.logger import logger
 
 _TEMPLATE_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+_RESPONSE_READ_CHUNK_BYTES = 64 * 1024
 
 
 class HttpToolError(RuntimeError):
     """HTTP API 工具调用失败（连接/超时/上游错误/映射错误统一收口）。"""
+
+
+class HttpToolOutcomeUnknownError(HttpToolError):
+    """HTTP 写请求已发出但没有明确成功结果；必须阻止盲目重试。"""
 
 
 def _render_template(value: str, arguments: dict[str, Any]) -> str:
@@ -65,12 +71,18 @@ def invoke_http_tool(
     *,
     timeout_s: float,
     headers: dict[str, str] | None = None,
+    side_effect: bool = False,
+    idempotency_key: str = "",
+    pinned_addresses: tuple[str, ...] | None = None,
+    allow_private: bool = False,
 ) -> Any:
     """按审核过的 invocation 发起 HTTP 请求并返回归一结果。
 
-    返回 JSON（dict/list）或文本。2xx 之外抛 HttpToolError（含状态码）。
+    返回 JSON（dict/list）或文本。响应按解压后字节数限制，错误不暴露 URL。
     """
     import httpx
+
+    from backend.config.mcp import MCP_UPSTREAM_MAX_RESPONSE_BYTES
 
     method = str((invocation or {}).get("method") or "").upper()
     if method not in {"GET", "POST", "PUT"}:
@@ -85,6 +97,12 @@ def invoke_http_tool(
     }
     for key, value in (headers or {}).items():
         req_headers[key] = value  # 凭据头最后注入，配置面不可覆盖
+    if idempotency_key:
+        req_headers = {
+            key: value for key, value in req_headers.items()
+            if key.lower() != "idempotency-key"
+        }
+        req_headers["Idempotency-Key"] = idempotency_key
 
     json_body = None
     body_from = str(invocation.get("body_from") or "")
@@ -104,33 +122,119 @@ def invoke_http_tool(
 
     started = time.perf_counter()
     try:
-        with httpx.Client(trust_env=False, timeout=timeout_s) as client:
-            response = client.request(
-                method, url, params=query or None, headers=req_headers or None,
-                json=json_body,
+        transport = None
+        if pinned_addresses is not None:
+            from urllib.parse import urlparse
+
+            from backend.infra.mcp_pinned_transport import (
+                create_pinned_sync_transport,
             )
-    except httpx.TimeoutException as exc:
+
+            host = urlparse(url).hostname
+            if not host:
+                raise HttpToolError("HTTP 工具目标 URL 缺少 Host")
+            transport = create_pinned_sync_transport(
+                host, pinned_addresses, allow_private=allow_private,
+            )
+        client_options = {
+            "trust_env": False,
+            "timeout": timeout_s,
+            "follow_redirects": False,
+        }
+        if transport is not None:
+            client_options["transport"] = transport
+        with httpx.Client(**client_options) as client:
+            with client.stream(
+                method, url, params=query or None,
+                headers=req_headers or None, json=json_body,
+            ) as response:
+                if not 200 <= response.status_code < 300:
+                    if side_effect:
+                        raise HttpToolOutcomeUnknownError(
+                            "HTTP 上游写操作未返回确定成功结果，执行状态需要核对"
+                        )
+                    raise HttpToolError(
+                        f"HTTP 工具上游返回状态码 {response.status_code}；"
+                        "请检查上游权限、参数和服务状态"
+                    )
+
+                content_length = response.headers.get("content-length", "")
+                try:
+                    declared_bytes = int(content_length)
+                except (TypeError, ValueError):
+                    declared_bytes = 0
+                if declared_bytes > MCP_UPSTREAM_MAX_RESPONSE_BYTES:
+                    if side_effect:
+                        raise HttpToolOutcomeUnknownError(
+                            "HTTP 上游已响应，但结果超过平台大小上限；"
+                            "请核对执行结果，勿盲目重试"
+                        )
+                    raise HttpToolError(
+                        "HTTP 工具响应超过平台大小上限；请添加分页、"
+                        "字段裁剪或缩小数据范围后重试"
+                    )
+
+                body = bytearray()
+                for chunk in response.iter_bytes(
+                    chunk_size=_RESPONSE_READ_CHUNK_BYTES,
+                ):
+                    if len(body) + len(chunk) > MCP_UPSTREAM_MAX_RESPONSE_BYTES:
+                        if side_effect:
+                            raise HttpToolOutcomeUnknownError(
+                                "HTTP 上游已响应，但结果超过平台大小上限；"
+                                "请核对执行结果，勿盲目重试"
+                            )
+                        raise HttpToolError(
+                            "HTTP 工具响应超过平台大小上限；请添加分页、"
+                            "字段裁剪或缩小数据范围后重试"
+                        )
+                    body.extend(chunk)
+
+                raw_body = bytes(body)
+                content_type = response.headers.get("content-type", "").lower()
+                try:
+                    payload: Any = (
+                        json.loads(raw_body)
+                        if "json" in content_type
+                        else raw_body.decode(
+                            response.encoding or "utf-8", errors="replace",
+                        )
+                    )
+                except (ValueError, UnicodeDecodeError):
+                    payload = raw_body.decode(
+                        response.encoding or "utf-8", errors="replace",
+                    )
+                status_code = response.status_code
+    except httpx.TimeoutException:
+        if side_effect:
+            raise HttpToolOutcomeUnknownError(
+                "HTTP 上游写操作结果不确定，已阻止盲目重试"
+            ) from None
         raise HttpToolError(
-            f"HTTP 工具超时（>{timeout_s}s）: {method} {url}") from exc
+            f"HTTP 工具超时（>{timeout_s}s）；请检查上游响应时间或调整工具超时配置"
+        ) from None
     except Exception as exc:  # noqa: BLE001 — 连接层异常统一收口
+        if isinstance(exc, HttpToolError):
+            raise
+        if side_effect:
+            raise HttpToolOutcomeUnknownError(
+                "HTTP 上游写操作结果不确定，已阻止盲目重试"
+            ) from None
         raise HttpToolError(
-            f"HTTP 工具调用失败: {method} {url} — "
-            f"{type(exc).__name__}: {exc}") from exc
+            "HTTP 工具连接失败；请检查企业出口配置、DNS、TLS 和上游健康状态"
+        ) from None
 
     elapsed = int((time.perf_counter() - started) * 1000)
-    if response.status_code >= 400:
-        raise HttpToolError(
-            f"HTTP 工具上游错误 {method} {url}: HTTP {response.status_code}")
-    content_type = response.headers.get("content-type", "")
-    try:
-        payload: Any = (
-            response.json() if "json" in content_type else response.text
-        )
-    except ValueError:
-        payload = response.text
-    logger.info("[HttpTool] %s %s -> %d (%dms)",
-                method, url, response.status_code, elapsed)
+    logger.info(
+        "[HttpTool] method=%s status=%d response_bytes=%d elapsed_ms=%d",
+        method, status_code, len(raw_body), elapsed,
+    )
     return payload
 
 
-__all__ = ["HttpToolError", "invoke_http_tool", "render_path"]
+__all__ = [
+    "HttpToolError",
+    "HttpToolOutcomeUnknownError",
+    "invoke_http_tool",
+    "render_path",
+]

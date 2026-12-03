@@ -87,6 +87,7 @@ class ToolSpec:
     circuit_failure_threshold: int = 5
     circuit_cooldown_seconds: float = 30.0
     idempotency_required: bool = False
+    idempotency_required_always: bool = False
     audit_policy: dict[str, str] = field(default_factory=dict)
     auto_params: tuple[str, ...] = ()
 
@@ -96,11 +97,21 @@ class ToolSpec:
         value = params.get(field_name)
         if value is not None and str(value) in self.operation_by:
             return self.operation_by[str(value)]
+        if (
+            self.capability.startswith("mcp.")
+            and self.operation_by
+        ):
+            # action 缺失、映射缺项或契约漂移时，动态 MCP 不能回退成只读。
+            return Operation.EXTERNAL_WRITE
         return self.operation
 
     def effective_risk(self, params: dict[str, Any]) -> RiskLevel:
         action = str(params.get("action", ""))
-        operation = self.effective_operation(params).value
+        effective_operation = self.effective_operation(params)
+        if effective_operation is Operation.EXTERNAL_WRITE:
+            # 动作缺失或不匹配时不信任审核的低风险默认值。
+            return RiskLevel.R3
+        operation = effective_operation.value
         return self.risk_by.get(action, self.risk_by.get(operation, self.risk_level))
 
     def effective_confirmation_policy(self, params: dict[str, Any]) -> ApprovalPolicy:
@@ -111,6 +122,13 @@ class ToolSpec:
             self.confirmation_by.get(operation, self.confirmation_policy),
         )
 
+    def requires_idempotency_for(self, params: dict[str, Any]) -> bool:
+        """副作用动作必须幂等；显式全局要求也适用于只读动作。"""
+        return (
+            self.idempotency_required_always
+            or self.effective_operation(params).value != "read"
+        )
+
     @property
     def requires_confirmation(self) -> bool:
         return self.risk_level in (RiskLevel.R2, RiskLevel.R3) or (
@@ -119,6 +137,7 @@ class ToolSpec:
         )
 
     def requires_confirmation_for(self, params: dict[str, Any]) -> bool:
+        # 写操作始终需要幂等；只有高风险或显式要求审批的动作进入 HITL。
         return self.effective_risk(params) in (RiskLevel.R2, RiskLevel.R3) or (
             self.effective_confirmation_policy(params)
             in (ApprovalPolicy.USER_CONFIRMATION, ApprovalPolicy.DUAL)
