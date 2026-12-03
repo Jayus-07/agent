@@ -544,7 +544,7 @@ MCP_OAUTH_RESOURCE_URL_DATA=https://mcp.example.com/mcp/domains/data
 MCP_OAUTH_RESOURCE_URL_RESULTS=https://mcp.example.com/mcp/domains/results
 MCP_OAUTH_INTROSPECTION_URL=https://identity.example.com/introspect
 MCP_OAUTH_CLIENT_ID=mcp-production
-MCP_OAUTH_CLIENT_SECRET=do-not-print-this-secret
+MCP_OAUTH_CLIENT_SECRET=example-ci-client-secret
 MCP_ALLOWED_HOSTS=
 MCP_EGRESS_ALLOWLIST=mcp.example.com,mcp-backup.example.net
 COMPOSE_PROFILES=mcp-domains
@@ -597,7 +597,7 @@ def test_production_env_preflight_checks_mode_and_encryption_key(tmp_path):
     assert invalid.returncode == 1
     assert "SECRETS_ENCRYPTION_KEY" in invalid.stderr
     assert "change_me" not in invalid.stdout + invalid.stderr
-    assert "do-not-print-this-secret" not in invalid.stdout + invalid.stderr
+    assert "example-ci-client-secret" not in invalid.stdout + invalid.stderr
 
 
 def test_production_env_preflight_rejects_mcp_auth_downgrade_and_bad_routes(tmp_path):
@@ -620,7 +620,7 @@ def test_production_env_preflight_rejects_mcp_auth_downgrade_and_bad_routes(tmp_
         "MCP_OAUTH_ISSUER_URL=",
     )
     invalid_env = invalid_env.replace(
-        "MCP_OAUTH_CLIENT_SECRET=do-not-print-this-secret",
+        "MCP_OAUTH_CLIENT_SECRET=example-ci-client-secret",
         "MCP_OAUTH_CLIENT_SECRET=",
     )
     env_file.write_text(invalid_env, encoding="utf-8")
@@ -639,7 +639,7 @@ def test_production_env_preflight_rejects_mcp_auth_downgrade_and_bad_routes(tmp_
     assert "MCP_OAUTH_ISSUER_URL must be configured" in result.stderr
     assert "MCP_OAUTH_CLIENT_SECRET must be configured" in result.stderr
     assert "MCP_OAUTH_RESOURCE_URL_DATA path must be /mcp/domains/data" in result.stderr
-    assert "do-not-print-this-secret" not in result.stdout + result.stderr
+    assert "example-ci-client-secret" not in result.stdout + result.stderr
 
 
 def test_domain_profile_does_not_require_compat_resource_or_host(tmp_path):
@@ -661,7 +661,7 @@ def test_domain_profile_does_not_require_compat_resource_or_host(tmp_path):
     )
 
     assert result.returncode == 0, result.stderr
-    assert "do-not-print-this-secret" not in result.stdout + result.stderr
+    assert "example-ci-client-secret" not in result.stdout + result.stderr
 
 
 def test_production_preflight_rejects_compat_only_profile(tmp_path):
@@ -725,7 +725,7 @@ def test_domain_profile_rejects_missing_or_invalid_domain_resources(tmp_path):
         )
         assert result.returncode == 1
         assert expected_error in result.stderr
-        assert "do-not-print-this-secret" not in result.stdout + result.stderr
+        assert "example-ci-client-secret" not in result.stdout + result.stderr
 
 
 def test_production_env_preflight_requires_explicit_oauth_and_egress_allowlist(
@@ -779,7 +779,7 @@ def test_production_env_preflight_requires_explicit_oauth_and_egress_allowlist(
         )
         assert result.returncode == 1
         assert expected_error in result.stderr
-        assert "do-not-print-this-secret" not in result.stdout + result.stderr
+        assert "example-ci-client-secret" not in result.stdout + result.stderr
 
 
 def test_release_gate_migration_uses_compose_production_environment(monkeypatch):
