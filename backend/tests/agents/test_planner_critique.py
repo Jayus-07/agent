@@ -317,6 +317,80 @@ class TestCritiqueNode:
         assert result["_plan_changed"] is True
         assert result["plan"]["edges"]["2"] == ["1"]
 
+    def test_large_catalog_critique_reuses_plan_and_router_candidates(
+        self, monkeypatch,
+    ):
+        from types import SimpleNamespace
+
+        from backend.core import product_context
+        from backend.orchestration.router import manifest
+
+        visible = tuple(f"cap_{index}" for index in range(24))
+        plan = {
+            "nodes": {
+                "1": {"step_id": "1", "capability": "cap_20",
+                      "description": "检查数据", "params": {}},
+                "2": {"step_id": "2", "capability": "cap_19",
+                      "description": "生成报告", "params": {}},
+            },
+            "edges": {"2": ["99"]},
+        }
+        state = {
+            "question": "检查数据并生成报告",
+            "plan": plan,
+            "route_decision": {
+                "candidates": [
+                    {"name": "cap_23"},
+                    {"name": "cap_22"},
+                ],
+            },
+        }
+        captured = {}
+
+        monkeypatch.setattr(
+            manifest,
+            "effective_manifest",
+            lambda: SimpleNamespace(planner_visible_capability_names=visible),
+        )
+        monkeypatch.setattr(
+            product_context,
+            "filter_capabilities_for_state",
+            lambda names, _state: names,
+        )
+        monkeypatch.setattr(
+            product_context, "product_id_from_state", lambda _state: "agent",
+        )
+        monkeypatch.setattr(critique_mod, "_run_rules", lambda *_args: ["bad edges"])
+        monkeypatch.setattr(
+            critique_mod, "_auto_fix_plan", lambda current, *_args: current,
+        )
+        monkeypatch.setattr(
+            critique_mod, "_normalize_plan", lambda current, **_kwargs: current,
+        )
+        monkeypatch.setattr(
+            critique_mod, "_depth_backstop", lambda current: (current, False),
+        )
+
+        def _capture_schema(names, candidates, *, plan=None):
+            captured["visible"] = names
+            captured["candidates"] = candidates
+            captured["plan"] = plan
+            return "bounded schema"
+
+        monkeypatch.setattr(
+            planner_mod,
+            "_format_capabilities_schema_for_context",
+            _capture_schema,
+        )
+        fake = _FakeLLM([json.dumps(plan)])
+        with patch.object(critique_mod, "llm", fake):
+            critique_node(state)
+
+        assert captured["visible"] == visible
+        assert captured["candidates"] == state["route_decision"]["candidates"]
+        assert captured["plan"] == plan
+        assert "bounded schema" in fake.calls[0][0][1]
+
     def test_llm_failure_returns_rule_fixed_plan(self):
         state = _plan(
             {

@@ -8,7 +8,7 @@ lambda、漏传 token，readiness 单测全部绕过 main() 的 checks 装配与
 点从生产部署提前到 CI：
 
 - checks 装配 TypeError（漏包 lambda / 漏传 token）当场抛出
-- fail-fast 自检通过后 12 个 gate 全部被调用、结果进 RESULTS
+- fail-fast 自检通过后 13 个 gate 全部被调用、结果进 RESULTS
 - 落库走 --no-record 跳过；所有 IO 均为 mock，不触达真实环境
 """
 import json
@@ -22,6 +22,7 @@ GATE_NAMES = [
     "Gate0_BuildIdentity", "Gate1_Migration", "Gate2_Auth", "Gate3_Tenant",
     "Gate4_Chat", "Gate5_RAG", "Gate6_SQL", "Gate7_CS", "Gate8_Travel",
     "Gate10_TaskRuntime", "Gate11_Model", "Gate12_Observability",
+    "Gate13_MCP",
 ]
 
 
@@ -43,6 +44,7 @@ def smoke_env(monkeypatch):
     for fn_name in (
         "g0_build", "g1_migration", "g2_auth", "g3_tenant", "g_domain",
         "g8_travel_direct", "g10_task", "g11_model", "g12_observability",
+        "g13_mcp",
     ):
         monkeypatch.setattr(gate, fn_name, spy(fn_name))
     monkeypatch.setattr(
@@ -55,12 +57,12 @@ def smoke_env(monkeypatch):
 
 
 def test_main_runs_all_gates_and_passes(smoke_env):
-    """main() 完整跑通：12 个 gate 全部被调度且 PASS，退出码 0。"""
+    """main() 完整跑通：13 个 gate 全部被调度且 PASS，退出码 0。"""
     rc = gate.main()
     assert rc == 0, f"main 应全 PASS（mock 全 True），DETAIL={gate.DETAIL}"
     assert gate.RESULTS == {name: True for name in GATE_NAMES}
-    # g_domain 被 g4/g5/g6/g7 复用，共 12 次 gate 调用
-    assert len(smoke_env) == 12
+    # g_domain 被 g4/g5/g6/g7 复用，共 13 次 gate 调用
+    assert len(smoke_env) == 13
 
 
 def test_main_reports_failure_and_exit_code(smoke_env, monkeypatch):

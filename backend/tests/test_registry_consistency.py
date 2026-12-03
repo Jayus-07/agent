@@ -57,8 +57,7 @@ class TestSkillToolAlignment:
 
 class TestMcpListToolsDerivation:
     def test_rag_search_knowledge_derived_from_tool(self):
-        """search_knowledge 参数定义必须等于 tool args_schema 派生结果，
-        手写回去会导致本测试失败（这就是防漂移断言）。"""
+        """参数 Schema 必须由 tool 派生；外部描述可补充业务边界。"""
         from mcp_servers.servers.rag import RAGMCPServer
         from mcp_servers.schema_adapter import langchain_tool_to_mcp_meta
         from backend.tools.rag import search_knowledge_tool
@@ -66,9 +65,16 @@ class TestMcpListToolsDerivation:
         tools = {t["name"]: t for t in RAGMCPServer().list_tools()}
         expected = langchain_tool_to_mcp_meta(
             search_knowledge_tool, name="search_knowledge",
-            description="从知识库检索 + LLM 生成回答",
         )
-        assert tools["search_knowledge"] == expected
+        actual = tools["search_knowledge"]
+        assert actual["name"] == expected["name"]
+        assert actual["parameters"] == expected["parameters"]
+        assert actual["input_schema"] == expected["input_schema"]
+        assert "已授权知识库" in actual["description"]
+        assert "不用于读取文档目录" in actual["description"]
+        assert actual["audit"] == {
+            "operation": "read", "risk": "R1", "approval": "none",
+        }
 
     def test_derived_params_match_tool_semantics(self):
         """派生结果保留必填/默认值语义（question 必填、kb_id 默认 default）。"""
@@ -87,9 +93,42 @@ class TestMcpListToolsDerivation:
 
         tools = {t["name"]: t for t in SQLMCPServer().list_tools()}
         expected = langchain_tool_to_mcp_meta(
-            sql_query_tool, name="sql_query", description="自然语言转 SQL 并执行",
+            sql_query_tool, name="sql_query",
         )
-        assert tools["sql_query"] == expected
+        actual = tools["sql_query"]
+        assert actual["name"] == expected["name"]
+        assert actual["parameters"] == expected["parameters"]
+        assert actual["input_schema"] == expected["input_schema"]
+        assert "只读查询" in actual["description"]
+        assert "不能用于写入" in actual["description"]
+        assert actual["audit"] == {
+            "operation": "read", "risk": "R1", "approval": "none",
+        }
+
+    def test_schema_adapter_preserves_json_schema_constraints(self):
+        """MCP 元数据保留约束，供协议发现和执行校验共用。"""
+        from types import SimpleNamespace
+
+        from pydantic import BaseModel, Field
+
+        from mcp_servers.schema_adapter import langchain_tool_to_mcp_meta
+
+        class Args(BaseModel):
+            mode: str = Field(default="safe", pattern="^(safe|strict)$")
+            limit: int = Field(ge=1, le=25)
+
+        meta = langchain_tool_to_mcp_meta(
+            SimpleNamespace(
+                args_schema=Args,
+                description="查询有限范围内的记录",
+                name="query_records",
+            ),
+        )
+
+        assert meta["input_schema"]["properties"]["limit"]["minimum"] == 1
+        assert meta["input_schema"]["properties"]["limit"]["maximum"] == 25
+        assert meta["parameters"]["mode"]["pattern"] == "^(safe|strict)$"
+        assert meta["parameters"]["limit"]["required"] is True
 
 
 # ==================== 4. 协议端点 == manager.discover() ====================

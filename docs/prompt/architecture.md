@@ -153,6 +153,12 @@ template: |
 
 `tracer.finish()` 在 trace 结束时调用 `collect_prompt_usage()` 将 prompt 使用记录附加到 span metadata，实现 prompt 版本与 trace 的关联。
 
+## MCP 与工具内容的代码固定边界
+
+Planner、Critique、工具选择器、Router、计划修订和 Reporter 在可发布 Prompt 后追加 `backend/security/mcp_prompt_policy.py` 中的代码固定规则。该规则把工具名、描述、Schema、示例及工具返回内容界定为待处理数据，不能借此改变系统规则、授权范围、审批状态或幂等状态。
+
+这条安全边界不属于可由数据库发布覆盖的 Prompt 模板；调整规则必须改代码并通过对应回归。Trace 以 `security.mcp_untrusted_data_boundary@1 (source=code)` 记录版本，不记录规则之外的敏感 Prompt 内容。该记录是代码策略版本标记，不是 `PROMPT_REGISTRY` 中可编辑的 Prompt。
+
 ## Evaluation Integration
 
 `EvalReport.prompt_versions` 字段记录评估时活跃的 prompt 版本快照。

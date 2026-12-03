@@ -46,14 +46,29 @@ def _start(handler) -> ThreadingHTTPServer:
     return server
 
 
-def test_redirect_target_is_never_contacted():
+def _allow_loopback_test_fixture(monkeypatch):
+    """探活集成测试使用本地监听器；loopback 策略由 URL 守卫单测覆盖。"""
+    from backend.tools import url_guard
+
+    original = url_guard._is_forbidden_ip
+    monkeypatch.setattr(
+        url_guard,
+        "_is_forbidden_ip",
+        lambda ip: original(ip) and not ip.is_loopback,
+    )
+
+
+def test_redirect_target_is_never_contacted(monkeypatch):
     """公网地址 302 重定向到"私网"监听器：目标不得收到请求，探活仍可达。"""
+    _allow_loopback_test_fixture(monkeypatch)
     private = _start(_CountingHandler)
     redirector = _start(_RedirectHandler)
     _RedirectHandler.target = f"http://127.0.0.1:{private.server_address[1]}/"
     try:
         elapsed, ok, error = probe_http_api(
-            f"http://127.0.0.1:{redirector.server_address[1]}/", None)
+            f"http://127.0.0.1:{redirector.server_address[1]}/", None,
+            allow_private=True,
+        )
         assert ok is True, f"3xx 本身应按可达语义返回 ok: {error}"
         assert elapsed >= 0
         assert _CountingHandler.hits == 0, (
@@ -65,12 +80,15 @@ def test_redirect_target_is_never_contacted():
         redirector.server_close()
 
 
-def test_normal_endpoint_probes_ok():
+def test_normal_endpoint_probes_ok(monkeypatch):
     """正常 200 端点：探活成功（回归正例）。"""
+    _allow_loopback_test_fixture(monkeypatch)
     server = _start(_CountingHandler)
     try:
         elapsed, ok, error = probe_http_api(
-            f"http://127.0.0.1:{server.server_address[1]}/", None)
+            f"http://127.0.0.1:{server.server_address[1]}/", None,
+            allow_private=True,
+        )
         assert ok is True, error
         assert _CountingHandler.hits == 1
     finally:

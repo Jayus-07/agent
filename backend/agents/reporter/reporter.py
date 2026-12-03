@@ -18,11 +18,16 @@ import re
 from collections.abc import Mapping
 from html import escape
 
-from backend.infra.llm import llm
 from langchain_core.messages import AIMessage
-from backend.shared.logger import logger
+
 from backend.agents.reporter.context_filter import filter_step_results
+from backend.infra.llm import llm
 from backend.prompts.service import prompt_service
+from backend.security.mcp_prompt_policy import (
+    append_mcp_untrusted_data_policy,
+    mcp_untrusted_data_policy,
+)
+from backend.shared.logger import logger
 
 # 工具输出头部的机器标记（tools/rag.py 附带），与「### 参考文献」同属文本
 # 协议：本模块负责在透传给用户 / 喂给汇总 LLM 前剥离；done 帧侧解析在
@@ -42,6 +47,12 @@ def _ensure_structured_summary_contract(prompt: str, question: str) -> str:
             f"{question_text}"
         )
     return f"{prompt.rstrip()}\n\n{_STRUCTURED_SUMMARY_RULES}"
+
+
+def _render_reporter_system_prompt() -> str:
+    """渲染汇总模板，并追加代码固定的工具数据边界。"""
+    rendered = prompt_service.render_sync("reporter.system").text.strip()
+    return append_mcp_untrusted_data_policy(rendered)
 
 
 def _needs_web_summary(question: str, step_results: dict) -> bool:
@@ -398,7 +409,10 @@ def generate_final_answer(
             summary_prompt = _ensure_structured_summary_contract(
                 rendered_summary_prompt, question,
             )
-            resp = llm.bind(max_tokens=64).invoke(summary_prompt)
+            resp = llm.bind(max_tokens=64).invoke([
+                ("system", mcp_untrusted_data_policy()),
+                ("human", summary_prompt),
+            ])
             summary = resp.content.strip()
             if rag_citations["index_maps"]:
                 valid_indexes = {
@@ -431,7 +445,7 @@ def generate_final_answer(
         # system 用 reporter.system（含禁编造/引用保留等严格规则）；
         # human 内联构建——此前误用 reporter.summary（变量为 data_summary）
         # 渲染必失败，导致该路径长期落入 _fallback_summary 降级。
-        system_r = prompt_service.render_sync("reporter.system")
+        system_prompt = _render_reporter_system_prompt()
         human_text = (
             f"## 用户问题\n{question}\n\n"
             f"## 步骤执行结果（回答只能基于以下内容）\n{outputs_text}\n\n"
@@ -441,7 +455,10 @@ def generate_final_answer(
                else "请生成最终报告:")
         )
         msgs = [
-            ("system", system_r.text.strip()),
+            (
+                "system",
+                system_prompt,
+            ),
             ("human", human_text.strip()),
         ]
 
@@ -449,7 +466,9 @@ def generate_final_answer(
         # 推给 SSE；增量聚合为完整回答，行为与 invoke 路径一致 ──
         from backend.config import ENABLE_TOKEN_STREAMING
         from backend.infra.llm.proxy import (
-            emit_stream_delta, extract_chunk_reasoning, extract_chunk_text,
+            emit_stream_delta,
+            extract_chunk_reasoning,
+            extract_chunk_text,
         )
         valid_citation_indexes = {
             int(source["index"]) for source in rag_citations["sources"]

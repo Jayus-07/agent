@@ -14,6 +14,57 @@
   3. 该数据源上游声明「仅供学习研究」，不用于商用场景。
 """
 import os
+from urllib.parse import urlparse
+
+_LOCAL_MCP_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
+_LOCAL_MCP_ORIGINS = (
+    "http://127.0.0.1:*",
+    "http://localhost:*",
+    "http://[::1]:*",
+)
+
+# 外部 MCP tools/call 解压后的最大响应体；避免超大或压缩炸弹在结果转引用前耗尽 Worker 内存。
+MCP_UPSTREAM_MAX_RESPONSE_BYTES = int(
+    os.getenv("MCP_UPSTREAM_MAX_RESPONSE_BYTES", str(8 * 1024 * 1024))
+)
+if not 1024 <= MCP_UPSTREAM_MAX_RESPONSE_BYTES <= 64 * 1024 * 1024:
+    raise ValueError("MCP_UPSTREAM_MAX_RESPONSE_BYTES 必须在 1 KiB 到 64 MiB 之间")
+
+
+def streamable_http_allowlists(
+    environment: str,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """返回 Streamable HTTP 的 Host 与 Origin 白名单。
+
+    开发/测试环境默认仅接受本机 Host/Origin；部署环境必须显式声明 Host。未配置
+    Origin 时拒绝所有带 Origin 的请求，由服务端部署方按实际浏览器来源配置。
+    """
+    hosts = tuple(
+        value.strip()
+        for value in os.getenv("MCP_ALLOWED_HOSTS", "").split(",")
+        if value.strip()
+    )
+    origins = tuple(
+        value.strip()
+        for value in os.getenv("MCP_ALLOWED_ORIGINS", "").split(",")
+        if value.strip()
+    )
+    is_local_environment = str(environment or "").strip().lower() in {
+        "development", "dev", "testing", "test",
+    }
+
+    if not hosts:
+        if not is_local_environment:
+            raise RuntimeError(
+                "MCP_ALLOWED_HOSTS 必须在 staging/production 等部署环境显式配置；"
+                "MCP Streamable HTTP 已拒绝启动"
+            )
+        hosts = _LOCAL_MCP_HOSTS
+
+    if not origins and is_local_environment and hosts == _LOCAL_MCP_HOSTS:
+        origins = _LOCAL_MCP_ORIGINS
+
+    return hosts, origins
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -74,13 +125,73 @@ def is_zhihu_mcp_enabled() -> bool:
 # MCP 能力中心出站白名单（G3 治理，capability-governance）
 # =============================================
 # 管理端新建/编辑外部 MCP 连接时，base_url 的 host 必须命中白名单
-# （逗号分隔：精确 host 或 *.suffix 后缀通配，大小写不敏感）。
-# **未配置 = 不启用**（行为与未引入本项前完全一致）；生产部署建议显式
-# 配置，注记见 部署/prod-4c8g/README.md。只作用于连接声明面（create/
-# update 前置校验）；已批准连接的运行时出网仍由 SSRF 防护（url_guard）
-# 与治理链约束，不做二次拦截。每次校验实时读 env（连接创建是低频
-# 管理操作，无需缓存；测试可 monkeypatch.setenv 直接生效）。
+# （逗号分隔，大小写不敏感）。开发/测试环境可使用 *.suffix；staging/production
+# 只接受精确 host，避免宽泛通配符放开整类公网域名。部署环境缺少白名单时拒绝
+# 动态 MCP 出站。连接登记和每次调用都复用同一校验，防止旧连接绕过。
 def egress_allowlist() -> tuple[str, ...]:
-    """读取 MCP 出站白名单模式（空 tuple = 未启用）。"""
+    """读取 MCP 出站白名单模式。"""
     raw = os.getenv("MCP_EGRESS_ALLOWLIST", "")
     return tuple(p.strip().lower() for p in raw.split(",") if p.strip())
+
+
+def validate_mcp_egress_url(
+    base_url: str,
+    *,
+    environment: str | None = None,
+) -> str:
+    """按部署环境与 Host 白名单校验 MCP 出站目标，返回规范 host。"""
+    try:
+        host = (urlparse(str(base_url or "")).hostname or "").strip().lower()
+    except ValueError:
+        host = ""
+    if not host:
+        raise ValueError("MCP 出口白名单拒绝了无效目标地址")
+
+    env = str(environment or os.getenv("ENVIRONMENT", "development")).strip().lower()
+    local_environment = env in {"development", "dev", "testing", "test"}
+    patterns = egress_allowlist()
+    if not patterns:
+        if not local_environment:
+            raise ValueError(
+                "MCP 出口白名单未配置；staging/production 动态 MCP 调用已拒绝"
+            )
+        return host
+
+    if not local_environment and any("*" in pattern for pattern in patterns):
+        raise ValueError(
+            "staging/production 的 MCP 出口白名单必须使用精确 Host，禁止通配符"
+        )
+
+    for pattern in patterns:
+        if pattern.startswith("*."):
+            if host.endswith(pattern[1:]):
+                return host
+        elif host == pattern:
+            return host
+    raise ValueError(f"MCP 出口白名单未放行该 host: {host}")
+
+
+def validate_mcp_authenticated_transport(
+    base_url: str,
+    *,
+    authenticated: bool,
+    environment: str | None = None,
+) -> None:
+    """阻止部署环境把 MCP 凭据发到明文 HTTP 目标。"""
+    if not authenticated:
+        return
+
+    env = str(environment or os.getenv("ENVIRONMENT", "development"))
+    local_environment = env.strip().lower() in {
+        "development", "dev", "testing", "test",
+    }
+    try:
+        scheme = urlparse(str(base_url or "")).scheme.lower()
+    except ValueError:
+        scheme = ""
+
+    if scheme == "https":
+        return
+    if scheme == "http" and local_environment:
+        return
+    raise ValueError("携带凭据的 MCP 出站目标必须使用 HTTPS")

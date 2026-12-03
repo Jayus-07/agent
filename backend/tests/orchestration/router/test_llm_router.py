@@ -3,15 +3,20 @@ from types import SimpleNamespace
 
 from backend.orchestration.router.llm_router import LLMRouter
 from backend.orchestration.router.types import ExecutionMode
+from backend.security.mcp_prompt_policy import MCP_UNTRUSTED_DATA_POLICY
 
 
 class _Bound:
     def __init__(self, raw):
         self.raw = raw
         self.prompt = ""
+        self.messages = []
 
     def invoke(self, input=None, **_kwargs):
-        self.prompt = input[0]["content"]
+        self.messages = input or []
+        self.prompt = "\n".join(
+            str(message.get("content") or "") for message in self.messages
+        )
         return self.raw
 
 
@@ -56,6 +61,9 @@ def test_dynamic_candidate_and_forged_score_cannot_authorize_fast_path(monkeypat
 
     assert "rag.search" in fake.bound.prompt
     assert "web.search" not in fake.bound.prompt
+    assert fake.bound.messages[0]["role"] == "system"
+    assert MCP_UNTRUSTED_DATA_POLICY in fake.bound.messages[0]["content"]
+    assert fake.bound.messages[1]["role"] == "user"
     assert decision.route_mode == "llm_selection"
     assert decision.execution_mode is ExecutionMode.PLAN
     assert decision.confidence == 0.0

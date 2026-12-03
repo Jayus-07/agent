@@ -127,3 +127,36 @@ graph LR
 | **性能与可用性** | SQL Agent 端到端 P99 响应耗时 | $\le 3.5\text{s}$ | 阻断发布 |
 | | RAG 检索端到端 P99 响应耗时 | $\le 2.0\text{s}$ | 阻断发布 |
 | | 测试运行有效率（`eval_run_validity`） | $\ge 95.0\%$ | 标记为无效，强制重跑 |
+
+---
+
+## 六、MCP 工具路由候选召回评测
+
+`backend/evaluation/run_tool_selector_eval.py` 的 63 条样本自带 Router 候选快照，
+用于单独评估 Tool Selector 在给定候选下的选择和参数填充；它不能证明 Router
+本身能召回目标工具。`backend/evaluation/run_router_candidate_eval.py` 复用相同
+正向标注，但直接调用 `HierarchicalRouter.route()`，不会读取样本里的候选快照。
+
+Tool Selector 报告会标明 `candidate_source=fixed_dataset_snapshot`，并按用例记录
+选择器入口调用次数、模型响应报告的 Token 数以及用量是否完整。调用次数是平台
+选择器的调用尝试数，不等于上游实际请求数；Token 是成功返回响应里的 Provider
+用量，不覆盖无响应的失败尝试，也不是账单金额。若用量缺失或调用失败，报告会
+把该用例标成不完整；真实费用仍以统一 LLM 用量账本为准。离线报告不得据此宣称
+Router 命中率、任务成功率或实际账单成本。
+
+执行示例：
+
+```powershell
+$env:PGHOST = "127.0.0.1"
+$env:PGPORT = "5547"
+$env:PGUSER = "mcp_test"
+$env:VECTOR_PGDATABASE = "agent_memory_test"
+# 通过专属测试环境的安全方式注入 PGPASSWORD，不要写入命令历史或评测报告。
+python backend/evaluation/run_router_candidate_eval.py --allow-index-mutation
+```
+
+脚本启动 Router 前会要求向量库名以 `_test` 或 `_eval` 结尾，并且必须显式传入
+`--allow-index-mutation`，因为 `VectorRouter` 可能创建或重建向量索引。评测只报告
+域准确率、候选 Recall@K 和降级次数；它不调用 Tool Selector 模型、不验证授权，
+也不等于真实任务成功率。需要本机可用的 embedding 服务和任务专属 pgvector
+测试库；不得指向共享或生产数据库运行。

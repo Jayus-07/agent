@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from backend.app.api.identity import require_product_identity
 from backend.app.api.routes import tasks
 from backend.core.product_context import AGENT_PRODUCT, namespace_session_id
+from backend.models.task import TaskStatus
 from backend.services import task_service
 from backend.shared.logger import logger
 from backend.tasks import task_manager
@@ -24,7 +25,6 @@ def _session(value: str) -> str:
 @contextmanager
 def _conversation_guard(ident, session_id: str):
     """串行创建/替换同会话任务，防止两个标签页互相取消新任务。"""
-    import threading
     from redis.exceptions import LockError, LockNotOwnedError
 
     redis = task_manager._redis()
@@ -88,6 +88,22 @@ def _submit_long_task(req, request: Request, ident, *, state=None, node=None) ->
             from backend.orchestration.checkpoint.chat_handoff import seed_task
 
             seed_task(task_id, state, node)
+        from backend.security.delegated_token_context import (
+            get_current_subject_token,
+        )
+        from backend.security.task_delegation import store_task_subject_token
+
+        subject_token = get_current_subject_token(
+            user_id=ident.user_id,
+            tenant_id=ident.tenant_id or "default",
+        )
+        if subject_token:
+            store_task_subject_token(
+                task_id,
+                user_id=ident.user_id,
+                tenant_id=ident.tenant_id or "default",
+                token=subject_token,
+            )
 
     result = tasks.submit_task(
         req.question, request, ident, ident.tenant_id,
@@ -149,10 +165,35 @@ def get_agent_task(task_id: str, request: Request):
 
 @router.post("/{task_id}/{action}")
 async def control_agent_task(task_id: str, action: str, request: Request):
-    _owned(task_id, request)
+    record = _owned(task_id, request)
     if action == "pause":
         return await tasks.pause_task(task_id, request)
     if action == "resume":
+        from backend.security.delegated_token_context import (
+            verified_local_access_token,
+        )
+        from backend.security.task_delegation import refresh_task_subject_token
+
+        subject_token = verified_local_access_token(
+            request.headers.get("authorization"),
+            user_id=record.user_id,
+            tenant_id=record.tenant_id,
+        )
+        if subject_token and record.status in (
+            TaskStatus.PAUSED, TaskStatus.WAITING_USER,
+        ):
+            try:
+                refresh_task_subject_token(
+                    task_id,
+                    user_id=record.user_id,
+                    tenant_id=record.tenant_id,
+                    token=subject_token,
+                )
+            except LookupError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail="任务状态已变化，请刷新后再恢复",
+                ) from exc
         return await tasks.resume_task(task_id, tasks.TaskResumeRequest(), request)
     if action == "cancel":
         return await tasks.cancel_task(task_id, request)

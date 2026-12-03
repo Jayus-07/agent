@@ -114,6 +114,7 @@ def _search(upstream_tool: str, query: str, count: int) -> str:
             ttl=MCP_CFG.ZHIHU_MCP_CACHE_TTL,
             headers={"Authorization": f"Bearer {MCP_CFG.ZHIHU_MCP_API_KEY}"},
             min_interval=MCP_CFG.ZHIHU_MCP_MIN_INTERVAL,
+            allow_private=False,
             on_upstream_call=lambda: _bump_period_usage(upstream_tool),
         )
     except McpClientError as e:

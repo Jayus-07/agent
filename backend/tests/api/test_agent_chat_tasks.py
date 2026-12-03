@@ -53,8 +53,9 @@ def test_owner_reads_sanitized_progress_but_not_other_products(client):
 
 
 def test_submit_uses_registered_identity_and_idempotency(monkeypatch):
-    from backend.shared import idempotency
     from starlette.requests import Request
+
+    from backend.shared import idempotency
 
     created, enqueued, cancelled = [], [], []
     owner = SimpleNamespace(user_id="42", tenant_id="t1")
@@ -97,3 +98,106 @@ def test_conversation_lock_failure_does_not_create_task(monkeypatch):
         with routes._conversation_guard(SimpleNamespace(user_id="42", tenant_id="t1"), "s1"):
             pytest.fail("不能在未拿到会话锁时创建或取消任务")
     assert caught.value.status_code == 409
+
+
+def test_long_task_handoff_persists_current_subject_token_as_delegation(monkeypatch):
+    from starlette.requests import Request
+
+    owner = SimpleNamespace(user_id="42", tenant_id="t1")
+    request = Request({"type": "http", "headers": []})
+    req = ChatRequest(question="生成长报告", session_id="s1", request_id="r1")
+    saved = []
+    monkeypatch.setattr(routes, "_conversation_guard", lambda *a: nullcontext())
+    monkeypatch.setattr(routes, "_cancel_previous", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "backend.security.delegated_token_context.get_current_subject_token",
+        lambda **_kw: "verified-user-jwt",
+    )
+    monkeypatch.setattr(
+        "backend.security.task_delegation.store_task_subject_token",
+        lambda *args, **kwargs: saved.append((args, kwargs)) or True,
+    )
+
+    def submit_task(*_args, before_enqueue=None, **_kwargs):
+        before_enqueue("task-123")
+        return {"task_id": "task-123", "status": "PENDING"}
+
+    monkeypatch.setattr(routes.tasks, "submit_task", submit_task)
+    result = routes.submit_long_task(req, request, owner)
+    assert result["task_id"] == "task-123"
+    assert saved == [(
+        ("task-123",),
+        {"user_id": "42", "tenant_id": "t1", "token": "verified-user-jwt"},
+    )]
+
+
+def test_owner_resume_reauthorizes_paused_task_with_current_token(monkeypatch):
+    import asyncio
+
+    from starlette.requests import Request
+
+    record = TaskRecord(
+        id="task-123", user_id="42", tenant_id="t1",
+        biz_type=routes.AGENT_LONG_TASK, status=TaskStatus.PAUSED,
+    )
+    request = Request({
+        "type": "http",
+        "headers": [(b"authorization", b"Bearer refreshed-jwt")],
+    })
+    refreshed = []
+    resumed = []
+    monkeypatch.setattr(routes, "_owned", lambda *_a: record)
+    monkeypatch.setattr(
+        "backend.security.delegated_token_context.verified_local_access_token",
+        lambda *_a, **_kw: "refreshed-jwt",
+    )
+    monkeypatch.setattr(
+        "backend.security.task_delegation.refresh_task_subject_token",
+        lambda *args, **kwargs: refreshed.append((args, kwargs)) or True,
+    )
+
+    async def resume(task_id, body, req):
+        resumed.append((task_id, body, req))
+        return {"task_id": task_id, "status": "PENDING"}
+
+    monkeypatch.setattr(routes.tasks, "resume_task", resume)
+    result = asyncio.run(routes.control_agent_task("task-123", "resume", request))
+    assert result["status"] == "PENDING"
+    assert refreshed == [(
+        ("task-123",),
+        {"user_id": "42", "tenant_id": "t1", "token": "refreshed-jwt"},
+    )]
+    assert resumed[0][0] == "task-123"
+
+
+def test_resume_reports_conflict_when_task_state_changes_before_credential_refresh(
+    monkeypatch,
+):
+    import asyncio
+
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    record = TaskRecord(
+        id="task-123", user_id="42", tenant_id="t1",
+        biz_type=routes.AGENT_LONG_TASK, status=TaskStatus.PAUSED,
+    )
+    request = Request({
+        "type": "http",
+        "headers": [(b"authorization", b"Bearer refreshed-jwt")],
+    })
+    monkeypatch.setattr(routes, "_owned", lambda *_a: record)
+    monkeypatch.setattr(
+        "backend.security.delegated_token_context.verified_local_access_token",
+        lambda *_a, **_kw: "refreshed-jwt",
+    )
+    monkeypatch.setattr(
+        "backend.security.task_delegation.refresh_task_subject_token",
+        lambda *_a, **_kw: (_ for _ in ()).throw(LookupError("state changed")),
+    )
+
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(routes.control_agent_task("task-123", "resume", request))
+
+    assert caught.value.status_code == 409
+    assert caught.value.detail == "任务状态已变化，请刷新后再恢复"

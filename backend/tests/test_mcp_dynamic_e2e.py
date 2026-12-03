@@ -1,6 +1,6 @@
 """端到端：MCP 能力中心全链路验收（ADR-0011）。
 
-真实依赖：PostgreSQL（迁移 114 已落库，-m pg）+ 本地 mock MCP Server
+真实依赖：PostgreSQL（MCP Registry 迁移已执行至 158，-m pg）+ 本地 mock MCP Server
 （FastMCP Streamable HTTP，随机端口）。不使用真实外部服务，可重复执行。
 
 覆盖验收场景：
@@ -19,9 +19,12 @@
 """
 from __future__ import annotations
 
+import os
+import re
 import threading
 import time
 import uuid
+from typing import Any
 
 import pytest
 from fastapi import FastAPI, Request
@@ -32,19 +35,68 @@ from backend.app.api.routes import admin_bundles, admin_mcp
 pytestmark = pytest.mark.pg
 
 TENANT = "e2e-mcp-tenant"
+GATEWAY_TRUST_SECRET = "mcp-e2e-gateway-trust"
 ADMIN_HEADERS = {
+    "X-Gateway-Trust": GATEWAY_TRUST_SECRET,
     "X-Auth-Type": "jwt",
     "X-User-Id": "u-e2e-admin",
     "X-User-Roles": "admin",
     "X-Tenant-Id": TENANT,
 }
 OTHER_TENANT_HEADERS = {
+    "X-Gateway-Trust": GATEWAY_TRUST_SECRET,
     "X-Auth-Type": "jwt",
     "X-User-Id": "u-e2e-admin-b",
     "X-User-Roles": "admin",
     "X-Tenant-Id": "e2e-mcp-tenant-b",
 }
 SECRET_VALUE = f"sk-e2e-{uuid.uuid4().hex}"
+_LOCAL_MEMORY_TEST_DB_RE = re.compile(r"^mcp_e2e_[a-f0-9]{12}_memory_test$")
+_LOCAL_BUSINESS_TEST_DB_RE = re.compile(r"^mcp_e2e_[a-f0-9]{12}_business_test$")
+
+
+def _assert_isolated_test_databases() -> None:
+    """E2E 会清理测试租户记录，必须显式指向隔离的 *_test 数据库。"""
+    from backend.config.database import BUSINESS_DB_CONFIG, MEMORY_DB_CONFIG
+
+    expected_memory = os.getenv("MCP_E2E_TEST_PGDATABASE", "").strip()
+    expected_business = os.getenv("MCP_E2E_TEST_BUSINESS_PGDATABASE", "").strip()
+    in_github_actions = os.getenv("GITHUB_ACTIONS", "").lower() == "true"
+    memory_name_is_safe = (
+        expected_memory == "agent_memory_test"
+        if in_github_actions
+        else bool(_LOCAL_MEMORY_TEST_DB_RE.fullmatch(expected_memory))
+    )
+    if (
+        not expected_memory
+        or MEMORY_DB_CONFIG["dbname"] != expected_memory
+        or not memory_name_is_safe
+    ):
+        raise RuntimeError(
+            "MCP E2E 拒绝非隔离 Memory 库；必须设置 MCP_E2E_TEST_PGDATABASE，"
+            "GitHub Actions 使用 agent_memory_test，本地必须用带随机后缀的 mcp_e2e 库名"
+        )
+    business_name_is_safe = (
+        expected_business == "agent_business_test"
+        if in_github_actions
+        else bool(_LOCAL_BUSINESS_TEST_DB_RE.fullmatch(expected_business))
+    )
+    if (
+        not expected_business
+        or BUSINESS_DB_CONFIG["dbname"] != expected_business
+        or not business_name_is_safe
+    ):
+        raise RuntimeError(
+            "MCP E2E 拒绝非隔离 Business 库；必须设置 "
+            "MCP_E2E_TEST_BUSINESS_PGDATABASE；GitHub Actions 使用 "
+            "agent_business_test，本地必须用带随机后缀的 mcp_e2e 库名"
+        )
+    if (
+        MEMORY_DB_CONFIG["host"] not in {"localhost", "127.0.0.1", "::1"}
+        or BUSINESS_DB_CONFIG["host"] != MEMORY_DB_CONFIG["host"]
+        or BUSINESS_DB_CONFIG["port"] != MEMORY_DB_CONFIG["port"]
+    ):
+        raise RuntimeError("MCP E2E 仅允许同一台本机隔离 PostgreSQL")
 
 
 # ── mock MCP servers ─────────────────────────────────────────
@@ -82,7 +134,7 @@ def _build_app_v2():
     return mcp.streamable_http_app()
 
 
-def _start_uvicorn(app) -> tuple["uvicorn.Server", int]:
+def _start_uvicorn(app) -> tuple[Any, int, threading.Thread]:
     import uvicorn
 
     config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
@@ -95,22 +147,32 @@ def _start_uvicorn(app) -> tuple["uvicorn.Server", int]:
     if not server.started:
         raise RuntimeError("mock MCP server 启动超时")
     port = server.servers[0].sockets[0].getsockname()[1]
-    return server, port
+    return server, port, thread
 
 
 @pytest.fixture(scope="module")
 def mock_ports():
-    _, port_a = _start_uvicorn(_build_app_v1())
-    _, port_b = _start_uvicorn(_build_app_v2())
-    _, port_rest = _start_uvicorn(_build_rest_app())
-    yield {"a": port_a, "b": port_b, "rest": port_rest}
-    # 模块收尾兜底：清理历史轮残留的孤儿 bundle（name 固定可寻址；失败
-    # 路径中断 finally 时 grants/bundle 会留在共享 memory 库，毒掉并行
-    # suite 的 consistency 对账——v25/v26 run 实证）
-    _db_exec(
-        "DELETE FROM ai.product_bundle_grants WHERE bundle_id IN "
-        "(SELECT id FROM ai.capability_bundles WHERE name = '补货分析包')")
-    _db_exec("DELETE FROM ai.capability_bundles WHERE name = '补货分析包'")
+    server_a, port_a, thread_a = _start_uvicorn(_build_app_v1())
+    server_b, port_b, thread_b = _start_uvicorn(_build_app_v2())
+    server_rest, port_rest, thread_rest = _start_uvicorn(_build_rest_app())
+    servers = (server_a, server_b, server_rest)
+    threads = (thread_a, thread_b, thread_rest)
+    try:
+        yield {"a": port_a, "b": port_b, "rest": port_rest}
+    finally:
+        try:
+            # 模块收尾兜底：清理历史轮残留的孤儿 bundle（name 固定可寻址；失败
+            # 路径中断 finally 时 grants/bundle 会留在共享 memory 库，毒掉并行
+            # suite 的 consistency 对账——v25/v26 run 实证）
+            _db_exec(
+                "DELETE FROM ai.product_bundle_grants WHERE bundle_id IN "
+                "(SELECT id FROM ai.capability_bundles WHERE name = '补货分析包')")
+            _db_exec("DELETE FROM ai.capability_bundles WHERE name = '补货分析包'")
+        finally:
+            for server in servers:
+                server.should_exit = True
+            for thread in threads:
+                thread.join(timeout=5)
 
 
 # ── DB 前置 ──────────────────────────────────────────────────
@@ -142,35 +204,74 @@ def _db_rows(sql: str, params: dict | None = None):
 
 
 @pytest.fixture(autouse=True)
+def _local_gateway_and_network(monkeypatch):
+    """为本地 E2E 显式模拟可信网关注入和私网范围内的 loopback mock。"""
+    from backend.config import auth as auth_config
+    from backend.tools import url_guard
+
+    monkeypatch.setattr(auth_config, "GATEWAY_TRUST_SECRET", GATEWAY_TRUST_SECRET)
+    original_blocked_reason = url_guard._blocked_reason
+
+    def allow_local_mock(ip, *, allow_private):
+        if allow_private and ip.is_loopback:
+            return None
+        return original_blocked_reason(ip, allow_private=allow_private)
+
+    monkeypatch.setattr(url_guard, "_blocked_reason", allow_local_mock)
+
+
+@pytest.fixture(autouse=True)
 def _clean_tables():
+    _assert_isolated_test_databases()
     try:
-        _db_exec("SELECT 1 FROM ai.mcp_connections LIMIT 1")
+        _db_exec("SELECT auth_config FROM ai.mcp_connections LIMIT 0")
     except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"ai.mcp_* 表不存在（迁移 114 未执行）: {exc}")
+        pytest.fail(
+            "隔离 MCP E2E 数据库必须完成迁移 158 "
+            f"（{type(exc).__name__}）",
+            pytrace=False,
+        )
     _db_exec("DELETE FROM ai.mcp_connections WHERE tenant_id = %(t)s",
              {"t": TENANT})
     _db_exec("DELETE FROM ai.mcp_connections WHERE tenant_id = %(t)s",
              {"t": "e2e-mcp-tenant-b"})
+    from backend.infra.bundle_registry import store as bundle_store
     from backend.infra.mcp_registry import store as mcp_store
 
     mcp_store.reset_for_tests()
+    bundle_store.reset_for_tests()
     yield
     _db_exec("DELETE FROM ai.mcp_connections WHERE tenant_id = %(t)s",
              {"t": TENANT})
     _db_exec("DELETE FROM ai.mcp_connections WHERE tenant_id = %(t)s",
              {"t": "e2e-mcp-tenant-b"})
     mcp_store.reset_for_tests()
+    bundle_store.reset_for_tests()
 
 
 @pytest.fixture()
 def client(monkeypatch):
     """最小 app + 幂等旁路（幂等机制由共享设施保障，本测试聚焦 MCP 链路）。"""
+    from cryptography.fernet import Fernet
+
+    from backend.shared import crypto
+
+    # MCP 连接凭据必须加密；E2E 使用临时测试密钥，不依赖开发机或 CI 的 .env。
+    monkeypatch.setenv("SECRETS_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    crypto.invalidate_fernet_cache()
     monkeypatch.setattr(
         admin_mcp, "run_governance_mutation",
         lambda request, operator, operation, payload, callback: callback())
     app = FastAPI()
     app.include_router(admin_mcp.router)
-    return TestClient(app, raise_server_exceptions=False)
+    test_client = TestClient(app, raise_server_exceptions=False)
+    try:
+        yield test_client
+    finally:
+        try:
+            test_client.close()
+        finally:
+            crypto.invalidate_fernet_cache()
 
 
 def _create_connection(client, mock_ports, **overrides):
@@ -753,10 +854,15 @@ class TestMultiToolReplenishmentPath:
                                                  monkeypatch):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
-        from backend.skills.mcp_dynamic.skill import _McpDynamicToolAdapter
-        from backend.infra.mcp_registry import store as mcp_store
+
         from backend.core.request_context import (
-            set_product_context, set_tool_tenant_id, set_tool_user_id)
+            set_product_context,
+            set_tool_idempotency_key,
+            set_tool_tenant_id,
+            set_tool_user_id,
+        )
+        from backend.infra.mcp_registry import store as mcp_store
+        from backend.skills.mcp_dynamic.skill import _McpDynamicToolAdapter
 
         # 幂等旁路 patch 必须包住整个请求执行期（含 client.post），
         # 否则恢复真实幂等链路（Redis lease 在测试环境不可用 →
@@ -780,13 +886,13 @@ class TestMultiToolReplenishmentPath:
         seq = [0]
         idem_prefix = f"path-e2e-{uuid.uuid4().hex[:8]}"
 
-        def W():
+        def write_headers():
             seq[0] += 1
             return {**ADMIN_HEADERS,
                     "Idempotency-Key": f"{idem_prefix}-{seq[0]}"}
 
         # ── 1. http_api 连接 + 三个工具登记（读/读/写）──
-        r = client.post("/admin/mcp/connections", headers=W(), json={
+        r = client.post("/admin/mcp/connections", headers=write_headers(), json={
             "name": "path-rest", "base_url": base,
             "transport": "http_api", "network_scope": "private"})
         assert r.status_code == 200, r.text
@@ -798,7 +904,7 @@ class TestMultiToolReplenishmentPath:
                 invocation["body_from"] = body_from
             r = client.post(
                 f"/admin/mcp/connections/{conn_id}/tools/manual",
-                headers=W(),
+                headers=write_headers(),
                 json={"tool_name": tool_name, "description": tool_name,
                       "invocation": invocation,
                       "input_schema": {"type": "object",
@@ -825,7 +931,7 @@ class TestMultiToolReplenishmentPath:
                        "user_confirmation" if risk in ("R2", "R3") else "none",
                    "planner_example": {"sku": "SKU-1"}}
             r = client.post(f"/admin/mcp/tools/{tool_id}/review",
-                            headers=W(),
+                            headers=write_headers(),
                             json={"action": "approve", "governance": gov,
                                   "examples": ["查销售", "查库存数据"],
                                   "notes": "path-e2e"})
@@ -838,12 +944,12 @@ class TestMultiToolReplenishmentPath:
         # ── 3. 授权给 agent 产品（写工具 → grants 表 = 强一致复核事实源）──
         for tid in (sales_id, stock_id, replenish_id):
             r = client.post(f"/admin/mcp/tools/{tid}/grants",
-                            headers=W(),
+                            headers=write_headers(),
                             json={"product_key": "agent"})
             assert r.status_code == 200, r.text
 
         # ── 4. 能力包聚合三工具并授权（bundle 白名单链路）──
-        r = client.post("/admin/capability-bundles", headers=W(),
+        r = client.post("/admin/capability-bundles", headers=write_headers(),
                         json={
                             "name": "补货分析包",
                             "description": "销售→库存→补货",
@@ -856,7 +962,7 @@ class TestMultiToolReplenishmentPath:
         assert r.status_code == 200, r.text
         bundle_id = r.json()["id"]
         r = client.post(f"/admin/capability-bundles/{bundle_id}/grants",
-                        headers=W(),
+                        headers=write_headers(),
                         json={"product_key": "agent"})
         assert r.status_code == 200, r.text
 
@@ -870,6 +976,7 @@ class TestMultiToolReplenishmentPath:
             set_product_context("agent", "e2e-path")
             set_tool_tenant_id(ADMIN_HEADERS["X-Tenant-Id"])
             set_tool_user_id("u-path-e2e")
+            set_tool_idempotency_key(f"{idem_prefix}-replenishment")
 
             # ── 6. 步骤一：销售查询（读）──
             sales = _McpDynamicToolAdapter("mcp.path_rest__get_sales").invoke(
@@ -902,7 +1009,7 @@ class TestMultiToolReplenishmentPath:
 
             # ── 10. 撤销补货工具授权 → 写调用立即被强一致复核拦截 ──
             r = client.post(f"/admin/mcp/tools/{replenish_id}/grants",
-                            headers=W(),
+                            headers=write_headers(),
                             json={"product_key": "agent", "revoke": True})
             assert r.status_code == 200, r.text
             from backend.infra.mcp_client import McpClientError
@@ -913,6 +1020,9 @@ class TestMultiToolReplenishmentPath:
                     {"sku": "SKU-1", "quantity": 1, "based_on_sold": 1})
         finally:
             set_product_context("internal", "internal_call")
+            set_tool_idempotency_key("")
+            set_tool_tenant_id("")
+            set_tool_user_id("")
             # 清理顺序与表名（116 迁移）：先 product_bundle_grants 再
             # bundles——bundle 被 grants 引用时（非 CASCADE 假设失效场景）
             # DELETE 异常会中断后续 connection 清理，留下悬空组合毒掉并行
@@ -926,6 +1036,7 @@ class TestMultiToolReplenishmentPath:
             _db_exec("DELETE FROM ai.mcp_connections WHERE id = %(c)s",
                      {"c": conn_id})
             mcp_store.reset_for_tests()
+            client.close()
 
 
 class TestConfigurationExport:

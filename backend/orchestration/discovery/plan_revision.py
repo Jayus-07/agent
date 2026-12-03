@@ -38,6 +38,7 @@ import json
 import uuid
 from typing import Any
 
+from backend.security.mcp_prompt_policy import append_mcp_untrusted_data_policy
 from backend.shared.logger import logger
 
 # 可修订步骤状态白名单（决策 #29 红线：只允许 pending/failed）
@@ -512,13 +513,13 @@ def draft_revision(thread_id: str, tenant_id: str, user_id: str,
 
     # ── LLM 起草（输入 = 当前计划 + 状态分区 + 指令；产出摘要化）──
     from backend.infra.llm import llm
-    from backend.prompts.service import prompt_service
 
-    capabilities_schema = _capabilities_schema_text(allowed)
-    system_prompt = prompt_service.render_sync(
-        "plan.revision",
-        capabilities_schema=capabilities_schema,
-    ).text
+    capabilities_schema = _capabilities_schema_text(
+        allowed,
+        plan=plan,
+        route_decision=state_values.get("route_decision"),
+    )
+    system_prompt = _render_plan_revision_system_prompt(capabilities_schema)
     plan_view_json = json.dumps(
         {"nodes": partition_view(plan), "edges": plan.get("edges", {})},
         ensure_ascii=False, indent=2)
@@ -593,11 +594,42 @@ def partition_view(plan: dict) -> dict:
     }
 
 
-def _capabilities_schema_text(allowed: set[str]) -> str:
+def _capabilities_schema_text(
+    allowed: set[str],
+    *,
+    plan: dict | None = None,
+    route_decision: dict | None = None,
+) -> str:
     """修订可选能力的 schema 文本（与 critique 同源渲染，授权集内）。"""
-    from backend.orchestration.capability_registry import tool_registry
+    from backend.agents.planner.planner import (
+        _format_capabilities_schema_for_context,
+    )
+    from backend.orchestration.router.manifest import effective_manifest
 
-    return tool_registry.get_capabilities_schema_text(allowed=allowed)
+    visible = tuple(
+        name for name in effective_manifest().planner_visible_capability_names
+        if name in allowed
+    )
+    candidates = (
+        route_decision.get("candidates", [])
+        if isinstance(route_decision, dict) else []
+    )
+    return _format_capabilities_schema_for_context(
+        visible,
+        candidates,
+        plan=plan,
+    )
+
+
+def _render_plan_revision_system_prompt(capabilities_schema: str) -> str:
+    """渲染修订模板，并追加代码固定的工具数据边界。"""
+    from backend.prompts.service import prompt_service
+
+    rendered = prompt_service.render_sync(
+        "plan.revision",
+        capabilities_schema=capabilities_schema,
+    ).text
+    return append_mcp_untrusted_data_policy(rendered)
 
 
 def apply_revision(revision_id: str, tenant_id: str, user_id: str,

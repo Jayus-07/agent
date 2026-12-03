@@ -53,7 +53,10 @@ dependencies = [
     "sqlalchemy>=2.0",
     "alembic>=1.13",
     "kafka-python>=2.0.2",  # 事件总线（微服务拆分后与 business-service 协作，见 backend/config/messaging.py）
-    "httpx>=0.27",  # 业务系统（Java）cutover 代理调用
+    # 固定 DNS 的传输适配使用 HTTPX/httpcore transport pool 接口；与
+    # requirements-lock.txt 对齐，并由 mcp_pinned_transport 契约测试守护。
+    "httpx==0.28.1",  # 业务系统（Java）cutover 与 MCP 固定目标出网
+    "httpcore==1.0.9",  # MCP DNS 固定传输层直接依赖
     # Redis 客户端（统一缓存 / RAG 答案缓存 / 记忆 / 限流 / Trace Streams）。
     # 2026-09-15 补声明：此前只存在于宿主 venv（手工安装），容器镜像按
     # pyproject 构建 → 缺包 → 容器内 Redis 全线静默降级（只留一条

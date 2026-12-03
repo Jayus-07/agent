@@ -53,3 +53,57 @@ def test_api_fallback_still_requires_gateway_auth():
 
     assert fallback["uri"] == "/api/*"
     assert "gateway-auth" in fallback["plugins"], "兜底路由鉴权不得放松"
+
+
+def test_mcp_routes_rewrite_upstream_host_with_supported_plugin_field():
+    config = _load_config()
+    expected_hosts = {
+        "mcp-protocol": "mcp-service:8091",
+        "mcp-protocol-well-known": "mcp-service:8091",
+        "mcp-knowledge-domain": "mcp-knowledge:8091",
+        "mcp-knowledge-domain-metadata": "mcp-knowledge:8091",
+        "mcp-data-domain": "mcp-data:8091",
+        "mcp-data-domain-metadata": "mcp-data:8091",
+        "mcp-results-domain": "mcp-results:8091",
+        "mcp-results-domain-metadata": "mcp-results:8091",
+    }
+    routes = {route["id"]: route for route in config["routes"]}
+
+    for route_id, expected_host in expected_hosts.items():
+        rewrite = routes[route_id]["plugins"]["proxy-rewrite"]
+        assert rewrite["host"] == expected_host
+        assert "Host" not in rewrite.get("headers", {}).get("set", {})
+
+
+def test_mcp_call_routes_limit_request_body_before_protocol_service():
+    config = _load_config()
+    routes = {route["id"]: route for route in config["routes"]}
+    call_route_ids = (
+        "mcp-protocol",
+        "mcp-knowledge-domain",
+        "mcp-data-domain",
+        "mcp-results-domain",
+    )
+
+    for route_id in call_route_ids:
+        plugins = routes[route_id]["plugins"]
+        assert plugins["client-control"]["max_body_size"] == 1048576
+
+
+def test_mcp_protocol_services_are_not_published_around_the_gateway():
+    root = Path(__file__).resolve().parents[3]
+    compose = yaml.safe_load(
+        (root / "docker-compose.yml").read_text(encoding="utf-8")
+    )
+    services = compose["services"]
+
+    for name in ("mcp-service", "mcp-knowledge", "mcp-data", "mcp-results"):
+        assert not services[name].get("ports"), (
+            f"{name} 不得发布宿主机端口，MCP 客户端必须经 APISIX"
+        )
+
+    assert services["mcp-service"].get("expose") == ["8091"]
+    assert any(
+        "9080:9080" in str(port)
+        for port in services["apisix"].get("ports", [])
+    ), "APISIX 9080 应是 MCP 服务唯一公开入口"

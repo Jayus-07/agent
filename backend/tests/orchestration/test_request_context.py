@@ -128,6 +128,48 @@ class TestCheckpointSafe:
         assert restored.stream_sink is None
         assert restored.bind_sink is False
 
+    def test_confirmation_id_is_ephemeral_across_checkpoint_restore(self):
+        from backend.core.request_context import (
+            get_tool_confirmation_id,
+            register_tool_confirmation_context,
+            release_tool_confirmation_context,
+            scoped_tool_confirmation_id,
+        )
+
+        ctx = RequestContext(
+            user_id="u-confirm", tenant_id="tenant-confirm",
+            tool_confirmation_ref="confirmation-context-ref",
+        )
+        safe = ctx.checkpoint_safe()
+        assert safe["tool_confirmation_ref"] == "confirmation-context-ref"
+        assert "tool_confirmation_id" not in safe
+
+        restored = get_context_from_state({"request_context": safe})
+        register_tool_confirmation_context(
+            ctx.tool_confirmation_ref,
+            "confirm-once",
+            user_id="u-confirm",
+            tenant_id="tenant-confirm",
+        )
+        try:
+            with scoped_tool_confirmation_id("stale-value"):
+                restored.bind()
+                assert get_tool_confirmation_id() == "confirm-once"
+
+            wrong_owner = RequestContext(
+                user_id="other-user", tenant_id="tenant-confirm",
+                tool_confirmation_ref=ctx.tool_confirmation_ref,
+            )
+            with scoped_tool_confirmation_id("stale-value"):
+                wrong_owner.bind()
+                assert get_tool_confirmation_id() == ""
+        finally:
+            release_tool_confirmation_context(ctx.tool_confirmation_ref)
+
+        with scoped_tool_confirmation_id("stale-value"):
+            restored.bind()
+            assert get_tool_confirmation_id() == ""
+
     def test_dict_round_trip_preserves_roles_and_data_scope(self):
         """STOP B：roles/data_scope 随 checkpoint_safe 序列化并可还原
         （SQLSkill 等数据面消费方依赖这两个字段，checkpointer 开启时

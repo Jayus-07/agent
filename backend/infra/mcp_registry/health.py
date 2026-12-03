@@ -54,7 +54,8 @@ def _load_enabled_connections() -> list[dict[str, Any]]:
         "       status, probe_fail_count, "
         "       EXTRACT(EPOCH FROM (COALESCE(last_checked_at, "
         "         '1970-01-01'::timestamptz))) AS last_checked_epoch "
-        "FROM ai.mcp_connections WHERE enabled ORDER BY name")
+        "FROM ai.mcp_connections WHERE enabled "
+        "AND auth_type <> 'oauth_on_behalf_of' ORDER BY name")
 
 
 def _connection_secret(conn_id: str) -> str:
@@ -66,34 +67,30 @@ def _connection_secret(conn_id: str) -> str:
 def probe_once(conn: dict[str, Any], *, source: str = "monitor") -> dict[str, Any]:
     """探活单个连接并落库（状态/失败计数/事件）。线程内执行，返回事件摘要。
 
-    URL 二次校验沿用 SSRF 红线：校验失败的连接记事件并跳过出网（不重试）。
+    探活原语每次出站都校验白名单和 DNS，并固定连接目标；拒绝或失败会记事件。
     """
     from backend.infra.mcp_registry.probe import (
-        conn_headers, probe_http_api, probe_mcp_tools,
+        conn_headers,
+        probe_http_api,
+        probe_mcp_tools,
     )
-    from backend.tools.url_guard import UrlBlockedError, assert_url_allowed
-
     conn_id = conn["id"]
-    try:
-        assert_url_allowed(
-            conn["base_url"], allow_private=(conn["network_scope"] == "private"))
-    except UrlBlockedError as exc:
-        result = {"ok": False, "elapsed_ms": 0,
-                  "error": f"URL 校验失败: {exc}", "tool_count": 0}
-        _record(conn, result, source)
-        return result
-
     secret = ""
     if conn["auth_type"] == "static_bearer":
         secret = _connection_secret(conn_id)
     headers = conn_headers(conn["auth_type"], secret)
 
     if conn["transport"] == "http_api":
-        elapsed, ok, error = probe_http_api(conn["base_url"], headers)
+        elapsed, ok, error = probe_http_api(
+            conn["base_url"], headers,
+            allow_private=conn["network_scope"] == "private",
+        )
         result = {"ok": ok, "elapsed_ms": elapsed, "error": error, "tool_count": 0}
     else:
         elapsed, ok, error, tool_count = probe_mcp_tools(
-            conn["base_url"], 15.0, headers)
+            conn["base_url"], 15.0, headers,
+            allow_private=conn["network_scope"] == "private",
+        )
         result = {"ok": ok, "elapsed_ms": elapsed, "error": error,
                   "tool_count": tool_count}
     _record(conn, result, source)

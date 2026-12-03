@@ -188,6 +188,15 @@ def init_checkpoint_storage():
 
 
 @app.on_event("startup")
+def init_task_storage_schema():
+    """在 app 接流量前创建任务、检查点辅助记录和委托凭证表。"""
+    from backend.services.task_service import ensure_schema
+
+    ensure_schema()
+    logger.info("[Startup] Agent task storage schema ready")
+
+
+@app.on_event("startup")
 async def bind_agent_hub_loop():
     """坐席 WS Hub 绑定主 loop：业务线程 publish() 跳板（2026-09-17）。"""
     import asyncio

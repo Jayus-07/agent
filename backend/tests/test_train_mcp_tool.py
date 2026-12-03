@@ -28,6 +28,15 @@ from backend.tools.travel import train as TRAIN
 from backend.tools.travel.train import travel_train_search_tool
 
 
+@pytest.fixture(autouse=True)
+def _pin_fake_mcp_urls(monkeypatch):
+    """这些离线用例替身 MCP DNS，测试业务语义而不访问公网 DNS。"""
+    monkeypatch.setattr(
+        "backend.tools.url_guard.assert_url_allowed_and_resolve",
+        lambda url, **_kwargs: (url, ("203.0.113.10",)),
+    )
+
+
 @pytest.fixture
 def enabled(monkeypatch):
     """临时开启外部数据源（config 默认关；本机 .env 开了也必须能测关闭态）。"""
@@ -41,11 +50,11 @@ def enabled(monkeypatch):
 @pytest.fixture
 def upstream(monkeypatch):
     """拦截外部 MCP 调用：记录参数并返回预置载荷。"""
-    calls: list[tuple[str, str, dict]] = []
+    calls: list[tuple[str, str, dict, dict]] = []
     responses: list = []
 
     def _fake(base_url, tool_name, arguments, **kw):
-        calls.append((base_url, tool_name, dict(arguments)))
+        calls.append((base_url, tool_name, dict(arguments), kw))
         if not responses:
             raise AssertionError("测试未预置上游响应")
         item = responses.pop(0)
@@ -136,6 +145,36 @@ class TestExtractPayload:
 # 2. 客户端：失败收口与缓存
 # =============================================
 class TestClientFailures:
+    def test_side_effect_outcome_unknown_is_not_wrapped_or_retried(
+        self, monkeypatch,
+    ):
+        captured = {}
+
+        async def _unknown(
+            base_url, tool_name, arguments, timeout_s,
+            headers=None, *, side_effect=False, idempotency_key="",
+            pinned_addresses=None,
+        ):
+            captured.update(
+                side_effect=side_effect,
+                idempotency_key=idempotency_key,
+            )
+            raise mcp_client.McpClientOutcomeUnknownError("结果未知")
+
+        monkeypatch.setattr(mcp_client, "_call_async", _unknown)
+        monkeypatch.setattr(MCP_CFG, "TRAIN_MCP_MIN_INTERVAL", 0.0)
+        with pytest.raises(
+            mcp_client.McpClientOutcomeUnknownError, match="结果未知",
+        ):
+            mcp_client.call_tool(
+                "http://x/mcp", "write-ticket", {"title": "x"}, ttl=0,
+                side_effect=True, idempotency_key="trusted-key",
+            )
+        assert captured == {
+            "side_effect": True,
+            "idempotency_key": "trusted-key",
+        }
+
     def test_underlying_exception_wrapped(self, monkeypatch):
         async def _boom(*a, **kw):
             raise ConnectionError("refused")
@@ -249,6 +288,7 @@ class TestTrainTool:
         assert calls[0][1] == "query-tickets"
         assert calls[0][2] == {"from_station": "福州", "to_station": "厦门",
                                "train_date": "2026-10-03"}
+        assert calls[0][3]["allow_private"] is True
         # 按出发时刻升序
         assert [t["train_no"] for t in data["trains"]] == ["D3333", "D6409"]
         # 席别键中文化，数值原样
@@ -259,6 +299,7 @@ class TestTrainTool:
         assert data["total_matched"] == 236
         from datetime import datetime
         assert datetime.fromisoformat(data["trains"][0]["updated_at"]).tzinfo is not None
+
 
     def test_price_tool_calls_query_ticket_price(self, enabled, upstream):
         """票价查询必须调用独立 MCP 工具，并保留车次与来源。"""
@@ -271,6 +312,7 @@ class TestTrainTool:
             train_date="2026-10-03", train_code="D6409",
         ))
         assert calls[0][1] == "query-ticket-price"
+        assert calls[0][3]["allow_private"] is True
         assert calls[0][2] == {
             "from_station": "福州", "to_station": "厦门北",
             "train_date": "2026-10-03", "train_code": "D6409",
@@ -332,3 +374,27 @@ class TestTrainTool:
         out = _fail(travel_train_search_tool.func(
             from_station="福州", to_station="厦门", date="2026-10-03"))
         assert "无法识别" in out["error"]
+
+
+def test_zero_ttl_bypasses_existing_cache(monkeypatch):
+    """ttl=0 表示本次请求既不读缓存，也不写缓存。"""
+    calls = {"count": 0}
+
+    async def _fresh_result(*_args, **_kwargs):
+        calls["count"] += 1
+        return {"source": "upstream"}
+
+    monkeypatch.setattr(mcp_client, "_call_async", _fresh_result)
+    monkeypatch.setattr(MCP_CFG, "TRAIN_MCP_MIN_INTERVAL", 0.0)
+    mcp_client.clear_cache()
+    arguments = {"query": "current"}
+    key = mcp_client._cache_key("http://x/mcp", "lookup", arguments)
+    mcp_client._cache_put(key, {"source": "stale"}, 60)
+    try:
+        result = mcp_client.call_tool(
+            "http://x/mcp", "lookup", arguments, ttl=0,
+        )
+        assert result == {"source": "upstream"}
+        assert calls["count"] == 1
+    finally:
+        mcp_client.clear_cache()

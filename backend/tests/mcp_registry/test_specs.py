@@ -4,9 +4,11 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
-from backend.core.tool_governance.models import ApprovalPolicy, Operation, RiskLevel
+from backend.core.tool_governance.models import Operation, RiskLevel
 from backend.infra.mcp_registry import specs
 
 
@@ -56,6 +58,38 @@ class TestNormalizeInputSchema:
         schema = specs.normalize_input_schema(None)
         assert schema["properties"] == {}
         assert schema["additionalProperties"] is False
+
+    def test_rejects_schema_over_byte_budget(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "x" * specs.MAX_SCHEMA_BYTES,
+                },
+            },
+        }
+
+        with pytest.raises(specs.SpecDeriveError, match="字节上限"):
+            specs.normalize_input_schema(schema)
+
+    def test_rejects_schema_over_depth_budget(self):
+        nested = {"type": "string"}
+        for _ in range(specs.MAX_SCHEMA_DEPTH):
+            nested = {"allOf": [nested]}
+        schema = {"type": "object", "properties": {"query": nested}}
+
+        with pytest.raises(specs.SpecDeriveError, match="嵌套"):
+            specs.normalize_input_schema(schema)
+
+    def test_rejects_schema_over_node_budget(self):
+        schema = {
+            "type": "object",
+            "examples": [{} for _ in range(specs.MAX_SCHEMA_NODES)],
+        }
+
+        with pytest.raises(specs.SpecDeriveError, match="节点"):
+            specs.normalize_input_schema(schema)
 
 
 class TestDeriveToolSpec:
@@ -113,6 +147,107 @@ class TestDeriveToolSpec:
         assert spec.retry_max_attempts == 0
         assert spec.idempotency_required is True
 
+    def test_action_mapping_enforces_write_idempotency_and_hitl(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "delete"]},
+                "idempotency_key": {"type": "string"},
+            },
+            "required": ["action", "idempotency_key"],
+        }
+        spec = specs.derive_tool_spec(
+            "mcp.srv__t", "d", schema,
+            self._base_governance(
+                operation_by={"list": "read", "delete": "delete"},
+                risk_by={"delete": "R3"},
+                confirmation_by={"delete": "user_confirmation"},
+                retry={"max_attempts": 3},
+            ),
+        )
+
+        assert spec.effective_operation({"action": "list"}) is Operation.READ
+        assert spec.requires_idempotency_for({"action": "list"}) is False
+        assert spec.effective_operation({"action": "delete"}) is Operation.DELETE
+        assert spec.effective_risk({"action": "delete"}) is RiskLevel.R3
+        assert spec.requires_confirmation_for({"action": "delete"}) is True
+        assert spec.requires_idempotency_for({"action": "delete"}) is True
+        assert spec.retry_max_attempts == 0
+        assert spec.idempotency_required_always is False
+        assert spec.auto_params == ("idempotency_key",)
+
+    def test_action_mapping_must_cover_every_read_based_schema_action(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "delete"]},
+            },
+            "required": ["action"],
+        }
+        with pytest.raises(specs.SpecDeriveError, match="完整覆盖 action.enum"):
+            specs.derive_tool_spec(
+                "mcp.srv__t", "d", schema,
+                self._base_governance(operation_by={"list": "read"}),
+            )
+
+    def test_action_mapping_requires_an_enumerated_action_schema(self):
+        schema = {
+            "type": "object",
+            "properties": {"action": {"type": "string"}},
+        }
+        with pytest.raises(specs.SpecDeriveError, match="枚举 Schema"):
+            specs.derive_tool_spec(
+                "mcp.srv__t", "d", schema,
+                self._base_governance(operation_by={"delete": "delete"}),
+            )
+
+    def test_action_mapping_requires_action_to_be_required(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "delete"]},
+            },
+        }
+        with pytest.raises(specs.SpecDeriveError, match="action 必须是必填参数"):
+            specs.derive_tool_spec(
+                "mcp.srv__t", "d", schema,
+                self._base_governance(
+                    operation_by={"list": "read", "delete": "delete"},
+                ),
+            )
+
+    def test_unmapped_dynamic_action_fails_closed_as_external_write(self):
+        schema = {
+            "type": "object",
+            "properties": {"action": {"type": "string", "enum": ["known"]}},
+        }
+        spec = specs.derive_tool_spec(
+            "mcp.srv__t", "d", schema,
+            self._base_governance(operation="update"),
+        )
+        stale_spec = replace(spec, operation_by={"known": Operation.READ})
+
+        assert stale_spec.effective_operation({"action": "new_action"}) \
+            is Operation.EXTERNAL_WRITE
+        assert stale_spec.requires_confirmation_for({"action": "new_action"})
+        assert stale_spec.requires_idempotency_for({"action": "new_action"})
+        assert stale_spec.effective_operation({}) is Operation.EXTERNAL_WRITE
+        assert stale_spec.requires_confirmation_for({})
+        assert stale_spec.requires_idempotency_for({})
+
+    def test_high_risk_action_without_confirmation_rejected(self):
+        with pytest.raises(specs.SpecDeriveError, match="action delete"):
+            specs.derive_tool_spec(
+                "mcp.srv__t", "d",
+                {"type": "object", "properties": {
+                    "action": {"type": "string", "enum": ["delete"]},
+                }, "required": ["action"]},
+                self._base_governance(
+                    operation_by={"delete": "delete"},
+                    risk_by={"delete": "R3"},
+                ),
+            )
+
     def test_read_operation_keeps_retry_config(self):
         spec = specs.derive_tool_spec(
             "mcp.srv__t", "d", None,
@@ -152,6 +287,14 @@ class TestDeriveCapabilityDecl:
         # HIGH 风险永不进 Fast Path
         assert specs.derive_capability_decl(
             "mcp.a", "d", None, {"risk_level": "R3"}, []).fast_path_enabled is False
+
+    def test_action_risk_mapping_promotes_capability_risk(self):
+        decl = specs.derive_capability_decl(
+            "mcp.a", "d", None,
+            {"risk_level": "R1", "risk_by": {"delete": "R3"}}, [],
+        )
+        assert decl.risk_level == "HIGH"
+        assert decl.fast_path_enabled is False
 
     def test_description_truncated(self):
         decl = specs.derive_capability_decl(

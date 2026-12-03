@@ -15,9 +15,18 @@ from __future__ import annotations
 
 import pytest
 
-from backend.config import mcp as MCP_CFG
+from backend.config import mcp as MCP_CFG  # noqa: N812
 from backend.infra import mcp_client
-from backend.tools.search import zhihu as ZHIHU
+from backend.tools.search import zhihu as ZHIHU  # noqa: N812
+
+
+@pytest.fixture(autouse=True)
+def _pin_fake_mcp_urls(monkeypatch):
+    """配额单测不做真实 DNS 查询或外部 MCP 连接。"""
+    monkeypatch.setattr(
+        "backend.tools.url_guard.assert_url_allowed_and_resolve",
+        lambda url, **_kwargs: (url, ("203.0.113.10",)),
+    )
 
 
 # ── 1. call_tool 回调语义 ──────────────────────────
@@ -156,8 +165,8 @@ class _HGetRedis:
 
 def test_quota_runtime_provider_path(monkeypatch):
     """软预算路径：unlimited / ok / exhausted 三态。"""
-    from backend.app.api.routes import admin_tools as mod
     import backend.providers.travel.live.quota as q
+    from backend.app.api.routes import admin_tools as mod
 
     ds = {"type": "rest", "provider": "腾讯LBS",
           "quota": {"period": "day", "limit_env": "X",

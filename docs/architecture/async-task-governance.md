@@ -20,6 +20,8 @@
 
 **关键区别**：TaskService=创建/持久化；TaskManager=投递/控制；QueueRouter=去哪里；Admission=能不能进；Lease=谁能执行；Ledger=写过没有；Retry=已知可恢复错误；Recovery=进程死亡后的重新协调。不能通过 Celery `autoretry_for` 代替不确定副作用账本。
 
+app 启动时会在 LangGraph checkpoint 初始化后调用 `TaskService.ensure_schema()`，幂等创建 `tasks`、checkpoint 辅助记录及长任务委托凭证结构；初始化通过 PostgreSQL advisory lock 串行化多进程/多实例，避免同时创建序列和表对象发生目录冲突。创建失败时 app 启动失败，不等待第一条异步任务流量触发表结构创建。版本化数据库变更仍由 `scripts/init_db.py` 和迁移台账管理；这段初始化复用现有 `backend/tasks/schema.sql`，不建立第二份任务表定义。RAG 向量表由独立 RAG 服务按其启动预热流程创建，app 不代替 RAG 服务初始化向量库。
+
 ## 生命周期与不变量
 
 ```mermaid

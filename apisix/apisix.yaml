@@ -51,7 +51,161 @@ upstreams:
       send: 600
     nodes:
       "app:8000": 1
+  - id: mcp_protocol
+    type: roundrobin
+    retries: 0
+    timeout:
+      connect: 5
+      read: 600
+      send: 60
+    nodes:
+      "mcp-service:8091": 1
+  - id: mcp_knowledge
+    type: roundrobin
+    retries: 0
+    timeout:
+      connect: 5
+      read: 600
+      send: 60
+    nodes:
+      "mcp-knowledge:8091": 1
+  - id: mcp_data
+    type: roundrobin
+    retries: 0
+    timeout:
+      connect: 5
+      read: 600
+      send: 60
+    nodes:
+      "mcp-data:8091": 1
+  - id: mcp_results
+    type: roundrobin
+    retries: 0
+    timeout:
+      connect: 5
+      read: 600
+      send: 60
+    nodes:
+      "mcp-results:8091": 1
 routes:
+  # ── 标准 MCP Streamable HTTP ──
+  # OAuth 2.1 Bearer 由 MCP 资源服务器校验；此处不挂自有 JWT gateway-auth，
+  # 避免把平台 JWT/API Key 误当成外部 OAuth 访问令牌。粗粒度 IP 限流仍由网关承担。
+  # 上游 Host 必须用 proxy-rewrite.host 设置；headers.set 不支持改写 Host。
+  - id: mcp-protocol
+    uri: /mcp
+    upstream_id: mcp_protocol
+    plugins:
+      prometheus: {}
+      # 协议服务审计会读取 JSON-RPC 请求体；在鉴权服务前先限制请求体，避免大包占满内存。
+      client-control:
+        max_body_size: 1048576
+      limit-count:
+        key: remote_addr
+        count: 600
+        time_window: 60
+        rejected_code: 429
+      limit-conn:
+        key: remote_addr
+        conn: 10
+        burst: 5
+        default_conn_delay: 0.1
+        rejected_code: 429
+      proxy-rewrite:
+        host: "mcp-service:8091"
+  - id: mcp-protocol-well-known
+    uri: /.well-known/oauth-protected-resource/mcp
+    upstream_id: mcp_protocol
+    plugins:
+      prometheus: {}
+      proxy-rewrite:
+        host: "mcp-service:8091"
+  # 分域入口会把公开的域 URL 转回各服务内部的 /mcp；OAuth 元数据路径保留域名后缀。
+  - id: mcp-knowledge-domain
+    uri: /mcp/domains/knowledge
+    upstream_id: mcp_knowledge
+    plugins:
+      prometheus: {}
+      client-control:
+        max_body_size: 1048576
+      limit-count:
+        key: remote_addr
+        count: 600
+        time_window: 60
+        rejected_code: 429
+      limit-conn:
+        key: remote_addr
+        conn: 10
+        burst: 5
+        default_conn_delay: 0.1
+        rejected_code: 429
+      proxy-rewrite:
+        regex_uri: ["^/mcp/domains/knowledge$", "/mcp"]
+        host: "mcp-knowledge:8091"
+  - id: mcp-knowledge-domain-metadata
+    uri: /.well-known/oauth-protected-resource/mcp/domains/knowledge
+    upstream_id: mcp_knowledge
+    plugins:
+      prometheus: {}
+      proxy-rewrite:
+        host: "mcp-knowledge:8091"
+  - id: mcp-data-domain
+    uri: /mcp/domains/data
+    upstream_id: mcp_data
+    plugins:
+      prometheus: {}
+      client-control:
+        max_body_size: 1048576
+      limit-count:
+        key: remote_addr
+        count: 600
+        time_window: 60
+        rejected_code: 429
+      limit-conn:
+        key: remote_addr
+        conn: 10
+        burst: 5
+        default_conn_delay: 0.1
+        rejected_code: 429
+      proxy-rewrite:
+        regex_uri: ["^/mcp/domains/data$", "/mcp"]
+        host: "mcp-data:8091"
+  - id: mcp-data-domain-metadata
+    uri: /.well-known/oauth-protected-resource/mcp/domains/data
+    upstream_id: mcp_data
+    plugins:
+      prometheus: {}
+      proxy-rewrite:
+        host: "mcp-data:8091"
+  - id: mcp-results-domain
+    uri: /mcp/domains/results
+    upstream_id: mcp_results
+    plugins:
+      prometheus: {}
+      client-control:
+        max_body_size: 1048576
+      limit-count:
+        key: remote_addr
+        count: 600
+        time_window: 60
+        rejected_code: 429
+      limit-conn:
+        key: remote_addr
+        conn: 10
+        burst: 5
+        default_conn_delay: 0.1
+        rejected_code: 429
+      proxy-rewrite:
+        regex_uri: ["^/mcp/domains/results$", "/mcp"]
+        host: "mcp-results:8091"
+  - id: mcp-results-domain-metadata
+    uri: /.well-known/oauth-protected-resource/mcp/domains/results
+    upstream_id: mcp_results
+    plugins:
+      prometheus: {}
+      proxy-rewrite:
+        host: "mcp-results:8091"
+
   # ── 认证（2026-09-15 拆分：py 自建 auth 模块，strip /api → /auth/*）──
   # login/refresh/logout 公开可达；logout 的令牌吊销由后端写 Redis 黑名单
   # 2026-09-21 补全租户注入链：72be04d 起后端 login/refresh 要求可信

@@ -32,8 +32,10 @@ def _reset_runtime_context() -> None:
 def test_all_capabilities_have_complete_tool_specs() -> None:
     result = validate_tool_spec_registry()
     assert result["tool_registry_pass"] is True
-    assert result["capability_spec_count"] == 20
-    assert result["tool_spec_count"] >= 63
+    # capabilities.yaml 当前声明 17 个能力；此守卫用于发现清单意外增删。
+    assert result["capability_spec_count"] == 17
+    # 当前静态清单解析为 56 个 ToolSpec；动态 MCP 数量单独报告。
+    assert result["tool_spec_count"] == 56
     assert all(
         spec.params_schema["additionalProperties"] is False
         for spec in all_tool_specs().values()
@@ -146,12 +148,40 @@ def test_auto_arguments_must_be_runtime_injected() -> None:
     assert runtime.prepare(injected).allowed is True
 
 
+def test_idempotency_key_is_bound_from_trusted_request_context() -> None:
+    from backend.core.request_context import (
+        set_tool_idempotency_key,
+        set_tool_tenant_id,
+        set_tool_user_id,
+    )
+
+    set_tool_user_id("u-context")
+    set_tool_tenant_id("t-context")
+    set_tool_idempotency_key("http-header-key")
+    try:
+        request = GovernanceRuntime()._request_context(ToolCallRequest(
+            capability="sql.query",
+            arguments={"question": "查订单"},
+        ))
+    finally:
+        set_tool_idempotency_key("")
+        set_tool_tenant_id("")
+        set_tool_user_id("")
+
+    assert request.user_id == "u-context"
+    assert request.tenant_id == "t-context"
+    assert request.idempotency_key == "http-header-key"
+
+
 def test_high_risk_prepare_confirm_and_parameter_change_invalidates_confirmation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from backend.security import tool_approval
+    from backend.security.tool_approval import _MemoryApprovalStore
 
     monkeypatch.setattr(tool_approval, "TOOL_APPROVAL_MODE", "required")
+    monkeypatch.setattr(tool_approval, "_store", _MemoryApprovalStore())
+    monkeypatch.setattr(tool_approval, "_store_degraded", False)
     runtime = GovernanceRuntime()
     request = ToolCallRequest(
         capability="data.export",
@@ -162,7 +192,11 @@ def test_high_risk_prepare_confirm_and_parameter_change_invalidates_confirmation
     prepared = runtime.prepare(request)
     assert prepared.code == "confirmation_required"
     assert prepared.preview is not None
-    runtime.confirm(prepared.preview.confirmation_id)
+    assert tool_approval.confirm_user_request(
+        prepared.preview.confirmation_id,
+        user_id="u1",
+        tenant_id="t1",
+    ) is not None
     changed = ToolCallRequest(
         capability="data.export",
         arguments={"question": "导出全部订单"},
@@ -171,26 +205,174 @@ def test_high_risk_prepare_confirm_and_parameter_change_invalidates_confirmation
         confirmation_id=prepared.preview.confirmation_id,
     )
     assert runtime.prepare(changed).code == "confirmation_invalid"
+    confirmed = ToolCallRequest(
+        capability="data.export",
+        arguments={"question": "导出订单"},
+        user_id="u1",
+        tenant_id="t1",
+        confirmation_id=prepared.preview.confirmation_id,
+        idempotency_key="request-key-1",
+    )
+    assert runtime.prepare(confirmed).allowed is True
+    result = runtime.execute_sync(
+        confirmed,
+        lambda: {"ok": True},
+        normalize_output=False,
+    )
+    assert result.ok
+    assert runtime.prepare(confirmed).code == "confirmation_invalid"
 
 
-def test_dynamic_operation_risk_requires_confirmation_only_for_write_action(
+def test_high_risk_prepare_fails_closed_when_confirmation_storage_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from backend.security import tool_approval
 
     monkeypatch.setattr(tool_approval, "TOOL_APPROVAL_MODE", "required")
+
+    def _unavailable(*, require_durable=False):
+        raise tool_approval.ApprovalStorageUnavailableError("db unavailable")
+
+    monkeypatch.setattr(tool_approval, "get_store", _unavailable)
+    decision = GovernanceRuntime().prepare(ToolCallRequest(
+        capability="data.export",
+        arguments={"question": "导出订单"},
+        user_id="u1",
+        tenant_id="t1",
+    ))
+    assert decision.allowed is False
+    assert decision.code == "confirmation_store_unavailable"
+
+
+def test_prepare_response_contains_confirmation_details_for_the_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.security import tool_approval
+    from backend.security.tool_approval import _MemoryApprovalStore
+
+    monkeypatch.setattr(tool_approval, "TOOL_APPROVAL_MODE", "required")
+    monkeypatch.setattr(tool_approval, "_store", _MemoryApprovalStore())
+    monkeypatch.setattr(tool_approval, "_store_degraded", False)
+    result = GovernanceRuntime().execute_sync(
+        ToolCallRequest(
+            capability="data.export",
+            arguments={"question": "导出订单"},
+            user_id="u1",
+            tenant_id="t1",
+        ),
+        lambda: pytest.fail("确认前不得触发 Tool 副作用"),
+    )
+
+    assert result.error_code == "confirmation_required"
+    assert result.data["confirmation_required"] is True
+    assert result.data["confirmation"]["capability"] == "data.export"
+    assert result.data["confirmation"]["confirmation_id"]
+
+
+def test_dynamic_mcp_low_risk_write_does_not_require_confirmation() -> None:
+    from backend.core.tool_governance.models import (
+        ApprovalPolicy,
+        Operation,
+        RiskLevel,
+        ToolSpec,
+    )
+
+    spec = ToolSpec(
+        capability="mcp.dynamic.issue_tracker",
+        version=2,
+        domains=("engineering",),
+        description="管理工单",
+        params_schema={
+            "type": "object",
+            "properties": {"action": {"type": "string"}},
+            "additionalProperties": False,
+        },
+        output_schema={},
+        operation=Operation.READ,
+        risk_level=RiskLevel.R1,
+        confirmation_policy=ApprovalPolicy.NONE,
+        operation_by={"list": Operation.READ, "delete": Operation.DELETE},
+        risk_by={"delete": RiskLevel.R1},
+    )
+
+    assert not spec.requires_confirmation_for({"action": "list"})
+    assert not spec.requires_confirmation_for({"action": "delete"})
+    assert spec.requires_idempotency_for({"action": "delete"})
+    assert spec.effective_risk({"action": "unknown"}) is RiskLevel.R3
+    assert spec.requires_confirmation_for({"action": "unknown"})
+
+
+def test_operation_fingerprint_changes_when_tool_contract_version_changes() -> None:
+    from backend.core.tool_governance.fingerprint import operation_fingerprint
+
+    v1 = operation_fingerprint(
+        "mcp.dynamic.issue_tracker", "update", {"ticket": "T-123"},
+        user_id="u1", tenant_id="t1", tool_spec_version=1,
+    )
+    v2 = operation_fingerprint(
+        "mcp.dynamic.issue_tracker", "update", {"ticket": "T-123"},
+        user_id="u1", tenant_id="t1", tool_spec_version=2,
+    )
+    assert v1 != v2
+
+
+def test_dynamic_operation_risk_requires_confirmation_only_for_write_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.tool_governance.models import (
+        ApprovalPolicy,
+        Operation,
+        RiskLevel,
+        ToolSpec,
+    )
+    from backend.security import tool_approval
+    from backend.security.tool_approval import _MemoryApprovalStore
+
+    monkeypatch.setattr(tool_approval, "TOOL_APPROVAL_MODE", "required")
+    monkeypatch.setattr(tool_approval, "_store", _MemoryApprovalStore())
+    monkeypatch.setattr(tool_approval, "_store_degraded", False)
+    capability = "mcp.catalog_tools"
+    spec = ToolSpec(
+        capability=capability,
+        version=1,
+        domains=("catalog",),
+        description="商品目录工具",
+        params_schema={
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "add"]},
+                "url": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        output_schema={},
+        operation=Operation.READ,
+        risk_level=RiskLevel.R1,
+        confirmation_policy=ApprovalPolicy.NONE,
+        operation_by={"list": Operation.READ, "add": Operation.CREATE},
+        risk_by={"add": RiskLevel.R2},
+    )
+    monkeypatch.setattr(
+        "backend.core.tool_governance.guard.get_tool_spec",
+        lambda name: spec if name == capability else None,
+    )
     runtime = GovernanceRuntime()
 
     read = runtime.prepare(
         ToolCallRequest(
-            capability="catalog_read_tool",
+            capability=capability,
             arguments={"action": "list"},
+            user_id="user-1",
+            tenant_id="tenant-1",
         )
     )
     write = runtime.prepare(
         ToolCallRequest(
-            capability="catalog_read_tool",
+            capability=capability,
             arguments={"action": "add", "url": "https://example.com/item"},
+            user_id="user-1",
+            tenant_id="tenant-1",
         )
     )
 

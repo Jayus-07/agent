@@ -53,6 +53,7 @@ def get_context_from_state(state: dict | None) -> RequestContext | None:
             product_id=ctx.get("product_id", "internal"),
             product_source=ctx.get("product_source", "internal_call"),
             idempotency_key=ctx.get("idempotency_key", ""),
+            tool_confirmation_ref=ctx.get("tool_confirmation_ref", ""),
             kb_id=ctx.get("kb_id", "default"),
             department=ctx.get("department", ""),
             roles=tuple(ctx.get("roles") or ()),

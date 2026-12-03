@@ -6,7 +6,6 @@
 - 只调度不承载 Agent 状态：任务 payload 仅 task_id（json 可序列化）
 - acks_late + prefetch=1：Worker 宕机任务自动回队；多实例公平消费
 """
-import asyncio
 import os
 
 from celery import Celery
@@ -19,8 +18,6 @@ from backend.config.tasks import (
     CELERY_BROKER_VISIBILITY_TIMEOUT,
     CELERY_HARD_TASK_TIMEOUT,
     CELERY_RESULT_BACKEND,
-    CELERY_RETRY_BACKOFF,
-    CELERY_RETRY_BACKOFF_MAX,
     CELERY_TASK_TIMEOUT,
     TASK_PENDING_RECOVERY_SCAN_INTERVAL_SECONDS,
     TASK_RECOVERY_SWEEP_INTERVAL,
@@ -215,6 +212,13 @@ celery_app.conf.update(
             "schedule": crontab(hour=3, minute=30),
             "options": {"queue": beat_queue("tasks.idempotency_retention")},
         },
+        # 任务 JWT 最长 30 分钟有效；终态触发器即时清理，其余过期密文
+        # 每 5 分钟由 maintenance worker 物理删除，避免长期残留。
+        "tasks-delegated-credential-cleanup": {
+            "task": "tasks.delegated_credential_cleanup",
+            "schedule": 300.0,
+            "options": {"queue": beat_queue("tasks.delegated_credential_cleanup")},
+        },
         # 治理改造（2026-09-22）：模型健康周期探测 → llm_model_health 缓存。
         # 页面只读缓存；间隔经 env MODEL_HEALTH_SCAN_INTERVAL 可调（默认 300s）。
         "model-health-scan": {
@@ -264,9 +268,8 @@ def refresh_worker_model_registry() -> bool:
     env/code-default 配置，进而把管理端已经保存的 OCR/Embedding 误判为未配置。
     """
     try:
-        from backend.infra.llm.registry_store import refresh_registry
-
         from backend.infra.async_utils import run_on_worker_loop
+        from backend.infra.llm.registry_store import refresh_registry
 
         loaded = bool(run_on_worker_loop(refresh_registry()))
         if not loaded:
@@ -287,8 +290,8 @@ def refresh_worker_prompt_snapshot() -> bool:
     失败回退 defaults 并由 metadata_llm 侧显式告警，不阻塞 worker 启动。
     """
     try:
-        from backend.prompts.service import prompt_service
         from backend.infra.async_utils import run_on_worker_loop
+        from backend.prompts.service import prompt_service
 
         run_on_worker_loop(prompt_service.refresh_snapshot())
         logger.info("[Worker] Prompt DB 快照加载完成")

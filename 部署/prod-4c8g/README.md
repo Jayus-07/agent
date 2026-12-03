@@ -91,6 +91,8 @@ cp 部署/prod-4c8g/env.production .env.production
 # 替换全部占位凭据，确认生产网关鉴权启用；文件只允许部署账号读取。
 chmod 600 .env.production
 export COMPOSE_FILE=docker-compose.yml:部署/prod-4c8g/docker-compose.local.yml:部署/prod-4c8g/docker-compose.4c8g.yml
+# 生产 MCP 必须按业务域部署；容量不够时先扩容或拆到专用节点。
+export COMPOSE_PROFILES=mcp-domains
 # 后端镜像只从干净提交构建，并把版本身份传给所有 Compose build。
 if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
   echo "发布工作树不干净，拒绝构建"; exit 1
@@ -99,13 +101,26 @@ export GIT_COMMIT="$(git rev-parse --short HEAD)"
 export BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 export GIT_DIRTY=false
 # CLI 插值与容器 env_file 都读取生产配置；不依赖开发 .env。
-docker compose --env-file .env.production build app rag-service mcp-service agent-worker rag-index-worker maintenance-worker report-worker beat cs-dispatcher db-migrate
+docker compose --env-file .env.production --profile mcp-domains build app rag-service mcp-knowledge mcp-data mcp-results agent-worker rag-index-worker maintenance-worker report-worker beat cs-dispatcher db-migrate
 for service in frontend frontend-admin frontend-cs; do
   docker compose --env-file .env.production build "$service"
 done
-docker compose --env-file .env.production up -d postgres redis redis-broker auth-redis apisix pgbouncer
+docker compose --env-file .env.production up -d postgres redis redis-broker auth-redis pgbouncer
 docker compose --env-file .env.production run --rm db-migrate
-docker compose --env-file .env.production up -d app rag-service mcp-service agent-worker rag-index-worker maintenance-worker report-worker beat cs-dispatcher pg-backup frontend frontend-admin frontend-cs
+# 先启动新 MCP 域；Gate 通过前保留旧 mcp-service。
+docker compose --env-file .env.production --profile mcp-domains up -d mcp-knowledge mcp-data mcp-results
+docker compose --env-file .env.production --profile mcp-domains ps mcp-knowledge mcp-data mcp-results
+```
+
+确认三个 MCP 域服务均为 `healthy` 后，再启动应用和 APISIX，并运行 Gate 13。`RELEASE_PASSWORD` 从密钥管理器临时注入当前 Shell，不写入 `.env.production`。Gate 失败时停止发布并保留旧 `mcp-service`；Gate 全部通过后才停止旧服务。
+
+```bash
+docker compose --env-file .env.production --profile mcp-domains up -d app rag-service agent-worker rag-index-worker maintenance-worker report-worker beat cs-dispatcher pg-backup frontend frontend-admin frontend-cs apisix
+if ! (cd backend && PYTHONPATH=".." python scripts/verify_release_gate.py --password "${RELEASE_PASSWORD:?需先设置 RELEASE_PASSWORD}"); then
+  echo "Gate 13 未通过；旧 mcp-service 保持运行，停止发布"
+  exit 1
+fi
+docker compose --env-file .env.production --profile mcp-domains stop mcp-service
 ```
 
 `RUNTIME_ENV_FILE` 默认是 .env.production；只有本机演练才可显式指向 .env。生产层用 !override 替换根服务 env_file，避免误读开发凭据。前端端口默认仅绑定 127.0.0.1:3100/3200/3300，由已有 HTTPS 入口反向代理；本配置不自动扩大公网暴露。
@@ -118,7 +133,40 @@ docker compose --env-file .env.production up -d app rag-service mcp-service agen
 
 模型供应商需由管理端登记为可从生产服务器访问的外部地址。host.docker.internal:8088 是本机联调地址，不能直接视为生产模型地址。登记/切换模型继续经过预检、身份围栏和重建确认。
 
-MCP 能力中心出站白名单 `MCP_EGRESS_ALLOWLIST` 默认未配置即不启用（新建/编辑外部 MCP 连接只受 SSRF 防护约束，历史行为不变）。生产部署建议显式配置为逗号分隔的批准出口（精确 host 如 `mcp.example.com` 或后缀通配如 `*.trusted.io`，大小写不敏感）：配置后管理端新建/改址的连接 host 必须命中白名单，否则结构化 400 拒绝（防「影子服务器」双保险的第二层，第一层为既有 SSRF url_guard）；已批准存量连接的运行时出网不受影响。修改后需 `devctl rebuild` / 等价 compose 重建 app 生效。
+MCP 能力中心出站白名单 `MCP_EGRESS_ALLOWLIST` 在 staging/production 必须配置为逗号分隔的精确批准 Host（大小写不敏感）；部署环境拒绝 `*.com` 这类通配符，避免一个条目放开整类公网域名。缺失配置时拒绝动态 MCP 出站；新建/改址时和每次调用时都核对 Host，调用时还会重新解析 DNS 并逐 IP 执行 SSRF 检查，可信域名列表不会绕过检查。HTTP/MCP 客户端禁用自动重定向，避免跳转绕过目标校验。开发/测试环境可使用 `*.suffix` 或留空。仅改环境变量需重建 app 生效。
+
+外部 MCP `tools/call` 响应流默认限制为解压后 8 MiB，配置项 `MCP_UPSTREAM_MAX_RESPONSE_BYTES` 可设为 1 KiB–64 MiB；超限响应不会交给 SDK 解码。目录发现每页 HTTP 响应最多 3 MiB，累计目录元数据最多 2 MiB。写请求已发送后若响应超限，视为结果未知，必须走既有核对流程，不能盲目重试。
+
+标准 MCP Streamable HTTP 只经 APISIX 路由；Compose 不发布 8091 宿主机端口。兼容入口 `/mcp` 由 `mcp-service` 提供，仅用于本地联调或受控回退；生产 topology 使用 knowledge/data/results 三个域入口，APISIX 把请求转发给对应服务，Compose 自动追加各域内部 Host。浏览器客户端另以 `MCP_ALLOWED_ORIGINS` 列出准确来源，未配置来源时拒绝带 Origin 的请求。
+
+预发/生产的 `MCP_PROTOCOL_AUTH_MODE` 必须设为 `oauth`。MCP 服务作为 OAuth 2.1 资源服务器，使用外部身份提供方的 RFC 7662 introspection 校验令牌；需配置 `MCP_OAUTH_ISSUER_URL`、`MCP_OAUTH_INTROSPECTION_URL`、`MCP_OAUTH_CLIENT_ID`、`MCP_OAUTH_CLIENT_SECRET`、公开资源地址，并确认令牌受众、用户/租户/角色/权限 claim 与配置匹配。兼容 `all` 入口使用通用 `MCP_OAUTH_REQUIRED_SCOPES`（默认 `mcp:tools`，授予完整工具面）；分域服务分别使用 `MCP_OAUTH_REQUIRED_SCOPES_KNOWLEDGE/DATA/RESULTS`（默认 `mcp:knowledge`、`mcp:data`、`mcp:results`），不能给一个域发放其他域 scope。令牌必须短期有效且带 `exp`。缺少配置、身份服务故障、受众不符、租户为空或 scope 不足都会拒绝访问；服务不签发 OAuth 令牌，也不会把密钥/令牌写入模型上下文。
+
+### MCP 按业务域部署
+
+当前真实工具按能力拆为知识检索（RAG）、业务数据查询（SQL）和结果分页（results），未为满足数量建议复制或虚构工具。生产和生产验收固定使用 Compose profile `mcp-domains`；单体兼容入口仅保留给本地联调及迁移回退，不算生产拓扑验收通过。公开端点及资源身份如下：
+
+| 域 | Host 地址 | OAuth 资源路径 | 当前工具数 |
+|---|---|---|---:|
+| knowledge | `https://<网关域名>/mcp/domains/knowledge` | `/mcp/domains/knowledge` | 5 |
+| data | `https://<网关域名>/mcp/domains/data` | `/mcp/domains/data` | 5 |
+| results | `https://<网关域名>/mcp/domains/results` | `/mcp/domains/results` | 1 |
+
+分域启动前，在 `.env.production` 配置 `MCP_OAUTH_RESOURCE_URL_KNOWLEDGE/DATA/RESULTS`；IdP 应按资源路径签发对应 audience，也可分别设置 `MCP_OAUTH_AUDIENCES_KNOWLEDGE/DATA/RESULTS` 和 `MCP_OAUTH_REQUIRED_SCOPES_KNOWLEDGE/DATA/RESULTS`。Compose 会把 `mcp-knowledge:8091`、`mcp-data:8091`、`mcp-results:8091` 加入各自服务的 `MCP_ALLOWED_HOSTS`。生产预检要求三个域 URL、OAuth 和出站白名单配置，并拒绝未启用分域 profile 的发布。APISIX 已配置每个域的 MCP 路由与 OAuth 资源元数据路由。
+
+三个分域服务各自有独立进程与 1 GiB 内存上限，但上限不代表预留内存。4C8G 机器必须先用真实负载测峰值内存、CPU 和宿主余量；容量不够时先扩容或把 MCP 域服务部署到专用节点，不能为通过验收退回单体拓扑。生产发布工作流会强制启用 `mcp-domains`、拉取三个域服务镜像，发布脚本只启动 knowledge/data/results 并停止旧的 `mcp-service`。
+
+生产 release overlay 会给分域服务固定同一个后端镜像和生产运行环境文件；客户端必须分别使用其业务域入口。缺少任一分域服务、域 OAuth URL 或经评估的容量余量时，生产发布/验收不得标记通过。
+
+```powershell
+docker compose --env-file .env.production --profile mcp-domains build mcp-knowledge mcp-data mcp-results
+docker compose --env-file .env.production --profile mcp-domains up -d mcp-knowledge mcp-data mcp-results
+```
+
+分域 profile 仍共享同一 Tool/Skill、审批、幂等、结果引用、审计和授权事实源；各服务以 `MCP_SERVER_DOMAIN` 固定工具目录，错误域名或超过 15 个真实工具时拒绝启动。升级前先在预发验证 OAuth discovery、域工具清单、租户授权、APISIX Host 重写和独立健康检查，再逐客户端切换。
+
+APISIX 继续承担统一入口、IP 级限流和访问观测；用户/租户身份由 OAuth 资源服务器验证后传入现有 Tool Governance / RAG / SQL 授权上下文。API Key 模式只用于本地开发，不能作为生产 MCP 客户端凭据。部署完成后验证 `GET /.well-known/oauth-protected-resource/mcp` 元数据、无令牌 401 挑战、无效/过期/错误受众令牌拒绝、授权用户的工具权限和 Host/Origin 防护。
+
+租户级调用上限在 MCP 服务内通过认证控制面 `auth-redis`（noeviction）执行，默认 300 次/60 秒；生产 Redis 不可用时拒绝 `tools/call`。APISIX 的 IP 级限制是外层保护。审计字段、故障定位和发布检查见[标准 MCP Server 运维说明](../../docs/operations/mcp-server-governance.md)。
 
 ## 本机演练与恢复
 
@@ -130,7 +178,7 @@ Windows 的 devctl 在未指定 COMPOSE_FILE 时默认加载根 Compose 与共�
 docker compose -f docker-compose.yml -f 部署/prod-4c8g/docker-compose.local.yml build frontend-admin
 ```
 
-运行后确认 docker inspect 中 cpuset=0-3、实际内存/并发配置、容器健康与 OOM/重启计数；检查 8000/health、8090/readyz、8091/health、9080/health，以及三个前端。检查 PostgreSQL 当前参数与连接数，确认备份日志成功，并用 pg_restore -l 验证备份可读。恢复演练需要隔离数据库，禁止覆盖共享数据库。
+运行后确认 docker inspect 中 cpuset=0-3、实际内存/并发配置、容器健康与 OOM/重启计数；检查 8000/health、8090/readyz、8091/health（容器内/网关探测）、9080/health，以及三个前端。检查 PostgreSQL 当前参数与连接数，确认备份日志成功，并用 pg_restore -l 验证备份可读。恢复演练需要隔离数据库，禁止覆盖共享数据库。
 
 随后从管理端“模型与供应商”点击“检查并重建全部向量”，预检显示实际模型、集合数量及向量数量后确认提交。跟踪任务到终态，核对集合模型/供应商/指纹与状态，再发起一次企业助手退款问答。失败时先读取任务/Trace 根因，旧向量保留；不能跳过发布校验强行标 ready。
 

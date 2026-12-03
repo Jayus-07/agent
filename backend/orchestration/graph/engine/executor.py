@@ -56,6 +56,7 @@ class GraphWorkerExecutor:
         trace: Any,
         start_time: float,
         entry_started: float,
+        tool_confirmation_id: str = "",
     ) -> None:
         self.graph = graph
         self.skill_nodes = skill_nodes
@@ -69,20 +70,46 @@ class GraphWorkerExecutor:
         self.trace = trace
         self.start_time = start_time
         self.entry_started = entry_started
+        # 确认编号只保存在执行器对象内存中，不进入 LangGraph state/checkpoint。
+        self.tool_confirmation_id = tool_confirmation_id or ""
 
     def start(self) -> threading.Thread:
         """启动后台图执行线程。"""
         self.trace.metadata["entry_timing"]["worker_launch_ms"] = round(
             (time.perf_counter() - self.entry_started) * 1000, 1,
         )
+        from backend.core.request_context import (
+            register_tool_confirmation_context,
+            release_tool_confirmation_context,
+        )
+
+        context_ref = self.request_ctx.tool_confirmation_ref
+        if context_ref and self.tool_confirmation_id:
+            register_tool_confirmation_context(
+                context_ref,
+                self.tool_confirmation_id,
+                user_id=self.request_ctx.user_id,
+                tenant_id=self.request_ctx.tenant_id,
+            )
         worker_context = copy_context()
+
+        def run_worker() -> None:
+            try:
+                self._worker()
+            finally:
+                release_tool_confirmation_context(context_ref)
+
         thread = threading.Thread(
             target=worker_context.run,
-            args=(self._worker,),
+            args=(run_worker,),
             daemon=True,
             name="graph-worker",
         )
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            release_tool_confirmation_context(context_ref)
+            raise
         return thread
 
     def _worker(self) -> None:

@@ -61,6 +61,23 @@ WHERE tenant_id='<t>' AND actor_id='<a>' AND operation='<op>'
 注意：`attempt` 增长本身不是异常（retry/接管会 +1），**配合 effect 证据**判断
 （如 `customer_service.agent_actions` 按 action_id 唯一）。
 
+动态 MCP 写操作也复用 `ai.idempotency_records`：账本 `operation` 形如
+`mcp.dynamic.<tool_id>.<effective_operation>`；`tenant_id` 与 `actor_id` 来自
+服务端认证上下文。账本 `client_key` 是由可信请求的 `Idempotency-Key`、capability、
+实际操作和参数稳定派生的调用键：相同请求和参数重放时键相同，同一请求中的不同
+参数得到不同键。若上游支持，派生键会通过 `Idempotency-Key` 请求头传递；若工具
+Schema 声明了 `idempotency_key` 参数，也由服务端注入该派生键，不接受模型提供的值。
+排查时用 `tool_id`、操作类型和请求 Trace 定位对应上游；不要用模型参数或日志里的
+完整业务键替代账本核查。
+
+写操作还必须先经过持久化用户确认。Prepare 返回确认编号和操作预览后，原用户通过
+`POST /api/mcp/confirmations/{confirmation_id}/confirm` 确认，再用原参数、同一身份和
+幂等键重试；REST MCP 请求把确认号放入 `confirmation_id` 或
+`X-Tool-Confirmation-ID`。用户确认记录存于 `ai.tool_approval_requests`，类型为
+`user_confirmation`，默认 10 分钟过期、原子消费一次；普通 `/api/approvals` 管理队列
+只展示管理员审批记录。确认不能替代幂等账本，也不能用于未知结果重放。
+确认的完整契约见[Tool 写操作确认协议](../contracts/tool-confirmation-protocol.md)。
+
 ## 3. RUNNING stale（= IN_DOUBT 候选）
 
 **先查：**

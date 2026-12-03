@@ -5,8 +5,12 @@ from unittest.mock import patch
 import pytest
 
 from backend.tools.url_guard import (
-    UrlBlockedError, assert_url_allowed, is_url_allowed,
-    _is_forbidden_ip, _is_trusted_host,
+    UrlBlockedError,
+    _is_forbidden_ip,
+    _is_trusted_host,
+    assert_url_allowed,
+    assert_url_allowed_and_resolve,
+    is_url_allowed,
 )
 
 
@@ -57,6 +61,56 @@ class TestAssertUrl:
             with pytest.raises(UrlBlockedError):
                 assert_url_allowed(url)
 
+    def test_explicit_private_scope_allows_only_rfc1918_and_ipv6_ula(self):
+        for url in (
+            "http://10.0.0.5/",
+            "https://172.16.0.1/",
+            "http://192.168.1.20/",
+            "https://[fd00::5]/",
+        ):
+            assert assert_url_allowed(url, allow_private=True) == url
+
+    def test_local_model_loopback_requires_private_scope_and_exact_endpoint(self):
+        url = "http://127.0.0.1:8088/v1"
+        with pytest.raises(UrlBlockedError):
+            assert_url_allowed(url)
+        with pytest.raises(UrlBlockedError):
+            assert_url_allowed(url, allow_private=True)
+        assert assert_url_allowed(
+            url,
+            allow_private=True,
+            allow_local_model_endpoint=True,
+        ) == url
+
+        for blocked_url in (
+            "http://127.0.0.1:8089/v1",
+            "http://127.0.0.2:8088/v1",
+            "https://127.0.0.1:8088/v1",
+            "http://localhost:8088/v1",
+        ):
+            with pytest.raises(UrlBlockedError):
+                assert_url_allowed(
+                    blocked_url,
+                    allow_private=True,
+                    allow_local_model_endpoint=True,
+                )
+
+    def test_explicit_private_scope_still_blocks_special_addresses(self):
+        for url in (
+            "http://127.0.0.1/",
+            "http://169.254.1.1/",
+            "http://224.0.0.1/",
+            "http://0.0.0.0/",
+            "http://192.0.2.10/",
+            "http://[::1]/",
+            "http://[::]/",
+            "http://[ff02::1]/",
+            "http://[2001:db8::1]/",
+            "http://169.254.169.254/latest/meta-data",
+        ):
+            with pytest.raises(UrlBlockedError):
+                assert_url_allowed(url, allow_private=True)
+
     def test_domain_resolving_to_private_blocked(self):
         # 域名解析到内网 IP（DNS rebinding 初级变种）
         fake = [("AF_INET", 1, 6, "", ("10.1.2.3", 0))]
@@ -68,6 +122,50 @@ class TestAssertUrl:
         fake = [("AF_INET", 1, 6, "", ("93.184.216.34", 0))]
         with patch.object(socket, "getaddrinfo", return_value=fake):
             assert assert_url_allowed("https://example.com/") == "https://example.com/"
+
+    def test_domain_validation_returns_the_addresses_to_pin(self):
+        fake = [
+            ("AF_INET", 1, 6, "", ("93.184.216.34", 0)),
+            ("AF_INET6", 1, 6, "", ("2606:4700::1111", 0, 0, 0)),
+        ]
+        with patch.object(socket, "getaddrinfo", return_value=fake):
+            url, addresses = assert_url_allowed_and_resolve(
+                "https://example.com/", allow_trusted_hosts=False,
+            )
+
+        assert url == "https://example.com/"
+        assert addresses == ("93.184.216.34", "2606:4700::1111")
+
+    def test_resolved_private_address_is_rejected_before_it_can_be_pinned(self):
+        fake = [
+            ("AF_INET", 1, 6, "", ("93.184.216.34", 0)),
+            ("AF_INET", 1, 6, "", ("10.0.0.8", 0)),
+        ]
+        with patch.object(socket, "getaddrinfo", return_value=fake):
+            with pytest.raises(UrlBlockedError, match="内网/保留地址"):
+                assert_url_allowed_and_resolve(
+                    "https://mixed.example.com/", allow_trusted_hosts=False,
+                )
+
+    def test_private_scope_rejects_special_dns_results_before_pinning(self):
+        for address in ("127.0.0.1", "169.254.1.2", "224.0.0.1", "192.0.2.1"):
+            fake = [("AF_INET", 1, 6, "", (address, 0))]
+            with patch.object(socket, "getaddrinfo", return_value=fake):
+                with pytest.raises(UrlBlockedError):
+                    assert_url_allowed_and_resolve(
+                        "https://internal.example.com/",
+                        allow_private=True,
+                        allow_trusted_hosts=False,
+                    )
+
+    def test_private_scope_accepts_rfc1918_dns_result_before_pinning(self):
+        fake = [("AF_INET", 1, 6, "", ("10.20.0.8", 0))]
+        with patch.object(socket, "getaddrinfo", return_value=fake):
+            assert assert_url_allowed_and_resolve(
+                "https://internal.example.com/",
+                allow_private=True,
+                allow_trusted_hosts=False,
+            ) == ("https://internal.example.com/", ("10.20.0.8",))
 
     def test_domain_mixed_resolution_blocked(self):
         # 多个 A 记录中只要有一个内网 IP 即拦截

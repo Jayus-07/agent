@@ -26,7 +26,6 @@ from contextvars import copy_context
 from typing import Any, Generator
 
 from backend.models.task import TaskLeaseLost, TaskRecord, TaskStatus
-from backend.orchestration.graph.builder import _parse_event
 from backend.orchestration.graph.events import make_initial_state
 from backend.orchestration.graph.runner import _fallback_summary_from_results
 from backend.security.input_guard import GuardAction, get_input_guard
@@ -70,7 +69,6 @@ def build_task_checkpointer() -> Any:
     global _task_checkpointer, _task_checkpointer_lock
     if _task_checkpointer is not None:
         return _task_checkpointer
-    import threading
 
     if _task_checkpointer_lock is None:
         _task_checkpointer_lock = threading.Lock()
@@ -90,7 +88,6 @@ def build_task_graph() -> Any:
     global _task_graph
     if _task_graph is not None:
         return _task_graph
-    import threading
 
     global _task_graph_lock
     if _task_graph_lock is None:
@@ -236,19 +233,40 @@ class TaskGraphExecutor:
             logger.debug("[TaskExecutor] Prompt Runtime freshness check skipped", exc_info=True)
             prompt_pin = None
 
+        from backend.security.delegated_token_context import (
+            scoped_request_subject_token,
+        )
+
+        subject_token = ""
+        subject_token_ttl = 0.0
+        if record.biz_type == "agent_chat_long":
+            from backend.security.task_delegation import load_task_subject_token
+
+            subject_token, subject_token_ttl = load_task_subject_token(
+                record.id,
+                user_id=record.user_id,
+                tenant_id=record.tenant_id,
+            )
+        subject_scope = scoped_request_subject_token(
+            subject_token,
+            user_id=record.user_id,
+            tenant_id=record.tenant_id,
+            ttl_seconds=subject_token_ttl,
+        )
         context = prompt_pin if prompt_pin is not None else nullcontext()
-        with context:
-            trace_record = self._start_task_trace(record) if execution_id else None
-            try:
-                result = copy_context().run(
-                    self._execute_inner, record, execution_id=execution_id,
-                    heartbeat=heartbeat,
-                )
-            except BaseException as exc:  # noqa: BLE001 — 只读不吞，转给 finally 收口
-                self._finish_task_trace(trace_record, record, result=None, exc=exc)
-                raise
-            self._finish_task_trace(trace_record, record, result=result, exc=None)
-            return result
+        with subject_scope:
+            with context:
+                trace_record = self._start_task_trace(record) if execution_id else None
+                try:
+                    result = copy_context().run(
+                        self._execute_inner, record, execution_id=execution_id,
+                        heartbeat=heartbeat,
+                    )
+                except BaseException as exc:  # noqa: BLE001 — 只读不吞，转给 finally 收口
+                    self._finish_task_trace(trace_record, record, result=None, exc=exc)
+                    raise
+                self._finish_task_trace(trace_record, record, result=result, exc=None)
+                return result
 
     def _start_task_trace(self, record: TaskRecord):
         """任务级 trace 绑定（Phase2-F，best-effort）：None = 观测不可用。

@@ -379,6 +379,28 @@ def _coerce_final_answer(step: dict) -> str:
     返回 str(None) 曾让用户看到字面量 "None" 且被记忆落库。
     """
     if step.get("status") != "success":
+        if (step.get("lifecycle") == "pending_confirmation"
+                and isinstance(step.get("output"), dict)):
+            confirmation = step["output"].get("confirmation") or {}
+            confirmation_id = str(confirmation.get("confirmation_id") or "")
+            if confirmation_id:
+                import json
+
+                preview = json.dumps(
+                    confirmation.get("preview") or {},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                return (
+                    "该操作尚未执行，需要你确认后才能继续。\n"
+                    f"操作：{confirmation.get('capability', '')} "
+                    f"/ {confirmation.get('operation', '')}\n"
+                    f"预览：{preview}\n"
+                    f"确认编号：{confirmation_id}\n"
+                    f"请通过 POST /api/mcp/confirmations/{confirmation_id}/confirm "
+                    "确认；之后以同一用户身份、相同工具参数重试。聊天与 MCP HTTP "
+                    "请求请通过 X-Tool-Confirmation-ID Header 携带该编号，不要把它写进问题或工具参数。"
+                )
         if (step.get("error_code") == "approval_required"
                 or step.get("error_type") == "permission") and (
                     isinstance(step.get("output"), str)

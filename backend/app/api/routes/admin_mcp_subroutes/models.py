@@ -27,7 +27,8 @@ class ConnectionCreate(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     base_url: str = Field(min_length=1, max_length=512)
     transport: Literal["streamable_http", "http_api"] = "streamable_http"
-    auth_type: Literal["none", "static_bearer"] = "none"
+    auth_type: Literal["none", "static_bearer", "oauth_on_behalf_of"] = "none"
+    auth_config: dict[str, Any] = Field(default_factory=dict)
     secret: str = Field(default="", max_length=4096)  # 空串=不配置凭据
     network_scope: Literal["public", "private"] = "public"
     enabled: bool = True
@@ -36,7 +37,8 @@ class ConnectionCreate(BaseModel):
 class ConnectionUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=64)
     base_url: str | None = Field(default=None, min_length=1, max_length=512)
-    auth_type: Literal["none", "static_bearer"] | None = None
+    auth_type: Literal["none", "static_bearer", "oauth_on_behalf_of"] | None = None
+    auth_config: dict[str, Any] | None = None
     # None=保持现有凭据；显式空串=清除
     secret: str | None = Field(default=None, max_length=4096)
     network_scope: Literal["public", "private"] | None = None

@@ -105,6 +105,35 @@ def bind_mcp_protocol_identity():
         set_tool_permissions(prev_permissions)
 
 
+@contextmanager
+def bind_mcp_user_identity(identity):
+    """把已由 OAuth 资源服务器验证的 MCP 用户绑定到工具治理上下文。"""
+    user_id = str(getattr(identity, "user_id", "") or "").strip()
+    tenant_id = str(getattr(identity, "tenant_id", "") or "").strip()
+    if not user_id or not tenant_id:
+        raise ValueError("MCP OAuth 身份缺少用户或租户")
+
+    prev_user = get_tool_user_id()
+    prev_tenant = get_tool_tenant_id()
+    prev_roles = get_tool_roles()
+    prev_department = get_tool_department()
+    prev_permissions = get_tool_permissions()
+    set_tool_user_id(user_id)
+    set_tool_tenant_id(tenant_id)
+    set_tool_roles(tuple(getattr(identity, "roles", ()) or ()))
+    set_tool_department(str(getattr(identity, "department", "") or ""))
+    permissions = getattr(identity, "permissions", None)
+    set_tool_permissions(tuple(permissions) if permissions else None)
+    try:
+        yield
+    finally:
+        set_tool_user_id(prev_user)
+        set_tool_tenant_id(prev_tenant)
+        set_tool_roles(prev_roles)
+        set_tool_department(prev_department)
+        set_tool_permissions(prev_permissions)
+
+
 __all__ = [
     "SERVICE_WORKFLOW_ROLE",
     "SERVICE_TENANT_ID",
@@ -113,4 +142,5 @@ __all__ = [
     "service_user_id",
     "bind_service_identity",
     "bind_mcp_protocol_identity",
+    "bind_mcp_user_identity",
 ]

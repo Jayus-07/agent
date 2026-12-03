@@ -347,35 +347,58 @@ services:
           memory: 4g
           cpus: "2.0"
 
-  # ── 标准 MCP 协议服务（streamable HTTP，供 Claude/Cursor 等外部 client）──
+  # ── 标准 MCP 协议服务（只经 APISIX；OAuth 身份在资源服务器校验）──
   # 工具执行复用 MCPServer.call_tool；RAG 工具经代理转发 rag-service（不重复
-  # 加载 embedding/Chroma）；鉴权沿用全局 API_KEY（X-API-Key，fail-closed）
+  # 加载 embedding/Chroma）；生产/预发以 OAuth 2.1 Bearer 令牌识别当前用户
   mcp-service:
     build: *build
     # B6：MCP streamable HTTP 为长连接，同样给 600s 优雅收尾窗口
     command: ["python", "-m", "uvicorn", "mcp_servers.protocol_app:app", "--host", "0.0.0.0", "--port", "8091", "--timeout-graceful-shutdown", "600"]
-    ports:
-      - "127.0.0.1:8091:8091"
+    expose:
+      - "8091"
     environment:
       # RAG 走远端：本进程不加载索引（rag-service 才是索引单点）
-      - RAG_MODE=remote
-      - RAG_SERVICE_URL=http://rag-service:8090
-      # 鉴权（fail-closed：未配置时拒绝所有 MCP 调用）
-      - API_KEY=${API_KEY:-}
-      # DNS rebinding 防护白名单（只经 127.0.0.1 发布端口访问时够用；
-      # 经网关/域名接入时追加对应 host，如 mcp.example.com:*）
-      - MCP_ALLOWED_HOSTS=localhost:*,127.0.0.1:*
+      RAG_MODE: remote
+      RAG_SERVICE_URL: http://rag-service:8090
+      MCP_SERVER_DOMAIN: all
+      # API Key 仅留给本地开发联调；预发/生产由 OAuth 资源服务器强制校验
+      API_KEY: ${API_KEY:-}
+      MCP_PROTOCOL_AUTH_MODE: ${MCP_PROTOCOL_AUTH_MODE:-}
+      MCP_OAUTH_ISSUER_URL: ${MCP_OAUTH_ISSUER_URL:-}
+      MCP_OAUTH_RESOURCE_URL: ${MCP_OAUTH_RESOURCE_URL:-}
+      MCP_OAUTH_INTROSPECTION_URL: ${MCP_OAUTH_INTROSPECTION_URL:-}
+      MCP_OAUTH_CLIENT_ID: ${MCP_OAUTH_CLIENT_ID:-}
+      MCP_OAUTH_CLIENT_SECRET: ${MCP_OAUTH_CLIENT_SECRET:-}
+      MCP_OAUTH_AUDIENCES: ${MCP_OAUTH_AUDIENCES:-}
+      MCP_OAUTH_REQUIRED_SCOPES: ${MCP_OAUTH_REQUIRED_SCOPES:-mcp:tools}
+      MCP_OAUTH_CLIENT_AUTH_METHOD: ${MCP_OAUTH_CLIENT_AUTH_METHOD:-client_secret_basic}
+      MCP_OAUTH_MAX_TOKEN_TTL_SECONDS: ${MCP_OAUTH_MAX_TOKEN_TTL_SECONDS:-3600}
+      MCP_OAUTH_USER_CLAIM: ${MCP_OAUTH_USER_CLAIM:-sub}
+      MCP_OAUTH_TENANT_CLAIM: ${MCP_OAUTH_TENANT_CLAIM:-tenant_id}
+      MCP_OAUTH_ROLES_CLAIM: ${MCP_OAUTH_ROLES_CLAIM:-roles}
+      MCP_OAUTH_PERMISSIONS_CLAIM: ${MCP_OAUTH_PERMISSIONS_CLAIM:-permissions}
+      MCP_OAUTH_DEPARTMENT_CLAIM: ${MCP_OAUTH_DEPARTMENT_CLAIM:-dept}
+      MCP_TENANT_RATE_LIMIT_REQUESTS: ${MCP_TENANT_RATE_LIMIT_REQUESTS:-300}
+      MCP_TENANT_RATE_LIMIT_WINDOW_SECONDS: ${MCP_TENANT_RATE_LIMIT_WINDOW_SECONDS:-60}
+      # Streamable HTTP Host/Origin 校验。Host 为 APISIX 实际发给上游的
+      # mcp-service:8091；浏览器客户端来源另配准确的 MCP_ALLOWED_ORIGINS。
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-mcp-service:8091}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      # 租户限流使用认证控制面 noeviction Redis，不与可逐出的业务缓存共用。
+      AUTH_REDIS_ENABLED: "true"
+      AUTH_REDIS_URL: redis://:${AUTH_REDIS_PASSWORD:-${REDIS_PASSWORD:-}}@auth-redis:6379/0
       # SQL 工具（本进程直连业务库）
-      - PGHOST=postgres
-      - PGPORT=5432
+      PGHOST: postgres
+      PGPORT: "5432"
       # 向量库唯一实现 = pgvector；env_file 已透传，此处仅显式声明默认值
-      - PGDATABASE=agent_memory
-      - PGUSER=postgres
-      - PGPASSWORD=${PGPASSWORD:?PGPASSWORD is required}
-      - BUSINESS_PGDATABASE=agent_business
-      - PG_READONLY_USER=agent_readonly
-      - PG_READONLY_PASSWORD=${PG_READONLY_PASSWORD:?PG_READONLY_PASSWORD is required}
-      - LOG_FORMAT=${LOG_FORMAT:-json}
+      PGDATABASE: agent_memory
+      PGUSER: postgres
+      PGPASSWORD: ${PGPASSWORD:?PGPASSWORD is required}
+      BUSINESS_PGDATABASE: agent_business
+      PG_READONLY_USER: agent_readonly
+      PG_READONLY_PASSWORD: ${PG_READONLY_PASSWORD:?PG_READONLY_PASSWORD is required}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
     volumes:
       - app_data:/app/data
     # 覆盖镜像级 HEALTHCHECK（Dockerfile 写死 8000，本服务监听 8091，
@@ -393,6 +416,8 @@ services:
         condition: service_started
       postgres:
         condition: service_healthy
+      auth-redis:
+        condition: service_healthy
     networks:
       - agent-net
     restart: unless-stopped
@@ -402,6 +427,42 @@ services:
         limits:
           memory: 1g
           cpus: "1.0"
+
+  # ── 可选的按业务域部署拓扑 ──
+  # 使用方式：--profile mcp-domains build/up mcp-knowledge mcp-data mcp-results。
+  # 本地默认使用 mcp-service；生产预检强制启用分域集群，并须先评估容量，不要两套长期并行。
+  mcp-knowledge:
+    extends:
+      service: mcp-service
+    profiles: ["mcp-domains"]
+    environment:
+      MCP_SERVER_DOMAIN: knowledge
+      MCP_OAUTH_RESOURCE_URL: ${MCP_OAUTH_RESOURCE_URL_KNOWLEDGE:-}
+      MCP_OAUTH_AUDIENCES: ${MCP_OAUTH_AUDIENCES_KNOWLEDGE:-${MCP_OAUTH_AUDIENCES:-}}
+      MCP_OAUTH_REQUIRED_SCOPES_KNOWLEDGE: ${MCP_OAUTH_REQUIRED_SCOPES_KNOWLEDGE:-mcp:knowledge}
+      MCP_ALLOWED_HOSTS: "${MCP_ALLOWED_HOSTS:-},mcp-knowledge:8091"
+
+  mcp-data:
+    extends:
+      service: mcp-service
+    profiles: ["mcp-domains"]
+    environment:
+      MCP_SERVER_DOMAIN: data
+      MCP_OAUTH_RESOURCE_URL: ${MCP_OAUTH_RESOURCE_URL_DATA:-}
+      MCP_OAUTH_AUDIENCES: ${MCP_OAUTH_AUDIENCES_DATA:-${MCP_OAUTH_AUDIENCES:-}}
+      MCP_OAUTH_REQUIRED_SCOPES_DATA: ${MCP_OAUTH_REQUIRED_SCOPES_DATA:-mcp:data}
+      MCP_ALLOWED_HOSTS: "${MCP_ALLOWED_HOSTS:-},mcp-data:8091"
+
+  mcp-results:
+    extends:
+      service: mcp-service
+    profiles: ["mcp-domains"]
+    environment:
+      MCP_SERVER_DOMAIN: results
+      MCP_OAUTH_RESOURCE_URL: ${MCP_OAUTH_RESOURCE_URL_RESULTS:-}
+      MCP_OAUTH_AUDIENCES: ${MCP_OAUTH_AUDIENCES_RESULTS:-${MCP_OAUTH_AUDIENCES:-}}
+      MCP_OAUTH_REQUIRED_SCOPES_RESULTS: ${MCP_OAUTH_REQUIRED_SCOPES_RESULTS:-mcp:results}
+      MCP_ALLOWED_HOSTS: "${MCP_ALLOWED_HOSTS:-},mcp-results:8091"
 
   # ── business-service HTTP mock（批次B 联调）────────────────
   # Java business-service 未就绪期间的有状态订单/售后流程 mock，契约见

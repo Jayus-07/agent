@@ -13,7 +13,7 @@ from backend.orchestration.router.types import (
     ExecutionMode,
     RouteDecision,
 )
-
+from backend.security.mcp_prompt_policy import mcp_untrusted_data_policy
 
 DEFAULT_ROUTER_PROMPT = """你是能力分诊器，只从本次合法候选中选择一个最匹配能力。
 不要输出置信度、分数、执行模式、workflow 名称或候选外的能力。
@@ -49,9 +49,9 @@ class LLMRouter:
         if not allowed:
             return self._fallback("no_registered_candidates")
 
-        from backend.infra.timeout import safe_call_with_timeout
-        from backend.infra.llm import llm
         from backend.config import ROUTER_LLM_MAX_TOKENS
+        from backend.infra.llm import llm
+        from backend.infra.timeout import safe_call_with_timeout
         from backend.shared.logger import logger
 
         try:
@@ -83,7 +83,13 @@ class LLMRouter:
                 timeout=self.timeout,
                 default_value=None,
                 error_message=f"[LLMRouter] 推理超时 ({self.timeout}s)",
-                input=[{"role": "user", "content": prompt}],
+                input=[
+                    {
+                        "role": "system",
+                        "content": mcp_untrusted_data_policy(),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
             )
         except Exception as exc:
             logger.warning("[LLMRouter] 推理异常: %s", type(exc).__name__)

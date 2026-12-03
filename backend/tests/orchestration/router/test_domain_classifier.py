@@ -48,6 +48,34 @@ class TestRuleOverride:
         assert result.domain == "knowledge"
         assert result.source == "rule"
 
+    def test_colloquial_online_search_is_a_strong_knowledge_intent(self):
+        result = CoarseIntentClassifier(ExplodingBackend()).classify(
+            "网上搜搜 2026 年跨境物流价格走势",
+        )
+        assert result.domain == "knowledge"
+        assert result.source == "rule"
+
+    def test_negated_colloquial_online_search_is_not_a_strong_rule(self):
+        result = CoarseIntentClassifier(ExplodingBackend()).classify(
+            "不需要网上搜搜 2026 年跨境物流价格走势",
+        )
+        assert result.domain == "unknown"
+        assert result.source == "degraded"
+
+    def test_channel_sales_daily_report_is_a_strong_report_intent(self):
+        result = CoarseIntentClassifier(ExplodingBackend()).classify(
+            "给我来一份 Amazon US 渠道的销售日报，只要 Amazon US 的数据",
+        )
+        assert result.domain == "report"
+        assert result.source == "rule"
+
+    def test_negated_channel_report_is_not_a_strong_rule(self):
+        result = CoarseIntentClassifier(ExplodingBackend()).classify(
+            "不要给我来一份 Amazon US 渠道的销售日报",
+        )
+        assert result.domain == "unknown"
+        assert result.source == "degraded"
+
     def test_negated_web_lookup_is_not_strong_rule(self):
         result = CoarseIntentClassifier(ExplodingBackend()).classify(
             "不需要联网搜索，请解释这句话。",

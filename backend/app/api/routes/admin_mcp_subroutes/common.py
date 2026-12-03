@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator
@@ -15,16 +14,15 @@ from psycopg2.extras import RealDictCursor
 from backend.app.api.deps import OperatorIdentity
 from backend.app.api.identity import resolve_identity
 from backend.app.api.routes.admin_mcp_subroutes.models import (
+    _SENSITIVE_QUERY_KEYS,
     SEMANTIC_HINT_MAX,
     SEMANTIC_ITEM_MAX,
     SEMANTIC_LIST_MAX,
     SEMANTIC_SUMMARY_MAX,
-    _SENSITIVE_QUERY_KEYS,
 )
 from backend.shared.admin_llm import redact_urls as _redact_urls
 from backend.shared.crypto import encrypt_secret, fingerprint, last4
 from backend.shared.logger import logger
-
 
 # ═══════════════════════════════════════════════════
 # DB 访问（同步 psycopg2；与 security_events 等旁路写同模式）
@@ -124,30 +122,69 @@ def _validate_connection_url(base_url: str, network_scope: str) -> str:
 
 
 def _validate_egress_allowlist(base_url: str) -> None:
-    """G3 出口白名单：配置了 MCP_EGRESS_ALLOWLIST 时 host 必须命中。
+    """连接登记面校验；运行时由 mcp_dynamic Skill 调用同一策略。"""
+    from backend.config.mcp import validate_mcp_egress_url
 
-    防「影子服务器」双保险的第二层：SSRF 只拦私网/非 http（公网任意
-    host 放行），白名单把声明面收窄到部署方批准的出口。未配置不启用
-    （历史行为零变化）；模式支持精确 host 与 *.suffix 后缀通配。只在
-    连接声明面（create/update）前置，存量连接运行时出网不受影响。
-    """
-    from backend.config.mcp import egress_allowlist
+    validate_mcp_egress_url(base_url)
 
-    patterns = egress_allowlist()
-    if not patterns:
-        return
-    host = (urlparse(base_url).hostname or "").strip().lower()
-    for pat in patterns:
-        if pat.startswith("*."):
-            suffix = pat[1:]  # ".example.com"
-            if host.endswith(suffix):
-                return
-        elif host == pat:
-            return
-    raise ValueError(
-        f"MCP 出口白名单未放行该 host: {host or '(无法解析)'}"
-        f"（已配置 {len(patterns)} 条模式，见 MCP_EGRESS_ALLOWLIST）"
+
+def _validate_connection_auth_transport(
+    base_url: str,
+    auth_type: str,
+) -> None:
+    """生产环境不允许把静态凭据或委托令牌发往明文 HTTP。"""
+    from backend.config.mcp import validate_mcp_authenticated_transport
+
+    validate_mcp_authenticated_transport(
+        base_url,
+        authenticated=auth_type in {"static_bearer", "oauth_on_behalf_of"},
     )
+
+
+def _validate_connection_auth_config(
+    auth_type: str,
+    auth_config: dict[str, Any] | None,
+    *,
+    network_scope: str,
+) -> dict[str, str]:
+    """校验凭据之外的 OAuth OBO 配置；返回仅含允许字段的规范值。"""
+    config = auth_config or {}
+    if auth_type != "oauth_on_behalf_of":
+        if config:
+            raise ValueError("只有 oauth_on_behalf_of 连接可以设置 auth_config")
+        return {}
+    allowed = {"token_url", "client_id", "audience", "scope"}
+    if set(config) - allowed:
+        raise ValueError("OAuth 配置含不支持的字段；客户端密钥必须放在 secret 字段")
+    normalized = {
+        key: str(config.get(key) or "").strip()
+        for key in allowed
+    }
+    normalized["scope"] = " ".join(normalized["scope"].split())
+    if not all(normalized[key] for key in (
+        "token_url", "client_id", "audience", "scope",
+    )):
+        raise ValueError("OBO 连接必须提供 token_url、client_id、audience 和最小权限 scope")
+    if any(len(normalized[key]) > limit for key, limit in {
+        "token_url": 512, "client_id": 256, "audience": 512, "scope": 512,
+    }.items()):
+        raise ValueError("OAuth 配置字段超过长度限制")
+    if any(ord(char) < 0x20 for value in normalized.values() for char in value):
+        raise ValueError("OAuth 配置不能包含控制字符")
+    if _embedded_credential_reason(normalized["token_url"]):
+        raise ValueError("OAuth Token Endpoint URL 不得内嵌凭据或敏感 query 参数")
+    from backend.infra.mcp_registry.oauth import (
+        McpOAuthExchangeError,
+        validate_oauth_endpoint,
+    )
+
+    try:
+        validate_oauth_endpoint(
+            normalized["token_url"], network_scope=network_scope,
+        )
+    except McpOAuthExchangeError:
+        raise ValueError("OAuth Token Endpoint 未通过 HTTPS、出站白名单或 SSRF 校验") from None
+    return normalized
 
 
 def _now_iso() -> str:
@@ -281,7 +318,7 @@ def _sanitize_export_url(base_url: str) -> tuple[str, list[str]] | None:
 # ═══════════════════════════════════════════════════
 
 _CONNECTION_SELECT = """
-    SELECT c.id, c.name, c.base_url, c.transport, c.auth_type,
+    SELECT c.id, c.name, c.base_url, c.transport, c.auth_type, c.auth_config,
            c.network_scope, c.enabled, c.status, c.last_error,
            c.last_synced_at, c.discovery_version, c.tenant_id,
            c.created_by, c.updated_by, c.updated_at,
@@ -310,6 +347,11 @@ def _connection_view(row: dict) -> dict:
         "base_url": row["base_url"],
         "transport": row["transport"],
         "auth_type": row["auth_type"],
+        "auth_config": {
+            key: str((row.get("auth_config") or {}).get(key) or "")
+            for key in ("token_url", "client_id", "audience", "scope")
+            if (row.get("auth_config") or {}).get(key)
+        },
         "network_scope": row["network_scope"],
         "enabled": bool(row["enabled"]),
         "status": row["status"],
@@ -351,6 +393,55 @@ def _conn_headers(auth_type: str, secret: str) -> dict[str, str] | None:
     from backend.infra.mcp_registry.probe import conn_headers
 
     return conn_headers(auth_type, secret)
+
+
+def _admin_connection_headers(
+    request: Request,
+    row: dict,
+    *,
+    connection_id: str,
+    user_id: str,
+    tenant_id: str,
+) -> dict[str, str] | None:
+    """为连接测试/发现构造凭据；OBO 必须由当前管理员用户委托。"""
+    auth_type = str(row.get("auth_type") or "none")
+    if auth_type != "oauth_on_behalf_of":
+        secret = ""
+        if auth_type == "static_bearer" and row.get("secret_fingerprint"):
+            secret = _connection_secret(connection_id)
+            if not secret:
+                raise ValueError("凭据解密失败，请重新配置")
+        return _conn_headers(auth_type, secret)
+
+    from backend.infra.mcp_registry.oauth import (
+        McpOAuthExchangeError,
+        exchange_on_behalf_of,
+    )
+    from backend.security.delegated_token_context import verified_local_access_token
+
+    subject_token = verified_local_access_token(
+        request.headers.get("authorization"),
+        user_id=user_id,
+        tenant_id=tenant_id,
+    )
+    if not subject_token:
+        raise ValueError("OBO 连接测试需要当前管理员的有效用户令牌")
+    secret = _connection_secret(connection_id)
+    if not secret:
+        raise ValueError("OAuth 客户端密钥未配置或解密失败")
+    config = row.get("auth_config") or {}
+    try:
+        return exchange_on_behalf_of(
+            token_url=str(config.get("token_url") or ""),
+            client_id=str(config.get("client_id") or ""),
+            client_secret=secret,
+            audience=str(config.get("audience") or ""),
+            scope=str(config.get("scope") or ""),
+            subject_token=subject_token,
+            network_scope=str(row.get("network_scope") or "public"),
+        )
+    except McpOAuthExchangeError:
+        raise ValueError("OAuth 用户身份委托失败，请检查 IdP 信任关系和连接配置") from None
 
 
 async def _refresh_runtime() -> None:
@@ -403,11 +494,12 @@ def _record_probe_result(conn_id: str, tenant_id: str, ok: bool, error: str,
 
 def _probe_http_api(
     base_url: str, headers: dict[str, str] | None,
+    *, allow_private: bool = False,
 ) -> tuple[int, bool, str]:
     """HTTP API 连接探活（委托 infra.probe 规范实现，巡检器同源）。"""
     from backend.infra.mcp_registry.probe import probe_http_api
 
-    return probe_http_api(base_url, headers)
+    return probe_http_api(base_url, headers, allow_private=allow_private)
 
 
 def _classify_mcp_error(exc: Exception) -> str:

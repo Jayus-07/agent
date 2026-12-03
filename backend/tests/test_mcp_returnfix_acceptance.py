@@ -13,6 +13,7 @@
   7. 问题/回答原文不进日志
 """
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -248,7 +249,7 @@ class TestProtocol8091ServicePrincipal:
         mgr = MCPManager()
         mgr.register(RAGMCPServer())
         app = build_protocol_app(mgr)
-        with TestClient(app) as c:
+        with TestClient(app, base_url="http://127.0.0.1:8091") as c:
             yield c
 
     @staticmethod
@@ -457,7 +458,8 @@ class TestFailureSemantics:
                 "/mcp",
                 json={"jsonrpc": "2.0", "method": "tools/call",
                       "params": {"name": "get_stats", "arguments": {}}, "id": 1},
-                headers={"X-API-Key": "k-semantic",
+                headers={"Host": "127.0.0.1:8091",
+                         "X-API-Key": "k-semantic",
                          "Accept": "application/json, text/event-stream"})
             assert resp.status_code == 200
             body = resp.json()
@@ -465,10 +467,80 @@ class TestFailureSemantics:
             assert result.get("isError") is True or "error" in body
             assert "denied-for-test" in resp.text
 
+    def test_protocol_degraded_output_uses_request_trace_id(
+            self, monkeypatch, caplog):
+        """降级结果的错误 Trace 与 HTTP 响应头、审计请求使用同一编号。"""
+        from mcp_servers.manager import MCPManager
+        from mcp_servers.protocol_app import build_protocol_app
+
+        monkeypatch.setattr("backend.config.API_KEY", "k-output-trace")
+        monkeypatch.setattr("backend.config.ALLOW_UNAUTHENTICATED", False)
+        monkeypatch.setattr("backend.config.ENVIRONMENT", "dev")
+        monkeypatch.setattr(
+            "backend.core.request_context.get_tool_user_id", lambda: "",
+        )
+        monkeypatch.setattr(
+            "backend.core.request_context.get_tool_tenant_id", lambda: "",
+        )
+
+        class LargeResultServer:
+            name = "large-result"
+            description = ""
+
+            def list_tools(self):
+                return [{
+                    "name": "large_result",
+                    "description": "返回大型测试列表",
+                    "parameters": {},
+                }]
+
+            def call_tool(self, _tool_name, _params):
+                return [{"id": index} for index in range(45)]
+
+        manager = MCPManager()
+        manager.register(LargeResultServer())
+        app = build_protocol_app(manager)
+        rpc_request = {
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": "large_result", "arguments": {}},
+            "id": 1,
+        }
+        headers = {
+            "Host": "127.0.0.1:8091",
+            "X-API-Key": "k-output-trace",
+            "Accept": "application/json, text/event-stream",
+        }
+        with TestClient(app) as client:
+            with caplog.at_level("WARNING"):
+                responses = [
+                    client.post("/mcp", json=rpc_request, headers=headers)
+                    for _ in range(2)
+                ]
+
+        trace_ids = set()
+        for response in responses:
+            assert response.status_code == 200
+            tool_result = response.json()["result"]
+            structured = tool_result.get("structuredContent")
+            if isinstance(structured, dict):
+                output = structured
+            else:
+                output = json.loads(tool_result["content"][0]["text"])
+            assert output["error"]["error_code"] == "result_identity_missing"
+            trace_id = response.headers["X-Trace-ID"]
+            trace_ids.add(trace_id)
+            assert output["error"]["trace_id"] == trace_id
+            assert any(
+                "[MCP-Output]" in record.message and trace_id in record.message
+                for record in caplog.records
+            )
+        assert len(trace_ids) == 2
+
     def test_rest_manager_wraps_exception_as_ok_false(self):
         """REST 通道契约：非受控异常（PermissionError 带任意文本——类型
         不能保证消息安全）→ manager.route 捕获 → ok:false + 通用文案 +
-        internal 类型码，原文不出边界。"""
+        稳定 internal_error、禁止盲目重试并带 trace_id，原文不出边界。"""
         from mcp_servers.manager import manager as global_manager
 
         original = global_manager._servers
@@ -479,7 +551,102 @@ class TestFailureSemantics:
             global_manager._servers = original
         assert result["ok"] is False
         assert "denied-for-rest" not in result["error"]
-        assert result["error_code"] == "internal:PermissionError"
+        assert result["error_code"] == "internal_error"
+        assert result["retryable"] is False
+        assert "不要自动重复执行" in result["next_step"]
+        assert result["trace_id"]
+
+    def test_rest_missing_tool_error_has_trace_and_repair_step(self, monkeypatch):
+        from mcp_servers.manager import MCPManager
+
+        monkeypatch.setattr(
+            "backend.observability.tracer.current_trace_context",
+            lambda: ("trace-missing-tool", ""),
+        )
+        result = MCPManager().route("not_registered", {})
+
+        assert result["ok"] is False
+        assert result["error_code"] == "tool_not_found"
+        assert result["retryable"] is False
+        assert result["next_step"] == "先调用 tools/list 并使用清单中的工具名"
+        assert result["trace_id"] == "trace-missing-tool"
+
+    def test_mcp_timeout_error_defaults_to_non_retryable(self):
+        from mcp_servers.manager import MCPToolError
+
+        error = MCPToolError("执行结果未知", "timeout")
+
+        assert error.retryable is False
+        assert "确认前不要再次执行" in error.next_step
+
+    def test_rest_trace_id_is_sanitized_before_response_and_log(
+            self, monkeypatch, caplog):
+        from mcp_servers.manager import MCPManager
+
+        monkeypatch.setattr(
+            "backend.observability.tracer.current_trace_context",
+            lambda: ("trace-id\r\nforged-log-line", ""),
+        )
+        with caplog.at_level("INFO"):
+            result = MCPManager().route("not_registered", {})
+
+        assert result["trace_id"]
+        assert "\r" not in result["trace_id"]
+        assert "\n" not in result["trace_id"]
+        assert result["trace_id"] in caplog.text
+        assert "forged-log-line" not in caplog.text
+
+    def test_rest_timeout_is_unknown_non_retryable_and_traceable(
+            self, monkeypatch, caplog):
+        from mcp_servers.manager import MCPManager
+
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        side_effects = []
+
+        class SlowServer:
+            name = "slow"
+            description = ""
+
+            def list_tools(self):
+                return [{"name": "slow_operation", "parameters": {}}]
+
+            def call_tool(self, _tool_name, _params):
+                started.set()
+                try:
+                    release.wait(timeout=3)
+                    side_effects.append("completed")
+                    return {"ok": True}
+                finally:
+                    finished.set()
+
+        monkeypatch.setattr("backend.config.MCP_TOOL_TIMEOUT", 1)
+        monkeypatch.setattr(
+            "backend.observability.tracer.current_trace_context",
+            lambda: ("", ""),
+        )
+        manager = MCPManager()
+        manager.register(SlowServer())
+
+        try:
+            with caplog.at_level("ERROR"):
+                result = manager.route("slow_operation", {})
+
+            assert started.is_set()
+            assert side_effects == []
+            assert result["ok"] is False
+            assert result["error_code"] == "timeout"
+            assert result["retryable"] is False
+            assert "执行状态未知" in result["error"]
+            assert "确认前不要再次执行" in result["next_step"]
+            assert result["trace_id"]
+            assert result["trace_id"] in caplog.text
+        finally:
+            release.set()
+
+        assert finished.wait(timeout=2)
+        assert side_effects == ["completed"]
 
 
 class _BoomServer:
@@ -537,7 +704,9 @@ class TestExceptionLeakContainment:
         assert result["ok"] is False
         assert _SENSITIVE not in result["error"]
         assert "内部错误" in result["error"]
-        assert result["error_code"] == "internal:OSError"
+        assert result["error_code"] == "internal_error"
+        assert result["retryable"] is False
+        assert "不要自动重复执行" in result["next_step"]
         assert "trace_id" in result
 
     def test_controlled_business_exception_passes_through(self, clean_ctx):
@@ -573,11 +742,14 @@ class TestExceptionLeakContainment:
                 "/mcp",
                 json={"jsonrpc": "2.0", "method": "tools/call",
                       "params": {"name": "leak_tool", "arguments": {}}, "id": 1},
-                headers={"X-API-Key": "k-leak",
+                headers={"Host": "127.0.0.1:8091",
+                         "X-API-Key": "k-leak",
                          "Accept": "application/json, text/event-stream"})
             assert resp.status_code == 200
             assert _SENSITIVE not in resp.text
-            assert "internal:OSError" in resp.text
+            assert "internal_error" in resp.text
+            assert "不要自动重复执行" in resp.text
+            assert "RuntimeError" not in resp.text
 
     def test_internal_log_retains_diagnostics(self, clean_ctx, caplog):
         """日志保留安全诊断（异常类型+位置），消息原文不落日志——
@@ -610,7 +782,10 @@ class TestExceptionLeakContainment:
         assert "SECRET_KEY" not in result["error"]
         assert "/srv/keys" not in result["error"]
         assert "用户内容" not in result["error"]
-        assert result["error_code"] == "internal:RuntimeError"
+        assert result["error_code"] == "internal_error"
+        assert result["retryable"] is False
+        assert "不要自动重复执行" in result["next_step"]
+        assert result["trace_id"]
         assert "SECRET_KEY" not in caplog.text
         assert "/srv/keys" not in caplog.text
 
@@ -629,7 +804,13 @@ class TestExceptionLeakContainment:
             global_manager._servers = original
         assert result["ok"] is False
         assert "用户内容" not in result["error"]
-        assert result["error"] == "工具执行失败（内部错误），请稍后重试或联系管理员"
+        assert result["error"] == (
+            "工具执行失败（内部错误），请勿自动重试；"
+            "请将 trace_id 提供给平台管理员排查"
+        )
+        assert result["retryable"] is False
+        assert "不要自动重复执行" in result["next_step"]
+        assert result["trace_id"]
         assert "用户内容" not in caplog.text
 
     def test_java_actor_injection_rejected(self):
@@ -717,7 +898,8 @@ class TestRagAuthzErrorContainment:
                 json={"jsonrpc": "2.0", "method": "tools/call",
                       "params": {"name": "get_stats", "arguments": {}},
                       "id": 1},
-                headers={"X-API-Key": "k-final",
+                headers={"Host": "127.0.0.1:8091",
+                         "X-API-Key": "k-final",
                          "Accept": "application/json, text/event-stream"})
             assert resp.status_code == 200
             assert "SECRET_KEY" not in resp.text
@@ -748,7 +930,8 @@ class TestRagAuthzErrorContainment:
                 json={"jsonrpc": "2.0", "method": "tools/call",
                       "params": {"name": "leak_tool", "arguments": {}},
                       "id": 1},
-                headers={"X-API-Key": "k-final",
+                headers={"Host": "127.0.0.1:8091",
+                         "X-API-Key": "k-final",
                          "Accept": "application/json, text/event-stream"})
             assert resp.status_code == 200
             assert "SECRET_KEY" not in resp.text

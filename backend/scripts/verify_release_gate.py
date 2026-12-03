@@ -1,4 +1,4 @@
-"""verify_release_gate.py — 平台 12 门 Release Gate（Platform Readiness STOP G）。
+"""verify_release_gate.py — 平台 13 门 Release Gate（Platform Readiness STOP G）。
 
 全部经真实 APISIX :9080（G4 纪律：不直连 FastAPI 冒充）。
 
@@ -14,8 +14,9 @@
   Gate 10 Task Runtime    Celery 在线 worker 响应且消费 agent 队列
   Gate 11 Model           当前主问答角色可用且最近 24h 有真实调用探测成功
   Gate 12 Observability   /metrics 指标族在册 + prometheus targets up
+  Gate 13 MCP             活跃 MCP 服务的 OAuth 资源发现与未认证调用拒绝
 
-收尾落库（M8 / 台账 D8）：12 门跑完直连 agent_memory（5433）写
+收尾落库（M8 / 台账 D8）：13 门跑完直连 agent_memory（5433）写
 ai.release_records 一行（gates/gate_details JSONB）。设计为「POST 落库」
 改直连的原因：e2e_domain 是 editor 无 admin 权限、--skip-build 场景旧容器
 无新端点、最小凭据原则（偏差已记台账）。落库失败 = 发布无记录 = 违规，
@@ -31,6 +32,7 @@ import base64
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -38,6 +40,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 try:
     from dotenv import load_dotenv
@@ -47,6 +50,21 @@ except ImportError:
     pass
 
 GATEWAY = "http://127.0.0.1:9080"
+MCP_SERVICE_ROUTES = {
+    "mcp-service": ("all", "/mcp"),
+    "mcp-knowledge": ("knowledge", "/mcp/domains/knowledge"),
+    "mcp-data": ("data", "/mcp/domains/data"),
+    "mcp-results": ("results", "/mcp/domains/results"),
+}
+MCP_DOMAIN_SERVICES = frozenset(
+    ("mcp-knowledge", "mcp-data", "mcp-results")
+)
+MCP_RESOURCE_ENV = {
+    "all": "MCP_OAUTH_RESOURCE_URL",
+    "knowledge": "MCP_OAUTH_RESOURCE_URL_KNOWLEDGE",
+    "data": "MCP_OAUTH_RESOURCE_URL_DATA",
+    "results": "MCP_OAUTH_RESOURCE_URL_RESULTS",
+}
 RESULTS: dict[str, bool] = {}
 DETAIL: dict[str, str] = {}
 RELEASE_ROOT = Path(__file__).resolve().parents[2]
@@ -64,6 +82,7 @@ DETAIL_KEYS = {
     "Gate10_TaskRuntime": "g10",
     "Gate11_Model": "g11",
     "Gate12_Observability": "g12",
+    "Gate13_MCP": "g13",
 }
 
 # 发布记录直连（显式 5433：agent 权威库；5432 是宿主机原生同名库）
@@ -78,6 +97,7 @@ def _request(
     headers=None,
     timeout=240,
     include_platform_api_key: bool = True,
+    return_headers: bool = False,
 ):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
@@ -91,11 +111,15 @@ def _request(
         req.add_header("X-API-Key", os.getenv("API_KEY"))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read().decode("utf-8", "replace")
+            result = (resp.status, resp.read().decode("utf-8", "replace"))
+            return (*result, dict(resp.headers.items())) if return_headers else result
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", "replace")
+        result = (e.code, e.read().decode("utf-8", "replace"))
+        response_headers = dict(e.headers.items()) if e.headers else {}
+        return (*result, response_headers) if return_headers else result
     except Exception as e:
-        return 0, str(e)[:120]
+        result = (0, str(e)[:120])
+        return (*result, {}) if return_headers else result
 
 
 def login(username: str, password: str, direct_tenant: str = "") -> str:
@@ -456,6 +480,187 @@ def g12_observability() -> bool:
     return fam_ok and ups > 0
 
 
+def g13_mcp() -> bool:
+    """经 APISIX 验收运行中的 MCP 服务 OAuth 发现和未授权拒绝。"""
+
+    def _normalized_https_url(value: str) -> str:
+        parsed = urlparse(str(value or "").strip())
+        if (
+            parsed.scheme.lower() != "https"
+            or not parsed.netloc
+            or parsed.username
+            or parsed.password
+            or parsed.params
+            or parsed.query
+            or parsed.fragment
+        ):
+            return ""
+        return f"https://{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
+
+    out = subprocess.run(
+        ["docker", "compose", "ps", "--services", "--status", "running"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=RELEASE_ROOT,
+    )
+    if out.returncode != 0:
+        DETAIL["g13"] = "compose_services=unavailable"
+        return False
+
+    active_services = set((out.stdout or "").splitlines())
+    active_mcp_services = active_services.intersection(MCP_SERVICE_ROUTES)
+    if not active_mcp_services:
+        DETAIL["g13"] = "running_mcp_services=none"
+        return False
+
+    active_profiles = {
+        value.strip()
+        for value in os.getenv("COMPOSE_PROFILES", "").split(",")
+        if value.strip()
+    }
+    expected_mcp_services = (
+        MCP_DOMAIN_SERVICES
+        if "mcp-domains" in active_profiles
+        else frozenset(("mcp-service",))
+    )
+    if active_mcp_services != expected_mcp_services:
+        missing = sorted(expected_mcp_services - active_mcp_services)
+        unexpected = sorted(active_mcp_services - expected_mcp_services)
+        DETAIL["g13"] = (
+            "mcp_topology_mismatch:"
+            f"missing={','.join(missing) or 'none'};"
+            f"unexpected={','.join(unexpected) or 'none'}"
+        )
+        return False
+
+    routes = [
+        (service, *MCP_SERVICE_ROUTES[service])
+        for service in MCP_SERVICE_ROUTES
+        if service in active_services
+    ]
+    if not routes:
+        DETAIL["g13"] = "running_mcp_services=none"
+        return False
+
+    results = []
+    for _service, domain, resource_path in routes:
+        metadata_path = f"/.well-known/oauth-protected-resource{resource_path}"
+        metadata_status, metadata_body = _request(
+            "GET",
+            f"{GATEWAY}{metadata_path}",
+            timeout=15,
+            include_platform_api_key=False,
+        )
+        if metadata_status != 200:
+            results.append(f"{domain}:metadata={metadata_status}")
+            continue
+        try:
+            metadata = json.loads(metadata_body)
+        except (TypeError, ValueError):
+            results.append(f"{domain}:metadata=invalid_json")
+            continue
+        if not isinstance(metadata, dict):
+            results.append(f"{domain}:metadata=invalid_contract")
+            continue
+
+        resource_value = str(metadata.get("resource") or "")
+        resource = urlparse(resource_value)
+        expected_resource = _normalized_https_url(
+            os.getenv(MCP_RESOURCE_ENV[domain], "")
+        )
+        expected_issuer = _normalized_https_url(
+            os.getenv("MCP_OAUTH_ISSUER_URL", "")
+        )
+        authorization_servers = metadata.get("authorization_servers")
+        issuer_values = authorization_servers if isinstance(
+            authorization_servers, list
+        ) else []
+        issuer_urls = [_normalized_https_url(value) for value in issuer_values]
+        valid_issuers = (
+            bool(expected_issuer)
+            and bool(issuer_urls)
+            and all(issuer_urls)
+            and expected_issuer in set(issuer_urls)
+        )
+        valid_resource = (
+            bool(expected_resource)
+            and _normalized_https_url(resource_value) == expected_resource
+            and resource.scheme == "https"
+            and bool(resource.netloc)
+            and resource.path.rstrip("/") == resource_path
+        )
+        if not (valid_resource and valid_issuers):
+            results.append(f"{domain}:metadata=invalid_contract")
+            continue
+
+        unauth_status, _, response_headers = _request(
+            "POST",
+            f"{GATEWAY}{resource_path}",
+            body={
+                "jsonrpc": "2.0",
+                "id": "release-mcp-gate",
+                "method": "tools/list",
+                "params": {},
+            },
+            headers={"Accept": "application/json, text/event-stream"},
+            timeout=15,
+            include_platform_api_key=False,
+            return_headers=True,
+        )
+        challenge = next(
+            (
+                value
+                for name, value in response_headers.items()
+                if name.lower() == "www-authenticate"
+            ),
+            "",
+        )
+        metadata_references = re.findall(
+            r'(?:^|[\s,])resource_metadata\s*=\s*"([^"]+)"',
+            challenge,
+            re.IGNORECASE,
+        )
+        expected_resource_parts = urlparse(expected_resource)
+        expected_metadata_url = _normalized_https_url(
+            f"{expected_resource_parts.scheme}://{expected_resource_parts.netloc}"
+            f"{metadata_path}"
+        )
+        challenge_metadata_url = _normalized_https_url(
+            metadata_references[0] if len(metadata_references) == 1 else ""
+        )
+        challenge_ok = len(metadata_references) == 1 and bool(expected_metadata_url) and (
+            challenge_metadata_url == expected_metadata_url
+        )
+        invalid_bearer = f"mcp-release-gate-invalid-{secrets.token_urlsafe(18)}"
+        invalid_token_status, _ = _request(
+            "POST",
+            f"{GATEWAY}{resource_path}",
+            body={
+                "jsonrpc": "2.0",
+                "id": "release-mcp-invalid-token-gate",
+                "method": "tools/list",
+                "params": {},
+            },
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Authorization": f"Bearer {invalid_bearer}",
+            },
+            timeout=15,
+            include_platform_api_key=False,
+        )
+        results.append(
+            f"{domain}:metadata=200 unauth={unauth_status} "
+            f"challenge={challenge_ok} invalid_token={invalid_token_status}"
+        )
+
+    DETAIL["g13"] = "; ".join(results)
+    return bool(routes) and all(
+        "metadata=200 unauth=401 challenge=True invalid_token=401" in result
+        for result in results
+    )
+
+
 def _pg_password() -> str:
     """超级用户口令：PGPASSWORD_SUPERUSER 优先，回退根 .env 的 PGPASSWORD。"""
     return (os.environ.get("PGPASSWORD_SUPERUSER")
@@ -475,7 +680,7 @@ def _live_build() -> tuple[str, str]:
 
 
 def persist_release_record(started_at: float) -> bool:
-    """12 门结果落 ai.release_records（M8）。失败 fail-loud（发布无记录=违规）。"""
+    """13 门结果落 ai.release_records（M8）。失败即阻止发布并明确报错。"""
     import psycopg2
 
     git_sha, build_time = _live_build()
@@ -528,6 +733,7 @@ def main() -> int:
         ("Gate10_TaskRuntime", g10_task),
         ("Gate11_Model", lambda: g11_model(editor)),
         ("Gate12_Observability", g12_observability),
+        ("Gate13_MCP", g13_mcp),
     ]
     # 配置自检（fail-fast）：checks 项必须零参可调用——#496 部署实测
     # 「g8_travel_direct 漏包 lambda → 门禁 ERROR → 部署失败」的教训，

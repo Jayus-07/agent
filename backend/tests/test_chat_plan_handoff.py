@@ -12,6 +12,7 @@ from backend.orchestration.checkpoint.chat_handoff import (
 
 class State(TypedDict, total=False):
     question: str
+    request_context: dict
     plan: dict
     messages: list
     step_results: dict
@@ -73,6 +74,10 @@ def test_handoff_keeps_context_and_resumes_without_replanning(monkeypatch):
 
     result = list(stream_with_handoff(foreground, {
         "question": "分析并生成报告",
+        "request_context": {
+            "session_id": "handoff-session",
+            "tool_confirmation_ref": "online-confirmation-ref",
+        },
         "messages": [{"role": "user", "content": "只看华东"}],
         "step_results": {"completed": {"output": "已确认时间范围"}},
     }, {}, handoff))
@@ -80,6 +85,9 @@ def test_handoff_keeps_context_and_resumes_without_replanning(monkeypatch):
     assert calls == ["planner", "critique"]
     config = {"configurable": {"thread_id": "task-test"}}
     assert background.get_state(config).next == ("business",)
+    assert background.get_state(config).values["request_context"] == {
+        "session_id": "handoff-session",
+    }
     assert background.invoke(None, config)["final_answer"] == "华东报告"
     assert calls == ["planner", "critique", "business"]
     assert writes[0][0][1] == "critique"

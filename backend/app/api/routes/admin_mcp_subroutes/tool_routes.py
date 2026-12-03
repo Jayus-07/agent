@@ -426,15 +426,29 @@ async def test_invoke_tool(request: Request, tool_id: int,
     set_product_context(body.product_key, "admin_mcp_test")
     set_tool_tenant_id(tenant)
     set_tool_user_id(actor or "admin-test")
+    from backend.security.delegated_token_context import (
+        scoped_request_subject_token,
+        verified_local_access_token,
+    )
+    subject_token = verified_local_access_token(
+        request.headers.get("authorization"),
+        user_id=actor or "admin-test",
+        tenant_id=tenant,
+    )
     started = time.perf_counter()
     try:
-        result = await governance_runtime.execute(
-            request_obj,
-            lambda: asyncio.to_thread(adapter.invoke, dict(body.arguments or {})),
-            tool_name=capability,
-            trace_agent="admin-mcp-test",
-            trace_capability=capability,
-        )
+        with scoped_request_subject_token(
+            subject_token,
+            user_id=actor or "admin-test",
+            tenant_id=tenant,
+        ):
+            result = await governance_runtime.execute(
+                request_obj,
+                lambda: asyncio.to_thread(adapter.invoke, dict(body.arguments or {})),
+                tool_name=capability,
+                trace_agent="admin-mcp-test",
+                trace_capability=capability,
+            )
     finally:
         set_product_context("internal", "internal_call")
     elapsed_ms = int((time.perf_counter() - started) * 1000)

@@ -9,6 +9,16 @@ from backend.services import model_config
 from backend.services.specialized_model_probe import SpecializedProbeResult
 
 
+def _mock_empty_embedding_storage(monkeypatch) -> None:
+    from backend.rag.indexing import embedding_migration
+
+    monkeypatch.setattr(
+        embedding_migration,
+        "storage_snapshot",
+        lambda: {"vectors": 0, "dimension": 1024},
+    )
+
+
 class _Result:
     def __init__(self, row=None):
         self.row = row
@@ -65,6 +75,7 @@ def _payload(api_key: str = "sk-test-placeholder") -> dict:
 
 @pytest.mark.asyncio
 async def test_failed_specialized_probe_does_not_persist(monkeypatch):
+    _mock_empty_embedding_storage(monkeypatch)
     session = _Session()
     refresh = AsyncMock(return_value=True)
 
@@ -98,6 +109,7 @@ async def test_failed_specialized_probe_does_not_persist(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_successful_specialized_config_encrypts_key_and_returns_no_secret(monkeypatch):
+    _mock_empty_embedding_storage(monkeypatch)
     session = _Session()
     refresh = AsyncMock(return_value=True)
 
@@ -135,6 +147,10 @@ async def test_successful_specialized_config_encrypts_key_and_returns_no_secret(
     assert any("llm_specialized_model_bindings" in statement for statement in session.statements)
     assert any(
         params.get("key_cipher") == "enc:cipher"
+        for params in session.params
+    )
+    assert any(
+        params.get("fingerprint") == model_config.fingerprint("sk-test-placeholder")
         for params in session.params
     )
     assert session.commit_count == 1
