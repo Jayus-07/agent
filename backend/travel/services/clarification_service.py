@@ -249,6 +249,9 @@ def render_template(plan: ClarificationPlan) -> str:
     questions = [slot_question(s) for s in plan.ask_slots]
     lines = ["为了把行程排准，还需要确认："]
     lines += [f"{i}. {q}" for i, q in enumerate(questions, 1)]
+    dest = plan.known_facts.get("destination")
+    if dest and plan.ask_slots != ["destination"]:
+        lines.append(f"\n（当前规划目的地：{dest}）")
     for note in plan.context_notes:
         lines.append(f"\n{note}")
     return "\n".join(lines)

@@ -357,6 +357,7 @@ jobs:
             backend/tests/travel/test_amap_poi_provider.py \
             backend/tests/travel/test_lodging_expert.py \
             backend/tests/travel/test_tool_governance.py \
+            backend/tests/travel/test_travel_eval_optimization.py \
             backend/tests/test_auth_middleware.py \
             backend/tests/api/test_auth_policy_and_json.py \
             backend/tests/api/test_map_navigate_key.py \
