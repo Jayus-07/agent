@@ -249,7 +249,7 @@ class TestProtocol8091ServicePrincipal:
         mgr = MCPManager()
         mgr.register(RAGMCPServer())
         app = build_protocol_app(mgr)
-        with TestClient(app) as c:
+        with TestClient(app, base_url="http://127.0.0.1:8091") as c:
             yield c
 
     @staticmethod

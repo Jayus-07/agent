@@ -16,6 +16,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend.app.api.routes import admin_mcp
+from backend.tests.fixtures.mcp_loopback import (
+    allow_private_loopback_for_mcp_mock,
+)
 
 pytestmark = pytest.mark.pg
 
@@ -128,7 +131,8 @@ class TestBackoffCurve:
 
 class TestProbeLifecycle:
     def test_manual_probe_records_events_and_recovers(
-            self, client, mock_ports):
+            self, client, mock_ports, monkeypatch):
+        allow_private_loopback_for_mcp_mock(monkeypatch)
         conn_id = _insert_http_connection("health-live", mock_ports["live"])
 
         # 1) 探活成功 → connected + fail_count=0 + manual 事件
@@ -186,7 +190,8 @@ class TestProbeLifecycle:
         assert {e["source"] for e in view["recent_events"]} == {"manual"}
 
     def test_monitor_probe_once_marks_failure_and_recovery(
-            self, client, mock_ports):
+            self, client, mock_ports, monkeypatch):
+        allow_private_loopback_for_mcp_mock(monkeypatch)
         from backend.infra.mcp_registry import health as mcp_health
 
         conn_id = _insert_http_connection("health-monitor", mock_ports["dead"])

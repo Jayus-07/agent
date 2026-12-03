@@ -1110,5 +1110,14 @@
 - PR #610 已关联到当前任务，首轮检查发现密钥扫描和管理端依赖审计失败。密钥扫描的 8 个命中都来自新增契约测试中的哨兵文本，不是真实凭据；将哨兵改为明显示例值后，相关测试 `15 passed`，本机全仓工作树扫描 `0` 命中，未放宽扫描器规则。
 - 管理端依赖门禁确认 `next@15.5.28` 与 `ws@8.22.0` 落在受影响范围内。将 Next.js 固定版本更新到 `15.5.29`，锁文件中的 `ws` 更新到 `8.23.1`；使用 CI 同一官方 npm registry 执行 high 级别审计，结果 `0 vulnerabilities`。修复版本依据：[Next.js GHSA-7qx7-33qx-rqx2](https://github.com/advisories/GHSA-7qx7-33qx-rqx2)、[ws GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)。
 - 提交 `7def85b` 已推送到 PR #610。复验中 `scan`、`frontend-admin-security`、`SQL & Planner Smoke Gate`、`contract-check`、`static-structure` 和 Evaluation V2 free contract checks 通过；两个前端安装 job 因锁文件缺少 CI 环境需要的可选包记录而失败。
-- 首次锁文件由本机 npm 11 生成，遗漏 Tailwind WASI bundle 中的 `@emnapi/core@1.11.3` 与 `@emnapi/wasi-threads@1.2.3`。改用 CI 同版本 npm `10.9.9` 对齐锁文件，并补齐这两个 bundle 版本；`npm ci --dry-run --include=optional --os=linux --cpu=x64` 通过，官方 registry 的 high 级别审计为 `0 vulnerabilities`。此修复尚未提交/推送，等待 PR CI 复验。
+- 首次锁文件由本机 npm 11 生成，遗漏 Tailwind WASI bundle 中的 `@emnapi/core@1.11.3` 与 `@emnapi/wasi-threads@1.2.3`。改用 CI 同版本 npm `10.9.9` 对齐锁文件并补齐这两个 bundle 版本；`npm ci --dry-run --include=optional --os=linux --cpu=x64` 通过，官方 registry 的 high 级别审计为 `0 vulnerabilities`。修复已随 `f4fe707` 推送；前端依赖安装、安全扫描等 PR 门禁通过，RAG Smoke 的回归失败见下节。
 - 容器重建、正式安全扫描及生产真实 IdP、Gate 13、峰值容量和回滚验收仍未完成，生产环境未修改。
+
+### RAG Smoke 首轮失败的测试隔离修复（2026-12-04）
+
+- PR #610 当前 HEAD `f4fe707` 的离线 RAG Smoke 预检失败在定向回归步骤：`3359 passed, 5 skipped, 8 failed`。失败集中在三类：MCP E2E 清理后残留能力包授权进程快照、已有本地 mock 的 loopback 地址被 SSRF 守卫正确拦截、标准 MCP 测试客户端仍使用默认 `testserver` Host 并被 Host 校验返回 421。
+- 修复只改测试隔离：MCP E2E fixture 在测试前后重置能力包快照；本地 mock 测试通过显式 test helper 只放行 `network_scope=private` 的 loopback，不改生产 URL 守卫；协议测试客户端使用本地允许的 `127.0.0.1:8091` Host。
+- 本机 Python 语法检查通过；Planner/协议定向用例 `9 passed in 29.85s`；聚焦 Ruff 与 `git diff --check` 通过。依赖隔离 PostgreSQL 的健康巡检、Travel 动态 MCP 和 MCP E2E 用例未在本机共享数据库运行，留给 PR 的临时 PostgreSQL/Redis 服务验证。
+- 本机只读环境状态：共享 `agent` Compose 项目 13 个容器运行，Windows 可用内存约 2.37 GiB；没有启动、停止、重建或清理容器，也没有访问生产。此次改动只涉及测试，不改变运行服务镜像。
+- 正式 Codex Security 差异扫描再次未能启动：扫描工具返回 `Review changes requires a non-bare Git worktree with a resolvable HEAD.`；本机已核实目标是非裸 Git 工作树且 HEAD `f4fe707` 可解析。工具未返回 scan ID 或报告，因此安全扫描仍为 `UNVERIFIED`，没有伪造替代报告。
+- 下一步：提交并推送这次测试隔离修复，等待 PR #610 的隔离 CI 复验。PR 不合并；生产分域、真实 IdP/OBO 用户租户 canary、Gate 13、峰值容量和回滚仍需各自在获批目标环境验收。

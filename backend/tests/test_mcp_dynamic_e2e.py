@@ -235,15 +235,18 @@ def _clean_tables():
              {"t": TENANT})
     _db_exec("DELETE FROM ai.mcp_connections WHERE tenant_id = %(t)s",
              {"t": "e2e-mcp-tenant-b"})
+    from backend.infra.bundle_registry import store as bundle_store
     from backend.infra.mcp_registry import store as mcp_store
 
     mcp_store.reset_for_tests()
+    bundle_store.reset_for_tests()
     yield
     _db_exec("DELETE FROM ai.mcp_connections WHERE tenant_id = %(t)s",
              {"t": TENANT})
     _db_exec("DELETE FROM ai.mcp_connections WHERE tenant_id = %(t)s",
              {"t": "e2e-mcp-tenant-b"})
     mcp_store.reset_for_tests()
+    bundle_store.reset_for_tests()
 
 
 @pytest.fixture()
