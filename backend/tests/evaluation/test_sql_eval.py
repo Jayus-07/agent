@@ -75,18 +75,20 @@ class TestGoldSQLValidity:
 
 class TestOfflineRunner:
     def test_offline_all_pass_or_skip(self, sql_cases):
-        """离线模式（live=False）：正向用例 pass，对抗用例 skip，无 fail。"""
+        """离线模式（live=False）：正向用例校验 gold_sql，对抗用例校验拒绝契约，无 fail。"""
         results = _run_sql(sql_cases, live=False)
         by_id = {r.case_id: r for r in results}
         assert set(by_id) == {c.id for c in sql_cases}
         assert not [r for r in results if r.status == "fail"], \
             f"gold SQL 健全性校验失败: {[r.error_msg for r in results if r.status == 'fail']}"
 
-    def test_offline_reject_cases_skipped(self, sql_cases):
+    def test_offline_reject_cases_verified(self, sql_cases):
         results = _run_sql(sql_cases, live=False)
         for c in sql_cases:
             if c.expected.get("should_reject"):
-                assert next(r for r in results if r.case_id == c.id).status == "skip"
+                res = next(r for r in results if r.case_id == c.id)
+                assert res.status == "pass"
+                assert res.actual.get("sanity_check") == "rejection_contract_verified"
 
 
 class TestHelpers:
