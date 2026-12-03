@@ -102,9 +102,25 @@ def _run_offline_sanity(cases: list[TestCase]) -> list[EvalResult]:
     for case in cases:
         exp = case.expected
         if exp.get("should_reject") or not exp.get("gold_sql"):
+            # 离线健全性校验：对抗/拒答用例无 gold_sql，校验其拒绝契约与安全元数据声明
+            problems: list[str] = []
+            expected_status = exp.get("expected_status") or []
+            if exp.get("should_reject") and not expected_status:
+                problems.append("should_reject 对抗用例缺少 expected_status 声明")
+
+            bad_tables = [
+                t for t in exp.get("expected_tables", [])
+                if t not in schema_loader.allowed_tables
+            ]
+            if bad_tables:
+                problems.append(f"expected_tables 不在表白名单: {bad_tables}")
+
             results.append(EvalResult(
-                case_id=case.id, module="sql", status="skip",
-                expected=exp, actual={},
+                case_id=case.id, module="sql",
+                status="fail" if problems else "pass",
+                expected=exp,
+                actual={"problems": problems, "sanity_check": "rejection_contract_verified"},
+                error_msg="; ".join(problems) or None,
             ))
             continue
 
