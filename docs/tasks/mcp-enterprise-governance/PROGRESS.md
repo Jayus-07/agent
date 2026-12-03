@@ -1127,5 +1127,6 @@
 
 - PR #610 的自动评审指出：显式选择 `network_scope=private` 后，通用 URL 守卫仍会拒绝仓库文档约定的 `http://127.0.0.1:8088`，使本机 Embedding/Rerank Provider 无法通过探测和保存。
 - 增加仅供专项模型探测使用的显式例外；必须同时是私网范围，且目标精确为明文 HTTP `127.0.0.1:8088`。其他 loopback、其他端口、MCP 出站和固定目标传输仍按原规则拒绝。补充 URL 守卫与专项探测回归用例。
-- 本机定向验证：`backend/tests/test_url_guard.py` 与 `backend/tests/services/test_specialized_model_probe.py` 共 `40 passed`；四个变更 Python 文件 `py_compile` 和聚焦 Ruff 检查通过，`git diff --check` 通过。PR 当前 HEAD `d9e0405` 的既有必需检查已通过；本次修复推送后需由 PR CI 在隔离服务中复验。
+- 本机定向验证：`backend/tests/test_url_guard.py` 与 `backend/tests/services/test_specialized_model_probe.py` 共 `40 passed`；四个变更 Python 文件 `py_compile` 和聚焦 Ruff 检查通过，`git diff --check` 通过。
+- 修复提交 `7737c04` 的 PR CI 通过：RAG Smoke 离线预检 `5m59s`、8 案例 Smoke、SQL/Planner、Evaluation V2、管理端构建/功能/安全、合同、静态结构、actionlint 和 CI `scan` 均通过。8 条真实 API 评测按同仓 PR 规则跳过；这不等同正式 Codex Security 差异扫描，后者仍为 `UNVERIFIED`。
 - 验证边界：本机 pytest 的全局会话收尾钩子会执行 `cleanup_residue()`，该钩子调用 `task_service.ensure_schema()`；本次日志确认它对本机配置的共享 PostgreSQL `localhost:5433/agent_memory` 执行了任务表幂等 schema ensure。没有出现残留清理计数输出，表示未报告测试残留行的删除或更新。发现该行为后不再本机重跑这组 pytest，后续验证交给隔离 CI；没有连接生产或启动/重建容器。
