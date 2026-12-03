@@ -213,12 +213,11 @@ def _invoke_turn(graph, message: str, session_id: str, thread_id: str) -> dict:
 # =============================================
 def _run_travel(cases: list[TestCase], **kwargs) -> list[EvalResult]:
     results: list[EvalResult] = []
+    live = bool(kwargs.get("live", False))
     try:
         from backend.travel.graph_builder import get_travel_graph  # noqa: F401 — 可用性探测
-        for case in cases:
-            results.append(_run_case(case))
     except ImportError as e:
-        results = [
+        return [
             EvalResult(
                 case_id=c.id, module="travel", status="error",
                 expected=c.expected, actual={},
@@ -226,6 +225,29 @@ def _run_travel(cases: list[TestCase], **kwargs) -> list[EvalResult]:
             )
             for c in cases
         ]
+
+    from backend.config import map as map_config
+    from backend.config import travel as travel_config
+
+    orig_poi_source = travel_config.TRAVEL_POI_SOURCE
+    orig_llm_reporter = travel_config.TRAVEL_LLM_REPORTER_ENABLED
+    orig_lbs_enabled = map_config.TENCENT_LBS_ENABLED
+    orig_amap_enabled = map_config.AMAP_ENABLED
+    try:
+        if not live:
+            # 离线评测：切到确定性种子库，禁用外网 LBS/AMap 与 LLM reporter，
+            # 既防止公网熔断开路假死，也保证 requires_offline 用例可真实执行。
+            travel_config.TRAVEL_POI_SOURCE = "seed"
+            travel_config.TRAVEL_LLM_REPORTER_ENABLED = False
+            map_config.TENCENT_LBS_ENABLED = False
+            map_config.AMAP_ENABLED = False
+        for case in cases:
+            results.append(_run_case(case))
+    finally:
+        travel_config.TRAVEL_POI_SOURCE = orig_poi_source
+        travel_config.TRAVEL_LLM_REPORTER_ENABLED = orig_llm_reporter
+        map_config.TENCENT_LBS_ENABLED = orig_lbs_enabled
+        map_config.AMAP_ENABLED = orig_amap_enabled
     return results
 
 

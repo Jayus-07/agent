@@ -905,6 +905,12 @@ def _render_itinerary(state: dict, itinerary) -> str:
 
     # ── 知识库参考（P0-1）：risk 专家检索的原文摘录，独立成段不与提示混排 ──
     knowledge_refs = state.get("knowledge_refs") or []
+    avoid_terms = [a.strip() for a in (brief.avoid or []) if (a or "").strip()]
+    if avoid_terms and knowledge_refs:
+        knowledge_refs = [
+            ref for ref in knowledge_refs
+            if not any(term in ref for term in avoid_terms)
+        ]
     if knowledge_refs:
         lines.append("## 知识库参考")
         lines.append("")
