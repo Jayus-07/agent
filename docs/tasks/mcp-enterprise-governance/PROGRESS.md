@@ -1120,4 +1120,5 @@
 - 本机 Python 语法检查通过；Planner/协议定向用例 `9 passed in 29.85s`；聚焦 Ruff 与 `git diff --check` 通过。依赖隔离 PostgreSQL 的健康巡检、Travel 动态 MCP 和 MCP E2E 用例未在本机共享数据库运行，留给 PR 的临时 PostgreSQL/Redis 服务验证。
 - 本机只读环境状态：共享 `agent` Compose 项目 13 个容器运行，Windows 可用内存约 2.37 GiB；没有启动、停止、重建或清理容器，也没有访问生产。此次改动只涉及测试，不改变运行服务镜像。
 - 正式 Codex Security 差异扫描再次未能启动：扫描工具返回 `Review changes requires a non-bare Git worktree with a resolvable HEAD.`；本机已核实目标是非裸 Git 工作树且 HEAD `f4fe707` 可解析。工具未返回 scan ID 或报告，因此安全扫描仍为 `UNVERIFIED`，没有伪造替代报告。
-- 下一步：提交并推送这次测试隔离修复，等待 PR #610 的隔离 CI 复验。PR 不合并；生产分域、真实 IdP/OBO 用户租户 canary、Gate 13、峰值容量和回滚仍需各自在获批目标环境验收。
+- `85389df` 已推送到 PR #610。隔离 CI 复验通过：RAG Smoke 预检 `5m25s`（含定向回归及真实 Celery Worker MCP 会话撤销 E2E）、SQL/Planner、前端安全/功能、管理端构建、Evaluation V2 契约、静态结构、密钥扫描与合同检查均通过；PR 同仓不运行的 8 条付费真实 API 评测按规则跳过。
+- PR 保持打开且未合并。生产分域、真实 IdP/OBO 用户租户 canary、Gate 13、峰值容量和回滚仍需各自在获批目标环境验收；生产未修改。
