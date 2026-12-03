@@ -180,6 +180,7 @@ jobs:
             backend/tests/observability/test_metrics_modular_architecture.py \
             backend/tests/rag/test_rag_chain_modular_architecture.py \
             backend/tests/rag/test_rag_pipeline_modular_architecture.py \
+            backend/tests/rag/test_reranker_modular_architecture.py \
             tests/evaluation/test_seed_eval_bindings_verify.py \
             backend/tests/memory/test_golden_dataset_contract.py \
             backend/tests/travel/test_travel_runner_contract.py \
