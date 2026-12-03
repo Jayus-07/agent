@@ -1,0 +1,25 @@
+# Progress: Tier 16 RAG Reranker 模块化解耦重构 (reranker.py)
+
+- [x] 独立 Git 工作树 `agent-rag-reranker` 创建完成（分支 `refactor/rag-reranker-modular` @ `090baf8`）
+- [x] 配置环境与测试隔离准备（UTF-8 `.env` 注释 `GATEWAY_TRUST_SECRET`）
+- [x] 存量测试基线确认（`test_multi_query_rerank`、`test_rerank_fallback_backend` 等 13 个套件 158 项通过）
+- [x] AST/职责划分与专职子模块拆解（`backend/rag/reranker_modules/`）：
+  - `compat.py` (20 行): 模块级符号 monkeypatch 动态穿透读写辅助
+  - `config.py` (229 行): 运行时配置解析、备用绑定、热切换签名、预算/超时守卫与数学/文本函数
+  - `dashscope_backend.py` (505 行): 云端 `DashScopeReranker` 双协议 HTTP 实现与 Billing V2 统一记账
+  - `fallback_backend.py` (215 行): 主备自动降级与熔断隔离后端 `FallbackRerankBackend`
+  - `local_backend.py` (177 行): 本地 CrossEncoder 懒加载器 `LocalModelLoader` 与推理后端 `LocalCrossEncoderBackend`
+  - `factory.py` (119 行): 后端选择工厂 `get_reranker_backend` 与 `TokenTracker` 单例
+  - `scoring.py` (196 行): 多查询并发评分、结果校验与 max 聚合排序核心管线
+  - `compressor.py` (358 行): LangChain `BaseDocumentCompressor` 高层编排器 `RerankCompressor`
+  - `__init__.py` (90 行): 专职子包统一聚合导出
+- [x] 门面瘦身与 100% 契约重导出：
+  - `backend/rag/reranker.py` 从 1851 行精简至 142 行（消减 92.3%）；
+  - 保留并重导出全部历史类、函数、模块常量及模块依赖（`requests`, `specialized_mod`, `credentials_mod`, `model_roles` 等），实现零破坏兼容；
+- [x] 架构守卫测试编写与 CI 清单更新：
+  - `backend/tests/rag/test_reranker_modular_architecture.py`（4 项守卫测试全部通过）；
+  - 接入 `.github/workflows/rag_smoke.yml` 定向回归清单；
+- [x] 本地全量回归验证：
+  - 14 个核心套件共 179 项用例全部通过（`179 passed in 92.45s`）；
+  - `ruff check` 静态规范检查 100% 通过（All checks passed）；
+- [ ] PR 提交、CI 门禁与合并收尾
