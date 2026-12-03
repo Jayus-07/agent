@@ -196,6 +196,7 @@ jobs:
             backend/tests/evaluation_v2/test_runner_token_accounting.py \
             tests/evaluation/test_cli_strict_gate_exit.py \
             tests/evaluation/test_release_gate_tier_samples.py \
+            tests/evaluation/test_release_gate_adaptive.py \
             backend/tests/agents/test_planner_output_contract.py \
             backend/tests/evaluation/test_planner_contract.py \
             backend/tests/evaluation/test_dataset_schema_preflight.py \
