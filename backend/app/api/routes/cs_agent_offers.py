@@ -552,6 +552,7 @@ async def transfer_conversation(
                     select(CSHandoff).where(
                         CSHandoff.tenant_id == context.tenant_id,
                         CSHandoff.conversation_id == conversation_id,
+                        CSHandoff.handoff_state != "closed",
                     )
                 )
             ).scalar_one_or_none()

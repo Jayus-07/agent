@@ -325,6 +325,7 @@ jobs:
             backend/tests/api/test_cs_tickets_api.py \
             backend/tests/api/test_cs_admin_api.py \
             backend/tests/api/test_cs_pending_api.py \
+            backend/tests/api/test_cs_agent_status_transfer.py::test_transfer_ignores_closed_handoff_history \
             backend/tests/api/test_cs_refund_review_api.py::test_approved_sandbox_case_has_no_wallet_refund_claim \
             backend/tests/customer_service/test_cs_faq_pg.py \
             backend/tests/customer_service/test_points_flow.py \
