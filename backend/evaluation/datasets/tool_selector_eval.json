@@ -1,6 +1,6 @@
 {
   "version": "1.3",
-  "_comment": "FC 工具选择评测集 v1.3 — 67 条用例。评估 tool_selector 节点（路由缩候选 → FC 选工具+填参）。candidates 模拟三层路由的灰区输出（0.6~0.84，确保走 FC 路径而非 fast_path）。category: enum_param(enum 抽取) | multi_param(多参数) | typed_param(integer/url) | free_param(自由文本) | grey_zone(单候选灰区) | ambiguous(跨域歧义) | no_match(不该用工具/应不选) | optional(可用可不用)。评分: expected.params 精确匹配结构性键；params_free_keys 只要求存在且非空；params_absent_keys 要求不出现（禁止编造）。no_match 用例只要不选中错误工具即算通过（含 5 条基础闲聊 + TS-115~118 诱导选错型：纯改写/DDL 写操作/无关求助/指代不明）。optional 用例（TS-101/103/301~305）：模型凭自身知识直接回答（不调工具）或选中 acceptable_capabilities 内工具且参数合规均算过，参数按 params_by_cap[选中能力] 校验。",
+  "_comment": "FC 工具选择评测集 v1.3 — 63 条用例。评估 tool_selector 节点（路由缩候选 → FC 选工具+填参）。candidates 模拟三层路由的灰区输出（0.6~0.84，确保走 FC 路径而非 fast_path）。category: enum_param(enum 抽取) | multi_param(多参数) | typed_param(integer/url) | free_param(自由文本) | grey_zone(单候选灰区) | ambiguous(跨域歧义) | no_match(不该用工具/应不选) | optional(可用可不用)。评分: expected.params 精确匹配结构性键；params_free_keys 只要求存在且非空；params_absent_keys 要求不出现（禁止编造）。no_match 用例只要不选中错误工具即算通过（含 5 条基础闲聊 + TS-115~118 诱导选错型：纯改写/DDL 写操作/无关求助/指代不明）。optional 用例（TS-101/103/301~305）：模型凭自身知识直接回答（不调工具）或选中 acceptable_capabilities 内工具且参数合规均算过，参数按 params_by_cap[选中能力] 校验。",
   "test_cases": [
     {
       "id": "TS-001", "category": "enum_param",

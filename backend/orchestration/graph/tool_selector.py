@@ -27,8 +27,8 @@ from backend.config import (
     TOOL_SELECTOR_LLM_TIMEOUT,
     TOOL_SELECTOR_MAX_CANDIDATES,
     TOOL_SELECTOR_MODEL,
+    model_roles,
 )
-from backend.config import model_roles
 from backend.infra.llm import llm
 from backend.infra.llm.proxy import bind_tools_for_model, get_active_model_name
 from backend.infra.timeout import safe_call_with_timeout
@@ -37,6 +37,7 @@ from backend.orchestration.tool_schema import (
     capabilities_to_tools,
     capability_to_function_name,
 )
+from backend.security.mcp_prompt_policy import append_mcp_untrusted_data_policy
 from backend.shared.logger import logger
 from backend.skills.base import _deadline_from_state, validate_params
 
@@ -93,10 +94,11 @@ def _selector_system_prompt() -> str:
     try:
         from backend.prompts.service import prompt_service
 
-        return prompt_service.render_sync("router.tool_selector").text
+        rendered = prompt_service.render_sync("router.tool_selector").text
+        return append_mcp_untrusted_data_policy(rendered)
     except Exception as exc:  # noqa: BLE001 — prompt 读取失败不得阻断选择
         logger.warning(f"[ToolSelector] 注册表渲染失败，降级内置常量: {exc}")
-        return _SYSTEM_PROMPT
+        return append_mcp_untrusted_data_policy(_SYSTEM_PROMPT)
 
 
 def _record(source: str, reason: str = "", capability: str = "",
@@ -135,7 +137,10 @@ def _passthrough(state: dict, reason: str, capability: str = "") -> dict:
 
 def _clarify_selection(state: dict, reason: str, candidates: list[str],
                        discovery_rounds: int | None = None,
-                       policy_mode: str = "") -> dict:
+                       policy_mode: str = "", *,
+                       selector_invocation_attempts: int | None = None,
+                       selector_reported_total_tokens: int | None = None,
+                       selector_usage_complete: bool | None = None) -> dict:
     """多候选选择失败时阻断执行，交给上层输出澄清提示。
 
     discovery_rounds / policy_mode 由 FC 主循环透传（B2 快照字段，
@@ -152,6 +157,14 @@ def _clarify_selection(state: dict, reason: str, candidates: list[str],
         snapshot["discovery_rounds"] = discovery_rounds
     if policy_mode:
         snapshot["policy_mode"] = policy_mode
+    if selector_invocation_attempts is not None:
+        snapshot["selector_invocation_attempts"] = max(
+            0, int(selector_invocation_attempts))
+    if selector_reported_total_tokens is not None:
+        snapshot["selector_reported_total_tokens"] = max(
+            0, int(selector_reported_total_tokens))
+    if selector_usage_complete is not None:
+        snapshot["selector_usage_complete"] = bool(selector_usage_complete)
     return {
         **state,
         "selection_blocked": True,
@@ -260,17 +273,20 @@ def _runtime_discovery_policy():
         return DiscoveryPolicy()
 
 
-def _selector_round_tokens(raw) -> int:
-    """单轮 LLM 响应的 token 用量（复用 observability 统一解析层）。
-
-    usage 缺失按 0 记账（local 模式禁伪造 token，与 TokenTracker 同口径）。
-    """
+def _selector_round_usage(raw) -> tuple[int, bool]:
+    """返回响应报告的 token 数，以及用量字段是否有效。"""
     try:
         from backend.observability.usage_parse import parse_provider_usage
 
-        return int(parse_provider_usage(raw).get("total_tokens") or 0)
+        total = parse_provider_usage(raw).get("total_tokens")
+        if total is None:
+            return 0, False
+        tokens = int(total)
+        if tokens <= 0:
+            return 0, False
+        return tokens, True
     except Exception:
-        return 0
+        return 0, False
 
 
 def _expand_round_candidates(state: dict, raw_upstream: list[str],
@@ -486,6 +502,9 @@ def _fc_decide(state: dict, valid_caps: list[str], t0: float,
     ]
     current_caps = list(valid_caps)
     spent_tokens = 0
+    selector_reported_total_tokens = 0
+    selector_invocation_attempts = 0
+    selector_usage_complete = True
 
     deadline = _deadline_from_state(state)
     selector_budget_ms = deadline.selector_budget_ms if deadline is not None else None
@@ -521,7 +540,10 @@ def _fc_decide(state: dict, valid_caps: list[str], t0: float,
                 )
                 return _clarify_selection(
                     state, "selector_budget_exhausted", current_caps,
-                    discovery_rounds=attempt, policy_mode=mode)
+                    discovery_rounds=attempt, policy_mode=mode,
+                    selector_invocation_attempts=selector_invocation_attempts,
+                    selector_reported_total_tokens=selector_reported_total_tokens,
+                    selector_usage_complete=selector_usage_complete)
             # 单次尝试超时同时被角色策略与 selector 剩余预算封顶
             timeout_s = min(timeout_s, selector_remaining_ms / 1000)
 
@@ -536,13 +558,25 @@ def _fc_decide(state: dict, valid_caps: list[str], t0: float,
                                    "discovery_cost_budget")
             return _clarify_selection(
                 state, "discovery_cost_budget", current_caps,
-                discovery_rounds=attempt, policy_mode=mode)
+                discovery_rounds=attempt, policy_mode=mode,
+                selector_invocation_attempts=selector_invocation_attempts,
+                selector_reported_total_tokens=selector_reported_total_tokens,
+                selector_usage_complete=(
+                    selector_usage_complete
+                    if selector_invocation_attempts else None
+                ))
 
         tools, fn2cap = capabilities_to_tools(current_caps)
         if not tools:
             return _clarify_selection(
                 state, "schema_convert_failed", current_caps,
-                discovery_rounds=attempt, policy_mode=mode)
+                discovery_rounds=attempt, policy_mode=mode,
+                selector_invocation_attempts=selector_invocation_attempts,
+                selector_reported_total_tokens=selector_reported_total_tokens,
+                selector_usage_complete=(
+                    selector_usage_complete
+                    if selector_invocation_attempts else None
+                ))
 
         # 专用轻量模型优先（选择+填参小任务），未配置/不可用回退全局模型；
         # 两者都经 _BoundLLMProxy 走限流/韧性链/token 记录。
@@ -553,6 +587,7 @@ def _fc_decide(state: dict, valid_caps: list[str], t0: float,
         # 才落到底下的业务级反馈重试 / clarify
         raw = None
         for _llm_attempt in range(llm_retries + 1):
+            selector_invocation_attempts += 1
             raw = safe_call_with_timeout(
                 bound.invoke,
                 timeout=timeout_s,
@@ -564,16 +599,23 @@ def _fc_decide(state: dict, valid_caps: list[str], t0: float,
             )
             if raw is not None:
                 break
+            selector_usage_complete = False
         if raw is None:
             # FC 故障时不能因候选分数或候选数量自动执行。
             logger.warning("[ToolSelector] LLM 超时/异常")
             _selector_deadline_log(deadline, "selector_timeout", "llm_failed")
             return _clarify_selection(
                 state, "llm_failed", current_caps,
-                discovery_rounds=attempt + 1, policy_mode=mode)
+                discovery_rounds=attempt + 1, policy_mode=mode,
+                selector_invocation_attempts=selector_invocation_attempts,
+                selector_reported_total_tokens=selector_reported_total_tokens,
+                selector_usage_complete=False)
 
         # 费用记账（B2）：本轮响应 usage 入账，轮首闸消费
-        spent_tokens += _selector_round_tokens(raw)
+        round_tokens, usage_reported = _selector_round_usage(raw)
+        spent_tokens += round_tokens
+        selector_reported_total_tokens += round_tokens
+        selector_usage_complete = selector_usage_complete and usage_reported
 
         tool_calls = getattr(raw, "tool_calls", None) or []
         fit = "match"
@@ -600,6 +642,11 @@ def _fc_decide(state: dict, valid_caps: list[str], t0: float,
                         "discovery_rounds": attempt + 1,
                         "policy_mode": mode,
                         "elapsed_ms": elapsed_ms,
+                        "selector_invocation_attempts": (
+                            selector_invocation_attempts),
+                        "selector_reported_total_tokens": (
+                            selector_reported_total_tokens),
+                        "selector_usage_complete": selector_usage_complete,
                     },
                 }
         else:
@@ -618,11 +665,17 @@ def _fc_decide(state: dict, valid_caps: list[str], t0: float,
             if fit not in {"match", "no_match"}:
                 return _clarify_selection(
                     state, "invalid_intent_fit", current_caps,
-                    discovery_rounds=attempt + 1, policy_mode=mode)
+                    discovery_rounds=attempt + 1, policy_mode=mode,
+                    selector_invocation_attempts=selector_invocation_attempts,
+                    selector_reported_total_tokens=selector_reported_total_tokens,
+                    selector_usage_complete=selector_usage_complete)
             if fit == "no_match":
                 return _clarify_selection(
                     state, "tool_intent_mismatch", current_caps,
-                    discovery_rounds=attempt + 1, policy_mode=mode)
+                    discovery_rounds=attempt + 1, policy_mode=mode,
+                    selector_invocation_attempts=selector_invocation_attempts,
+                    selector_reported_total_tokens=selector_reported_total_tokens,
+                    selector_usage_complete=selector_usage_complete)
 
         # selector 结果校验（Step 2）：非法选择直接拒绝进现有 fallback，
         # 不做带反馈重试（重试只会教模型钻规则，不会改变合法性）
@@ -634,7 +687,10 @@ def _fc_decide(state: dict, valid_caps: list[str], t0: float,
             _record("rejected", reject_reason, capability=cap)
             return _clarify_selection(
                 state, f"selection_rejected:{reject_reason}", current_caps,
-                discovery_rounds=attempt + 1, policy_mode=mode)
+                discovery_rounds=attempt + 1, policy_mode=mode,
+                selector_invocation_attempts=selector_invocation_attempts,
+                selector_reported_total_tokens=selector_reported_total_tokens,
+                selector_usage_complete=selector_usage_complete)
 
         schema = tool_registry.get_schema(cap)
         err = validate_params(schema["params"], args) if schema else None
@@ -679,12 +735,19 @@ def _fc_decide(state: dict, valid_caps: list[str], t0: float,
                 "policy_mode": mode,
                 "fit": "match", "selection_reason": reason,
                 "elapsed_ms": int((time.time() - t0) * 1000),
+                "selector_invocation_attempts": selector_invocation_attempts,
+                "selector_reported_total_tokens": (
+                    selector_reported_total_tokens),
+                "selector_usage_complete": selector_usage_complete,
             },
         }
 
     return _clarify_selection(
         state, "fc_invalid_after_retry", current_caps,
-        discovery_rounds=max_rounds, policy_mode=mode)
+        discovery_rounds=max_rounds, policy_mode=mode,
+        selector_invocation_attempts=selector_invocation_attempts,
+        selector_reported_total_tokens=selector_reported_total_tokens,
+        selector_usage_complete=selector_usage_complete)
 
 
 def tool_selector_node(state: dict) -> dict:
@@ -792,6 +855,11 @@ def _write_trace_metadata(result: dict) -> None:
             "policy_mode": sel.get("policy_mode", ""),
             "model": _configured_tool_selector_model() or get_active_model_name(),
             "elapsed_ms": sel.get("elapsed_ms"),
+            "selector_invocation_attempts": sel.get(
+                "selector_invocation_attempts"),
+            "selector_reported_total_tokens": sel.get(
+                "selector_reported_total_tokens"),
+            "selector_usage_complete": sel.get("selector_usage_complete"),
         }
         route = dict(trace.metadata.get("routing_decision") or {})
         blocked = bool(result.get("selection_blocked"))

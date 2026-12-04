@@ -16,7 +16,6 @@ EXACT_ENTRIES = frozenset({
     "backend/core/tool_runtime/policy.py",
     "backend/shared/crypto.py",
     "backend/services/rag_server.py",
-    "backend/infra/mcp_client.py",
     "mcp_servers/servers/rag.py",
     "backend/scripts/ingest_eval_fixtures.py",
     "backend/observability/llm_usage_store.py",
@@ -25,6 +24,7 @@ EXACT_ENTRIES = frozenset({
     "backend/tasks/budget_reconciliation_tasks.py",
     "backend/app/api/routes/budgets.py",
     "backend/services/model_config.py",
+    "backend/services/model_governance/specialized.py",
     "backend/app/api/routes/model_config.py",
 })
 
@@ -41,6 +41,9 @@ NON_RAG_EXACT_ENTRIES = frozenset({
     "backend/tests/evaluation/test_report_gate_verdict.py",
     "backend/tests/evaluation/test_cli_compare.py",
     "tests/evaluation/test_cli_strict_gate_exit.py",
+    # MCP 客户端与配置不触发付费 RAG 评测；PR 仍通过免费 MCP 回归验收。
+    "backend/infra/mcp_client.py",
+    "backend/config/mcp.py",
 })
 
 # 评测准备文件和 Workflow 的 PR 变化运行免费预检，main 更新不触发真实 Provider。
@@ -68,12 +71,45 @@ PR_STATIC_ONLY_ENTRIES = frozenset({
     "backend/tests/evaluation/test_report_gate_verdict.py",
     "backend/tests/evaluation/test_cli_compare.py",
     "tests/evaluation/test_cli_strict_gate_exit.py",
+    # 长任务委托凭证状态与任务终态锁竞争只跑 PR 免费预检。
+    "backend/services/task_service.py",
+    "backend/services/model_governance/providers.py",
+    "backend/services/model_governance/specialized.py",
+    "backend/tests/services/test_model_config_persistence.py",
+    "backend/tests/services/test_specialized_model_config.py",
     "backend/scripts/verify_release_gate.py",
     "backend/scripts/validate_production_secrets.py",
+    ".github/scripts/validate_production_env.py",
     "backend/tests/scripts/test_release_script_identity.py",
     "backend/tests/scripts/test_validate_production_secrets.py",
     "backend/tests/scripts/test_verify_release_gate_readiness.py",
     "backend/tests/scripts/test_verify_release_gate_build_identity.py",
+    # MCP 身份、协议、Selector、回调和发布门禁的定向回归只跑 PR 免费检查。
+    "backend/tests/api/test_agent_chat_tasks.py",
+    "backend/tests/api/test_apisix_b4_direct_routes.py",
+    "backend/tests/evaluation/test_router_candidate_eval.py",
+    "backend/tests/evaluation/test_tool_selector_eval_reporting.py",
+    "backend/tests/mcp_worker_revocation_task.py",
+    "backend/tests/orchestration/graph/test_tool_selector.py",
+    "backend/tests/orchestration/graph/test_tool_selector_discovery.py",
+    "backend/tests/scripts/test_verify_release_gate_smoke.py",
+    "backend/tests/test_http_tool_client_idempotency.py",
+    # Planner/复核/计划修订的工具 Schema 延迟加载走免费 PR 定向回归。
+    "backend/agents/planner/planner.py",
+    "backend/agents/planner/critique.py",
+    "backend/orchestration/discovery/plan_revision.py",
+    "backend/tests/agents/test_planner_critique.py",
+    "backend/tests/test_planner_tool_search.py",
+    "backend/tests/test_registry_consistency.py",
+    "backend/tests/test_tool_quota_runtime.py",
+    "backend/tests/test_train_mcp_tool.py",
+    "backend/tests/test_url_guard.py",
+    "backend/tests/test_zhihu_search_tool.py",
+    "backend/tests/travel/test_provider_contracts.py",
+    # Router 域意图规则影响候选召回，走 PR 免费回归，不触发付费 RAG。
+    "backend/orchestration/router/capabilities.yaml",
+    "backend/orchestration/router/domain_classifier.py",
+    "backend/tests/orchestration/router/test_domain_classifier.py",
     "tests/evaluation/test_rag_ci_workflow_contracts.py",
     "tests/test_rag_smoke_path_filter.py",
     # 管理端工具治理面（ADR-0011）：载荷契约与 LLM 辅助去重实现。
@@ -81,8 +117,11 @@ PR_STATIC_ONLY_ENTRIES = frozenset({
     # main 更新不触发真实 Provider 评测。
     "backend/app/api/routes/admin_mcp.py",
     "backend/app/api/routes/admin_tools.py",
+    "backend/app/api/routes/approvals.py",
     "backend/shared/admin_llm.py",
     "backend/tests/api/test_admin_mcp_api.py",
+    "backend/tests/api/test_operator_role_rbac.py",
+    "backend/config/mcp.py",
     # 上下文预算生命周期、聊天产品路由与本地认证展示走免费定向预检；
     # 不因此触发真实 Provider 的付费 RAG 评测。
     "backend/app/api/routes/auth_local.py",
@@ -98,6 +137,18 @@ PR_STATIC_ONLY_PREFIXES = (
     "backend/tools/",
     "backend/memory/",
     "backend/context_budget/",
+    "backend/app/api/routes/admin_mcp",
+    "backend/app/api/routes/mcp",
+    "backend/core/tool_governance/",
+    "backend/infra/mcp_",
+    "backend/security/",
+    "backend/skills/mcp_dynamic/",
+    "backend/tests/api/test_mcp_",
+    "backend/tests/mcp_registry/",
+    "backend/tests/security/",
+    "backend/tests/test_mcp_",
+    "backend/tests/tool_governance/",
+    "mcp_servers/",
 )
 PREFIX_ENTRIES = (
     "backend/rag/",
@@ -308,6 +359,9 @@ NON_AI_MIGRATION_ENTRIES = frozenset({
     "backend/sql/migrations/148_readonly_default_privileges_completion.sql",
     # 旅游 V2 扩展精选模板（北京古都/成都烟火，纯模板数据注入，无模型调用/计费）
     "backend/sql/migrations/155_travel_v2_featured_templates.sql",
+    # MCP 用户确认与 OAuth/OBO 凭证状态迁移，不改变模型推理或计费面。
+    "backend/sql/migrations/157_mcp_user_confirmation_records.sql",
+    "backend/sql/migrations/158_mcp_oauth_on_behalf_of.sql",
 })
 
 

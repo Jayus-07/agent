@@ -131,3 +131,185 @@ def test_release_script_rejects_injected_commit_from_another_head(tmp_path: Path
     assert result.returncode != 0
     assert "注入的 GIT_COMMIT 与当前工作树 HEAD 不一致" in result.stdout
     assert "[release] commit=" not in result.stdout
+
+
+def _prepare_release_behavior_repo(
+    tmp_path: Path,
+    *,
+    health_status: str,
+    fail_up: bool = False,
+    missing_service: str = "",
+    gate_exit_code: int = 0,
+) -> tuple[Path, str, str, dict[str, str]]:
+    root, _, bash, env = _prepare_release_repo(tmp_path)
+    source_root = Path(__file__).resolve().parents[3]
+    shutil.copy2(
+        source_root / "scripts/select_compose_release_services.py",
+        root / "scripts/select_compose_release_services.py",
+    )
+    (root / "backend/scripts/gen_tool_contract_lock.py").write_text(
+        "raise SystemExit(0)\n", encoding="utf-8",
+    )
+    (root / "backend/scripts/verify_migration_state.py").write_text(
+        "raise SystemExit(0)\n", encoding="utf-8",
+    )
+    (root / "backend/scripts/verify_release_gate.py").write_text(
+        "import os\n"
+        "with open(os.environ['DOCKER_CALLS'], 'a', encoding='utf-8') as stream:\n"
+        "    stream.write('gate\\n')\n"
+        "raise SystemExit(int(os.getenv('FAKE_GATE_EXIT_CODE', '0')))\n",
+        encoding="utf-8",
+    )
+
+    git = _git_executable()
+    subprocess.run([git, "-C", str(root), "add", "."], check=True)
+    subprocess.run(
+        [git, "-C", str(root), "commit", "--quiet", "--amend", "--no-edit"],
+        check=True,
+    )
+    full_sha = subprocess.check_output(
+        [git, "-C", str(root), "rev-parse", "HEAD"], text=True,
+    ).strip()
+    env["FAKE_SHORT_SHA"] = full_sha[:8]
+
+    fake_bin = tmp_path / "fake-bin"
+    docker_script = """#!/usr/bin/env bash
+printf 'docker %s\\n' "$*" >> "$DOCKER_CALLS"
+if [[ "$1" == "inspect" ]]; then
+  printf '%s\\n' "$FAKE_HEALTH_STATUS"
+  exit 0
+fi
+[[ "$1" == "compose" ]] || exit 0
+shift
+if [[ "${1:-}" == "--profile" ]]; then shift 2; fi
+case "${1:-}" in
+  up)
+    [[ "${FAKE_FAIL_UP:-0}" != "1" ]]
+    ;;
+  config)
+    printf '%s\\n' apisix app rag-service mcp-service mcp-knowledge mcp-data mcp-results db-migrate
+    ;;
+  ps)
+    if [[ "${2:-}" == "-q" ]]; then
+      [[ "${3:-}" != "${MISSING_SERVICE:-}" ]] || exit 0
+      case "${3:-}" in
+        mcp-service) echo legacy-mcp-container ;;
+        mcp-knowledge) echo knowledge-mcp-container ;;
+        mcp-data) echo data-mcp-container ;;
+        mcp-results) echo results-mcp-container ;;
+      esac
+    fi
+    ;;
+esac
+"""
+    (fake_bin / "docker").write_text(docker_script, encoding="utf-8")
+    (fake_bin / "curl").write_text(
+        "#!/usr/bin/env bash\nprintf 200\n", encoding="utf-8",
+    )
+    if os.name != "nt":
+        (fake_bin / "docker").chmod(0o755)
+        (fake_bin / "curl").chmod(0o755)
+
+    bash_env = tmp_path / "bash-env"
+    bash_env.write_text("sleep() { :; }\n", encoding="utf-8")
+
+    env["DOCKER_CALLS"] = _bash_path(str(tmp_path / "docker-calls.log"))
+    env["FAKE_HEALTH_STATUS"] = health_status
+    env["FAKE_FAIL_UP"] = "1" if fail_up else "0"
+    env["MISSING_SERVICE"] = missing_service
+    env["FAKE_GATE_EXIT_CODE"] = str(gate_exit_code)
+    env["BASH_ENV"] = _bash_path(str(bash_env))
+    env["COMPOSE_PROFILES"] = "mcp-domains"
+    env["RELEASE_PASSWORD"] = "release-test-password"
+    return root, full_sha, bash, env
+
+
+def test_release_script_keeps_old_mcp_when_new_domain_is_unhealthy(tmp_path: Path):
+    root, full_sha, bash, env = _prepare_release_behavior_repo(
+        tmp_path, health_status="unhealthy",
+    )
+
+    result = _run_release(root, bash, env, full_sha[:7])
+    calls = Path(tmp_path / "docker-calls.log").read_text(encoding="utf-8")
+
+    assert result.returncode != 0
+    assert "目标 MCP 服务不健康，保留旧拓扑" in result.stdout
+    assert "docker compose up -d --no-build" in calls
+    assert "docker inspect --format {{.State.Health.Status}} knowledge-mcp-container" in calls
+    assert "docker compose up -d --no-build apisix" not in calls
+    assert "docker compose --profile mcp-domains stop mcp-service" not in calls
+
+
+def test_release_script_keeps_old_mcp_when_new_topology_start_fails(tmp_path: Path):
+    root, full_sha, bash, env = _prepare_release_behavior_repo(
+        tmp_path, health_status="healthy", fail_up=True,
+    )
+
+    result = _run_release(root, bash, env, full_sha[:7])
+    calls = Path(tmp_path / "docker-calls.log").read_text(encoding="utf-8")
+
+    assert result.returncode != 0
+    assert "docker compose up -d --no-build" in calls
+    assert "docker compose --profile mcp-domains stop mcp-service" not in calls
+
+
+def test_release_script_keeps_old_mcp_when_target_container_is_missing(tmp_path: Path):
+    root, full_sha, bash, env = _prepare_release_behavior_repo(
+        tmp_path, health_status="healthy", missing_service="mcp-data",
+    )
+
+    result = _run_release(root, bash, env, full_sha[:7])
+    calls = Path(tmp_path / "docker-calls.log").read_text(encoding="utf-8")
+
+    assert result.returncode != 0
+    assert "目标 MCP 服务没有运行容器：mcp-data" in result.stdout
+    assert "docker compose --profile mcp-domains stop mcp-service" not in calls
+
+
+def test_release_script_keeps_old_mcp_when_target_health_times_out(tmp_path: Path):
+    root, full_sha, bash, env = _prepare_release_behavior_repo(
+        tmp_path, health_status="starting",
+    )
+
+    result = _run_release(root, bash, env, full_sha[:7])
+    calls = Path(tmp_path / "docker-calls.log").read_text(encoding="utf-8")
+
+    assert result.returncode != 0
+    assert "等待目标 MCP 服务健康超时，保留旧拓扑：mcp-knowledge" in result.stdout
+    assert "docker compose --profile mcp-domains stop mcp-service" not in calls
+
+
+def test_release_script_stops_old_mcp_only_after_domains_are_healthy(tmp_path: Path):
+    root, full_sha, bash, env = _prepare_release_behavior_repo(
+        tmp_path, health_status="healthy",
+    )
+
+    result = _run_release(root, bash, env, full_sha[:7])
+    calls = Path(tmp_path / "docker-calls.log").read_text(encoding="utf-8")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    up_index = calls.index("docker compose up -d --no-build")
+    stop_index = calls.index("docker compose --profile mcp-domains stop mcp-service")
+    assert up_index < stop_index
+    assert calls.index("docker inspect --format {{.State.Health.Status}} knowledge-mcp-container") < stop_index
+    assert calls.index("docker inspect --format {{.State.Health.Status}} data-mcp-container") < stop_index
+    assert calls.index("docker inspect --format {{.State.Health.Status}} results-mcp-container") < stop_index
+    apisix_index = calls.index("docker compose up -d --no-build apisix")
+    assert calls.index("docker inspect --format {{.State.Health.Status}} knowledge-mcp-container") < apisix_index
+    assert calls.index("docker inspect --format {{.State.Health.Status}} data-mcp-container") < apisix_index
+    assert calls.index("docker inspect --format {{.State.Health.Status}} results-mcp-container") < apisix_index
+    assert calls.index("gate") < stop_index
+
+
+def test_release_script_keeps_old_mcp_when_release_gate_fails(tmp_path: Path):
+    root, full_sha, bash, env = _prepare_release_behavior_repo(
+        tmp_path, health_status="healthy", gate_exit_code=13,
+    )
+
+    result = _run_release(root, bash, env, full_sha[:7])
+    calls = Path(tmp_path / "docker-calls.log").read_text(encoding="utf-8")
+
+    assert result.returncode == 13
+    assert "旧 MCP 服务保持运行，供人工回滚使用" in result.stdout
+    assert "gate" in calls
+    assert "docker compose --profile mcp-domains stop mcp-service" not in calls

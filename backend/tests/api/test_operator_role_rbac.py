@@ -127,6 +127,22 @@ def test_approve_reason_passthrough(monkeypatch):
     assert res.json()["request"]["reason"] == "SQL 已核对"
 
 
+@pytest.mark.parametrize("action", ["approve", "reject"])
+def test_approval_decision_returns_503_when_store_unavailable(monkeypatch, action):
+    client = _approvals_client(monkeypatch, "admin")
+
+    def unavailable(*args, **kwargs):
+        raise approvals_mod.ApprovalStorageUnavailableError(
+            "持久审批存储不可用，高风险操作已拒绝"
+        )
+
+    monkeypatch.setattr(approvals_mod, "decide_request", unavailable)
+    response = client.post(f"/approvals/req-1/{action}", json={"reason": "检查"})
+
+    assert response.status_code == 503
+    assert "持久审批存储不可用" in response.json()["detail"]
+
+
 def test_approval_list_requires_admin_and_scopes_tenant(monkeypatch):
     viewer = _approvals_client(monkeypatch, "viewer")
     assert viewer.get("/approvals").status_code == 403

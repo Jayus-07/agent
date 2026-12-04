@@ -6,19 +6,19 @@ import time
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Request
-from psycopg2.extras import Json as PgJson, RealDictCursor
+from fastapi import Request
+from psycopg2.extras import Json as PgJson
+from psycopg2.extras import RealDictCursor
 
 from backend.app.api.deps import require_admin_user, run_governance_mutation
 from backend.app.api.routes.admin_mcp_subroutes.common import (
     _CONNECTION_SELECT,
     _actor_of,
+    _admin_connection_headers,
     _audit,
     _bad_request,
     _classify_mcp_error,
     _conflict,
-    _conn_headers,
-    _connection_secret,
     _connection_view,
     _db,
     _embedded_credential_reason,
@@ -34,6 +34,8 @@ from backend.app.api.routes.admin_mcp_subroutes.common import (
     _refresh_runtime,
     _tenant_of,
     _upsert_credential,
+    _validate_connection_auth_config,
+    _validate_connection_auth_transport,
     _validate_connection_url,
     _validate_egress_allowlist,
 )
@@ -55,9 +57,8 @@ from backend.app.api.routes.admin_mcp_subroutes.models import (
     HttpToolRegisterRequest,
     _MutationConflict,
 )
-from backend.infra.mcp_client import list_tools as mcp_list_tools
-
 from backend.app.api.routes.admin_mcp_subroutes.routes import router
+from backend.infra.mcp_client import list_tools as mcp_list_tools
 
 
 @router.get("/connections")
@@ -80,8 +81,18 @@ async def create_connection(request: Request, body: ConnectionCreate):
     tenant = _tenant_of(operator, request)
     actor = _actor_of(operator)
     try:
+        auth_config = _validate_connection_auth_config(
+            body.auth_type, body.auth_config,
+            network_scope=body.network_scope,
+        )
+        if body.auth_type == "oauth_on_behalf_of" and not body.secret:
+            return _bad_request("OBO 连接必须配置 OAuth 客户端密钥")
+    except ValueError as exc:
+        return _bad_request(str(exc))
+    try:
         _validate_connection_url(body.base_url, body.network_scope)
         _validate_egress_allowlist(body.base_url)
+        _validate_connection_auth_transport(body.base_url, body.auth_type)
     except ValueError as exc:
         return _bad_request(str(exc))
     cred_reason = _embedded_credential_reason(body.base_url)
@@ -103,17 +114,18 @@ async def create_connection(request: Request, body: ConnectionCreate):
         execute_fn(
             """
             INSERT INTO ai.mcp_connections
-                (id, name, base_url, transport, auth_type, network_scope,
+                (id, name, base_url, transport, auth_type, auth_config, network_scope,
                  enabled, status, tenant_id, created_by, updated_by)
-            VALUES (%(id)s, %(name)s, %(url)s, %(transport)s, %(auth)s,
+            VALUES (%(id)s, %(name)s, %(url)s, %(transport)s, %(auth)s, %(auth_config)s,
                     %(scope)s, %(enabled)s, 'never_connected',
                     %(tenant)s, %(actor)s, %(actor)s)
             """,
             {"id": conn_id, "name": body.name, "url": body.base_url,
              "transport": body.transport, "auth": body.auth_type,
+             "auth_config": PgJson(auth_config),
              "scope": body.network_scope,
              "enabled": body.enabled, "tenant": tenant, "actor": actor})
-        if body.auth_type == "static_bearer" and body.secret:
+        if body.auth_type in {"static_bearer", "oauth_on_behalf_of"} and body.secret:
             _upsert_credential(conn_id, body.secret, actor)
         audit_fn("mcp_connection_create", {
             "connection_id": conn_id, "name": body.name,
@@ -159,6 +171,25 @@ async def update_connection(request: Request, conn_id: str,
 
     next_url = body.base_url or row["base_url"]
     next_scope = body.network_scope or row["network_scope"]
+    next_auth_type = body.auth_type or row["auth_type"]
+    next_auth_config_raw = (
+        body.auth_config if body.auth_config is not None
+        else (row.get("auth_config") or {})
+    )
+    try:
+        next_auth_config = _validate_connection_auth_config(
+            next_auth_type, next_auth_config_raw, network_scope=next_scope,
+        )
+        if next_auth_type == "oauth_on_behalf_of":
+            if row["auth_type"] != "oauth_on_behalf_of" and not body.secret:
+                return _bad_request("切换到 OBO 时必须提交 OAuth 客户端密钥")
+            has_secret = bool(body.secret) or bool(row.get("secret_fingerprint"))
+            if body.secret == "":
+                has_secret = False
+            if not has_secret:
+                return _bad_request("OBO 连接必须保留 OAuth 客户端密钥")
+    except ValueError as exc:
+        return _bad_request(str(exc))
     if body.base_url is not None:
         cred_reason = _embedded_credential_reason(body.base_url)
         if cred_reason:
@@ -168,6 +199,18 @@ async def update_connection(request: Request, conn_id: str,
             _validate_connection_url(next_url, next_scope)
             if body.base_url is not None:
                 _validate_egress_allowlist(next_url)
+        except ValueError as exc:
+            return _bad_request(str(exc))
+    if (
+        body.base_url is not None
+        or body.network_scope is not None
+        or body.auth_type is not None
+        or body.auth_config is not None
+        or body.secret is not None
+        or body.enabled is True
+    ):
+        try:
+            _validate_connection_auth_transport(next_url, next_auth_type)
         except ValueError as exc:
             return _bad_request(str(exc))
 
@@ -183,12 +226,14 @@ async def update_connection(request: Request, conn_id: str,
             """
             UPDATE ai.mcp_connections
             SET name = %(name)s, base_url = %(url)s, auth_type = %(auth)s,
+                auth_config = %(auth_config)s,
                 network_scope = %(scope)s, enabled = %(enabled)s,
                 status = %(status)s, updated_by = %(actor)s, updated_at = now()
             WHERE id = %(cid)s
             """,
             {"name": body.name or row["name"], "url": next_url,
-             "auth": body.auth_type or row["auth_type"], "scope": next_scope,
+             "auth": next_auth_type, "auth_config": PgJson(next_auth_config),
+             "scope": next_scope,
              "enabled": enabled, "status": status,
              "actor": actor, "cid": conn_id})
         if body.secret is not None:
@@ -280,21 +325,27 @@ async def test_connection(request: Request, conn_id: str):
         return _not_found("连接不存在")
     try:
         _validate_connection_url(row["base_url"], row["network_scope"])
+        _validate_connection_auth_transport(
+            row["base_url"], row.get("auth_type", "none"),
+        )
     except ValueError as exc:
         return _bad_request(str(exc))
 
-    secret = ""
-    if row["auth_type"] == "static_bearer" and row.get("secret_fingerprint"):
-        secret = await asyncio.to_thread(_connection_secret, conn_id)
-        if not secret:
-            return _bad_request("凭据解密失败，请重新配置", code="SECRET_ERROR")
-    headers = _conn_headers(row["auth_type"], secret)
+    try:
+        headers = await asyncio.to_thread(
+            _admin_connection_headers, request, row, connection_id=conn_id,
+            user_id=actor, tenant_id=tenant,
+        )
+    except ValueError as exc:
+        return _bad_request(str(exc), code="AUTH_ERROR")
     started = time.perf_counter()
 
     if row.get("transport") == "http_api":
         probe_fn = current_probe_http_api(_probe_http_api)
         elapsed_ms, ok, error = await asyncio.to_thread(
-            probe_fn, row["base_url"], headers)
+            probe_fn, row["base_url"], headers,
+            allow_private=row.get("network_scope") == "private",
+        )
         if ok:
             await asyncio.to_thread(_record_probe_result, conn_id, tenant,
                                     True, "", elapsed_ms, "manual")
@@ -317,7 +368,9 @@ async def test_connection(request: Request, conn_id: str):
 
     try:
         tools = await asyncio.to_thread(
-            mcp_list_tools, row["base_url"], timeout=15.0, headers=headers)
+            mcp_list_tools, row["base_url"], timeout=15.0, headers=headers,
+            allow_private=row.get("network_scope") == "private",
+        )
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         await asyncio.to_thread(_record_probe_result, conn_id, tenant,
                                 True, "", elapsed_ms, "manual")
@@ -528,22 +581,29 @@ async def discover_tools(request: Request, conn_id: str):
         return _not_found("连接不存在")
     try:
         _validate_connection_url(row["base_url"], row["network_scope"])
+        _validate_connection_auth_transport(
+            row["base_url"], row.get("auth_type", "none"),
+        )
     except ValueError as exc:
         return _bad_request(str(exc))
 
-    secret = ""
-    if row["auth_type"] == "static_bearer" and row.get("secret_fingerprint"):
-        secret = await asyncio.to_thread(_connection_secret, conn_id)
-        if not secret:
-            return _bad_request("凭据解密失败，请重新配置", code="SECRET_ERROR")
-    headers = _conn_headers(row["auth_type"], secret)
+    try:
+        headers = await asyncio.to_thread(
+            _admin_connection_headers, request, row, connection_id=conn_id,
+            user_id=actor, tenant_id=tenant,
+        )
+    except ValueError as exc:
+        return _bad_request(str(exc), code="AUTH_ERROR")
 
     def _discover() -> dict[str, Any]:
         audit_fn = current_audit(_audit)
         started = time.perf_counter()
         try:
             upstream = mcp_list_tools(row["base_url"], timeout=20.0,
-                                      headers=headers)
+                                      headers=headers,
+                                      allow_private=(
+                                          row.get("network_scope") == "private"
+                                      ))
         except Exception as exc:  # noqa: BLE001 — 上游失败必须显式返回
             _mark_connection_status(conn_id, "error", str(exc))
             audit_fn("mcp_connection_discover", {
@@ -620,7 +680,7 @@ async def discover_tools(request: Request, conn_id: str):
                              "schema": PgJson(input_schema),
                              "oschema": PgJson(output_schema)
                              if output_schema is not None else None,
-                             "desc": description})
+                             "desc": description[:spec_lib.MAX_DESCRIPTION_CHARS]})
                         result["new"].append(
                             {"tool": name, "capability": f"mcp.{slug}"})
                         continue
@@ -644,7 +704,7 @@ async def discover_tools(request: Request, conn_id: str):
                          "digest": digest, "schema": PgJson(input_schema),
                          "oschema": PgJson(output_schema)
                          if output_schema is not None else None,
-                         "desc": description})
+                         "desc": description[:spec_lib.MAX_DESCRIPTION_CHARS]})
                     if prev["status"] == "approved":
                         # 上游内容变化：待重审（approved_hash 失配即运行时失效）
                         cur.execute(

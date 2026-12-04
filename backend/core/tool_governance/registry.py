@@ -66,6 +66,7 @@ def _parse_spec(item: dict[str, Any]) -> ToolSpec:
     rate_limit = raw.get("rate_limit") or {}
     breaker = raw.get("circuit_breaker") or {}
     idem = raw.get("idempotency") or {}
+    idempotency_required_always = bool(idem.get("required", False))
     output = raw.get("output_schema") or {
         "nullable": True,
         "type": ["object", "array", "string", "number", "boolean", "null"],
@@ -117,7 +118,12 @@ def _parse_spec(item: dict[str, Any]) -> ToolSpec:
         circuit_breaker_enabled=bool(breaker.get("enabled", True)),
         circuit_failure_threshold=int(breaker.get("failure_threshold", 5)),
         circuit_cooldown_seconds=float(breaker.get("cooldown_seconds", 30)),
-        idempotency_required=bool(idem.get("required", False)),
+        idempotency_required=(
+            idempotency_required_always
+            or operation != "read"
+            or any(value.value != "read" for value in operation_by.values())
+        ),
+        idempotency_required_always=idempotency_required_always,
         audit_policy=dict(raw.get("audit") or {}),
         auto_params=tuple(
             name for name, value in params.items()

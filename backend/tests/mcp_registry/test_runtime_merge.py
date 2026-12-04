@@ -17,8 +17,14 @@ from backend.infra.mcp_registry import specs as spec_lib
 from backend.infra.mcp_registry import store as mcp_store
 
 
-def _make_snapshot(tool_capabilities: dict[str, dict], grants=()):
+def _make_snapshot(
+    tool_capabilities: dict[str, dict], grants=(), input_schema=None,
+):
     """构造注入用快照：tool_capabilities = {capability: governance}。"""
+    schema = input_schema or {
+        "type": "object",
+        "properties": {"q": {"type": "string"}},
+    }
     tools = {}
     decls = {}
     for capability, governance in tool_capabilities.items():
@@ -29,15 +35,10 @@ def _make_snapshot(tool_capabilities: dict[str, dict], grants=()):
             upstream_tool_name=capability.split("__", 1)[-1],
             tenant_id="tenant_a",
             spec=spec_lib.derive_tool_spec(
-                capability, "测试工具",
-                {"type": "object",
-                 "properties": {"q": {"type": "string"}}},
-                governance),
+                capability, "测试工具", schema, governance),
             network_scope="private",
             content_digest=mcp_store.derived_content_digest(
-                "测试工具",
-                {"type": "object", "properties": {"q": {"type": "string"}}},
-                governance, ["示例一", "示例二"]),
+                "测试工具", schema, governance, ["示例一", "示例二"]),
         )
         tools[capability] = runtime
         decls[capability] = spec_lib.derive_capability_decl(
@@ -58,12 +59,21 @@ def _make_snapshot(tool_capabilities: dict[str, dict], grants=()):
 @pytest.fixture(autouse=True)
 def _reset_store():
     mcp_store.reset_for_tests()
+    from backend.core import request_context
     from backend.orchestration.capability_registry import tool_registry
 
     tool_registry.invalidate_cache()
+    request_context.set_product_context("internal", "internal_call")
+    request_context.set_tool_user_id("")
+    request_context.set_tool_tenant_id("")
+    request_context.set_tool_idempotency_key("")
     yield
     mcp_store.reset_for_tests()
     tool_registry.invalidate_cache()
+    request_context.set_product_context("internal", "internal_call")
+    request_context.set_tool_user_id("")
+    request_context.set_tool_tenant_id("")
+    request_context.set_tool_idempotency_key("")
 
 
 CAP = "mcp.e2esrv__echo"
@@ -172,8 +182,7 @@ class TestGovernanceMerge:
 
 class TestManifestMerge:
     def test_effective_manifest_contains_dynamic_capability(self):
-        from backend.orchestration.router.manifest import (
-            effective_manifest, load_manifest)
+        from backend.orchestration.router.manifest import effective_manifest, load_manifest
 
         mcp_store.inject_snapshot_for_tests(_snapshot_with_tool())
         base = load_manifest()
@@ -191,8 +200,7 @@ class TestManifestMerge:
         assert CAP in candidates
 
     def test_no_dynamic_tools_equals_static(self):
-        from backend.orchestration.router.manifest import (
-            effective_manifest, load_manifest)
+        from backend.orchestration.router.manifest import effective_manifest, load_manifest
 
         merged = effective_manifest()
         assert [c.name for c in merged.capabilities] == [
@@ -202,8 +210,7 @@ class TestManifestMerge:
 class TestNodeMapping:
     def test_dynamic_capability_maps_to_mcp_node(self):
         import backend.skills.mcp_dynamic  # noqa: F401 — 触发节点注册
-        from backend.orchestration.capability_registry import (
-            MCP_DYNAMIC_NODE, tool_registry)
+        from backend.orchestration.capability_registry import MCP_DYNAMIC_NODE, tool_registry
 
         assert tool_registry.get_node(CAP) == MCP_DYNAMIC_NODE
 
@@ -227,8 +234,8 @@ class TestPolicyDerivation:
         assert is_registered(CAP) is True
 
     def test_write_dynamic_policy_zero_retry(self):
-        from backend.core.tool_runtime.policy import get_policy
         from backend.core.tool_runtime.models import OperationType
+        from backend.core.tool_runtime.policy import get_policy
 
         mcp_store.inject_snapshot_for_tests(_make_snapshot(
             {CAP: {"operation": "update", "risk_level": "R1",
@@ -416,12 +423,18 @@ class TestWriteStrongConsistencyAtInvoke:
         import backend.tools.url_guard as url_guard
 
         monkeypatch.setattr(skill_mod, "call_tool", lambda *a, **k: {"ok": True})
-        # invoke 内部延迟 from ... import assert_url_allowed → patch 源模块
-        monkeypatch.setattr(url_guard, "assert_url_allowed", lambda *a, **k: None)
+        # invoke 内部延迟导入 URL 校验器；替身返回固定测试地址。
+        monkeypatch.setattr(
+            url_guard, "assert_url_allowed_and_resolve",
+            lambda url, **_kwargs: (url, ("127.0.0.1",)),
+        )
 
     def test_write_tool_rejected_when_source_of_truth_denies(self, monkeypatch):
         from backend.core.request_context import (
-            set_product_context, set_tool_tenant_id)
+            set_product_context,
+            set_tool_idempotency_key,
+            set_tool_tenant_id,
+        )
         from backend.infra.mcp_client import McpClientError
 
         mcp_store.inject_snapshot_for_tests(_make_snapshot(
@@ -436,13 +449,169 @@ class TestWriteStrongConsistencyAtInvoke:
             mcp_store, "verify_write_authorization", fake_verify)
         set_product_context("agent", "test")
         set_tool_tenant_id("tenant_a")
-        with pytest.raises(McpClientError, match="写操作被拒绝"):
-            self._adapter(CAP).invoke({"q": "x"})
+        set_tool_idempotency_key("trusted-denied-write-key")
+        try:
+            with pytest.raises(McpClientError, match="写操作被拒绝"):
+                self._adapter(CAP).invoke({"q": "x"})
+        finally:
+            set_product_context("internal", "internal_call")
+            set_tool_tenant_id("")
+            set_tool_idempotency_key("")
         assert calls == [(CAP, "agent", "tenant_a")]
 
-    def test_read_tool_skips_strong_check(self, monkeypatch):
+    def test_action_mapped_write_uses_strong_authorization(self, monkeypatch):
         from backend.core.request_context import (
-            set_product_context, set_tool_tenant_id)
+            set_product_context,
+            set_tool_idempotency_key,
+            set_tool_tenant_id,
+        )
+        from backend.infra.mcp_client import McpClientError
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "delete"]},
+                "q": {"type": "string"},
+            },
+            "required": ["action"],
+        }
+        mcp_store.inject_snapshot_for_tests(_make_snapshot(
+            {CAP: {
+                "operation": "read",
+                "operation_by": {"list": "read", "delete": "delete"},
+                "risk_level": "R1",
+            }},
+            input_schema=schema,
+        ))
+        calls = []
+
+        def deny(capability, product_id, tenant_id):
+            calls.append((capability, product_id, tenant_id))
+            return False, "撤权"
+
+        monkeypatch.setattr(mcp_store, "verify_write_authorization", deny)
+        set_product_context("agent", "test")
+        set_tool_tenant_id("tenant_a")
+        set_tool_idempotency_key("trusted-action-denial-key")
+        try:
+            with pytest.raises(McpClientError, match="写操作被拒绝"):
+                self._adapter(CAP).invoke({"action": "delete", "q": "x"})
+        finally:
+            set_product_context("internal", "internal_call")
+            set_tool_tenant_id("")
+            set_tool_idempotency_key("")
+        assert calls == [(CAP, "agent", "tenant_a")]
+
+    def test_action_mapped_write_forces_zero_retries_in_runtime(self, monkeypatch):
+        import backend.skills.mcp_dynamic.skill as skill_mod
+        import backend.tools.url_guard as url_guard
+        from backend.core.request_context import (
+            set_product_context,
+            set_tool_idempotency_key,
+            set_tool_tenant_id,
+            set_tool_user_id,
+        )
+        from backend.core.tool_runtime.policy import ToolPolicy
+        from backend.infra.mcp_client import McpClientError
+        from backend.security import tool_approval
+        from backend.security.tool_approval import _MemoryApprovalStore
+        from backend.shared import idempotency
+        from backend.shared.idempotency import (
+            IdempotencyExecutor,
+            IdempotencyKey,
+            MemoryIdempotencyStore,
+        )
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "delete"]},
+                "q": {"type": "string"},
+            },
+            "required": ["action"],
+        }
+        mcp_store.inject_snapshot_for_tests(_make_snapshot(
+            {CAP: {
+                "operation": "read",
+                "operation_by": {"list": "read", "delete": "delete"},
+                "risk_level": "R1",
+                "risk_by": {"delete": "R2"},
+                "confirmation_by": {"delete": "user_confirmation"},
+            }},
+            input_schema=schema,
+        ))
+        monkeypatch.setattr(
+            url_guard, "assert_url_allowed_and_resolve",
+            lambda url, **_kwargs: (url, ("127.0.0.1",)),
+        )
+        provider_calls = []
+
+        def fail_once(*args, **kwargs):
+            provider_calls.append((args, kwargs))
+            raise McpClientError("上游暂时不可用")
+
+        monkeypatch.setattr(skill_mod, "call_tool", fail_once)
+        executor = IdempotencyExecutor(MemoryIdempotencyStore())
+
+        def run_with_shared_ledger(operation, payload, fn, **identity):
+            key = IdempotencyKey(
+                tenant_id=identity["tenant_id"],
+                actor_id=identity["actor_id"],
+                operation=operation,
+                client_key=identity["client_key"],
+            )
+            return executor.execute(key, payload, fn)
+
+        monkeypatch.setattr(
+            idempotency, "run_idempotent_side_effect", run_with_shared_ledger)
+        monkeypatch.setattr(tool_approval, "TOOL_APPROVAL_MODE", "required")
+        monkeypatch.setattr(tool_approval, "_store", _MemoryApprovalStore())
+        monkeypatch.setattr(tool_approval, "_store_degraded", False)
+        set_product_context("internal", "test")
+        set_tool_tenant_id("tenant_a")
+        set_tool_user_id("u1")
+        set_tool_idempotency_key("trusted-action-key")
+        try:
+            request = ToolCallRequest(
+                capability=CAP,
+                arguments={"action": "delete", "q": "x"},
+                user_id="u1",
+                tenant_id="tenant_a",
+                idempotency_key="trusted-action-key",
+            )
+            prepared = governance_runtime.prepare(request)
+            assert prepared.code == "confirmation_required"
+            assert prepared.preview is not None
+            assert tool_approval.confirm_user_request(
+                prepared.preview.confirmation_id,
+                user_id="u1",
+                tenant_id="tenant_a",
+            ) is not None
+            result = governance_runtime.execute_sync(
+                ToolCallRequest(
+                    capability=CAP,
+                    arguments={"action": "delete", "q": "x"},
+                    user_id="u1",
+                    tenant_id="tenant_a",
+                    idempotency_key="trusted-action-key",
+                    confirmation_id=prepared.preview.confirmation_id,
+                ),
+                lambda: self._adapter(CAP).invoke(
+                    {"action": "delete", "q": "x"}),
+                normalize_output=False,
+                policy=ToolPolicy(retries=4),
+            )
+        finally:
+            set_tool_user_id("")
+            set_tool_tenant_id("")
+            set_tool_idempotency_key("")
+
+        assert result.ok is False
+        assert result.retry_count == 0
+        assert len(provider_calls) == 1
+
+    def test_read_tool_skips_strong_check(self, monkeypatch):
+        from backend.core.request_context import set_product_context, set_tool_tenant_id
 
         mcp_store.inject_snapshot_for_tests(_snapshot_with_tool())
         self._stub_outbound(monkeypatch)
@@ -457,9 +626,54 @@ class TestWriteStrongConsistencyAtInvoke:
         result = self._adapter(CAP).invoke({"q": "x"})
         assert result == {"ok": True}
 
+    def test_deployment_without_egress_allowlist_fails_closed(self, monkeypatch):
+        from backend.infra.mcp_client import McpClientError
+
+        monkeypatch.setenv("ENVIRONMENT", "staging")
+        monkeypatch.delenv("MCP_EGRESS_ALLOWLIST", raising=False)
+        mcp_store.inject_snapshot_for_tests(_snapshot_with_tool())
+        with pytest.raises(McpClientError, match="企业白名单"):
+            self._adapter(CAP).invoke({"q": "x"})
+
+    def test_runtime_rechecks_allowlist_and_dns_policy(self, monkeypatch):
+        import backend.skills.mcp_dynamic.skill as skill_mod
+        import backend.tools.url_guard as url_guard
+
+        monkeypatch.setenv("ENVIRONMENT", "staging")
+        monkeypatch.setenv("MCP_EGRESS_ALLOWLIST", "127.0.0.1")
+        mcp_store.inject_snapshot_for_tests(_snapshot_with_tool())
+        url_checks = []
+        calls = []
+
+        def fake_url_check(url, **kwargs):
+            url_checks.append((url, kwargs))
+            return url, ("127.0.0.1",)
+
+        def fake_call(*args, **kwargs):
+            calls.append((args, kwargs))
+            return {"ok": True}
+
+        monkeypatch.setattr(
+            url_guard, "assert_url_allowed_and_resolve", fake_url_check,
+        )
+        monkeypatch.setattr(skill_mod, "call_tool", fake_call)
+        assert self._adapter(CAP).invoke({"q": "x"}) == {"ok": True}
+        assert len(calls) == 1
+        assert calls[0][1]["pinned_addresses"] == ("127.0.0.1",)
+        assert calls[0][1]["allow_private"] is True
+        assert url_checks == [(
+            "http://127.0.0.1:1/mcp",
+            {"allow_private": True, "allow_trusted_hosts": False},
+        )]
+
     def test_internal_product_write_skips_grant_verify(self, monkeypatch):
         from backend.core.request_context import (
-            set_product_context, set_tool_tenant_id)
+            set_product_context,
+            set_tool_idempotency_key,
+            set_tool_tenant_id,
+            set_tool_user_id,
+        )
+        from backend.shared import idempotency
 
         mcp_store.inject_snapshot_for_tests(_make_snapshot(
             {CAP: {"operation": "update", "risk_level": "R1"}}))
@@ -470,6 +684,203 @@ class TestWriteStrongConsistencyAtInvoke:
 
         monkeypatch.setattr(
             mcp_store, "verify_write_authorization", fail_verify)
+        monkeypatch.setattr(
+            idempotency, "run_idempotent_side_effect",
+            lambda operation, payload, fn, **kwargs: fn(),
+        )
         set_product_context("internal", "test")
         set_tool_tenant_id("tenant_a")
-        assert self._adapter(CAP).invoke({"q": "x"}) == {"ok": True}
+        set_tool_user_id("u1")
+        set_tool_idempotency_key("trusted-key-001")
+        try:
+            assert self._adapter(CAP).invoke({"q": "x"}) == {"ok": True}
+        finally:
+            set_tool_user_id("")
+            set_tool_tenant_id("")
+            set_tool_idempotency_key("")
+
+    def test_write_replays_from_shared_durable_idempotency_contract(
+        self, monkeypatch,
+    ):
+        import backend.skills.mcp_dynamic.skill as skill_mod
+        import backend.tools.url_guard as url_guard
+        from backend.core.request_context import (
+            set_product_context,
+            set_tool_idempotency_key,
+            set_tool_tenant_id,
+            set_tool_user_id,
+        )
+        from backend.shared import idempotency
+        from backend.shared.idempotency import (
+            IdempotencyExecutor,
+            IdempotencyKey,
+            MemoryIdempotencyStore,
+        )
+
+        monkeypatch.setenv("ENVIRONMENT", "test")
+        mcp_store.inject_snapshot_for_tests(_make_snapshot(
+            {CAP: {"operation": "update", "risk_level": "R1"}}))
+        monkeypatch.setattr(
+            url_guard, "assert_url_allowed_and_resolve",
+            lambda url, **_kwargs: (url, ("127.0.0.1",)),
+        )
+        provider_calls = []
+
+        def fake_call(*args, **kwargs):
+            provider_calls.append((args, kwargs))
+            return {"ok": True}
+
+        monkeypatch.setattr(skill_mod, "call_tool", fake_call)
+        ledger = MemoryIdempotencyStore()
+        executor = IdempotencyExecutor(ledger)
+
+        def run_with_shared_ledger(operation, payload, fn, **identity):
+            key = IdempotencyKey(
+                tenant_id=identity["tenant_id"],
+                actor_id=identity["actor_id"],
+                operation=operation,
+                client_key=identity["client_key"],
+            )
+            return executor.execute(key, payload, fn)
+
+        monkeypatch.setattr(
+            idempotency, "run_idempotent_side_effect", run_with_shared_ledger)
+        set_product_context("internal", "test")
+        set_tool_tenant_id("tenant_a")
+        set_tool_user_id("u1")
+        set_tool_idempotency_key("trusted-write-key")
+        try:
+            first = self._adapter(CAP).invoke({"q": "x"})
+            replay = self._adapter(CAP).invoke({"q": "x"})
+        finally:
+            set_tool_user_id("")
+            set_tool_tenant_id("")
+            set_tool_idempotency_key("")
+
+        assert first == replay == {"ok": True}
+        assert len(provider_calls) == 1
+        assert provider_calls[0][1]["side_effect"] is True
+        from backend.skills.mcp_dynamic.skill import (
+            derive_dynamic_call_idempotency_key,
+        )
+
+        expected_key = derive_dynamic_call_idempotency_key(
+            "trusted-write-key", CAP, "update", {"q": "x"},
+        )
+        assert provider_calls[0][1]["idempotency_key"] == expected_key
+
+    def test_unknown_write_result_blocks_same_key_reexecution(self, monkeypatch):
+        import backend.skills.mcp_dynamic.skill as skill_mod
+        import backend.tools.url_guard as url_guard
+        from backend.core.request_context import (
+            set_product_context,
+            set_tool_idempotency_key,
+            set_tool_tenant_id,
+            set_tool_user_id,
+        )
+        from backend.infra.mcp_client import McpClientOutcomeUnknownError
+        from backend.shared import idempotency
+        from backend.shared.idempotency import (
+            IdempotencyExecutor,
+            IdempotencyKey,
+            IdempotencyUnavailable,
+            MemoryIdempotencyStore,
+            SideEffectOutcomeUnknown,
+        )
+
+        monkeypatch.setenv("ENVIRONMENT", "test")
+        mcp_store.inject_snapshot_for_tests(_make_snapshot(
+            {CAP: {"operation": "update", "risk_level": "R1"}}))
+        monkeypatch.setattr(
+            url_guard, "assert_url_allowed_and_resolve",
+            lambda url, **_kwargs: (url, ("127.0.0.1",)),
+        )
+        provider_calls = []
+
+        def unknown(*args, **kwargs):
+            provider_calls.append((args, kwargs))
+            raise McpClientOutcomeUnknownError("上游结果未知")
+
+        monkeypatch.setattr(skill_mod, "call_tool", unknown)
+        executor = IdempotencyExecutor(MemoryIdempotencyStore())
+
+        def run_with_shared_ledger(operation, payload, fn, **identity):
+            key = IdempotencyKey(
+                tenant_id=identity["tenant_id"],
+                actor_id=identity["actor_id"],
+                operation=operation,
+                client_key=identity["client_key"],
+            )
+            return executor.execute(key, payload, fn)
+
+        monkeypatch.setattr(
+            idempotency, "run_idempotent_side_effect", run_with_shared_ledger)
+        set_product_context("internal", "test")
+        set_tool_tenant_id("tenant_a")
+        set_tool_user_id("u1")
+        set_tool_idempotency_key("trusted-uncertain-key")
+        try:
+            with pytest.raises(SideEffectOutcomeUnknown):
+                self._adapter(CAP).invoke({"q": "x"})
+            with pytest.raises(IdempotencyUnavailable, match="拒绝再次执行"):
+                self._adapter(CAP).invoke({"q": "x"})
+        finally:
+            set_tool_user_id("")
+            set_tool_tenant_id("")
+            set_tool_idempotency_key("")
+
+        assert len(provider_calls) == 1
+
+    def test_dynamic_schema_idempotency_argument_uses_only_trusted_context(
+        self,
+    ):
+        from backend.core.request_context import set_tool_idempotency_key
+        from backend.skills.mcp_dynamic.skill import DynamicMcpSkill
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "q": {"type": "string"},
+                "idempotency_key": {"type": "string"},
+            },
+            "required": ["idempotency_key"],
+        }
+        mcp_store.inject_snapshot_for_tests(_make_snapshot(
+            {CAP: {"operation": "update", "risk_level": "R1"}},
+            input_schema=schema,
+        ))
+        set_tool_idempotency_key("trusted-key")
+        try:
+            params = DynamicMcpSkill()._normalize_invocation_params(
+                {}, CAP, {"q": "x", "idempotency_key": "model-forged"})
+        finally:
+            set_tool_idempotency_key("")
+
+        assert params["idempotency_key"] == "trusted-key"
+
+    def test_write_without_trusted_idempotency_key_is_rejected(self, monkeypatch):
+        import backend.skills.mcp_dynamic.skill as skill_mod
+        from backend.core.request_context import (
+            set_product_context,
+            set_tool_idempotency_key,
+            set_tool_tenant_id,
+            set_tool_user_id,
+        )
+        from backend.infra.mcp_client import McpClientError
+
+        mcp_store.inject_snapshot_for_tests(_make_snapshot(
+            {CAP: {"operation": "update", "risk_level": "R1"}}))
+        outbound_calls = []
+        monkeypatch.setattr(
+            skill_mod, "call_tool", lambda *a, **k: outbound_calls.append(a))
+        set_product_context("internal", "test")
+        set_tool_tenant_id("tenant_a")
+        set_tool_user_id("u1")
+        set_tool_idempotency_key("")
+        try:
+            with pytest.raises(McpClientError, match="可信幂等键"):
+                self._adapter(CAP).invoke({"q": "x"})
+        finally:
+            set_tool_user_id("")
+            set_tool_tenant_id("")
+        assert outbound_calls == []

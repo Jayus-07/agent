@@ -19,12 +19,12 @@ import pytest
 
 # 循环导入规避：同 test_reporter_degraded.py 的说明
 import backend.orchestration.graph  # noqa: F401
-
 from backend.agents.reporter import reporter as reporter_mod
 from backend.agents.reporter.reporter import (
     _build_data_summary,
     generate_final_answer,
 )
+from backend.security.mcp_prompt_policy import MCP_UNTRUSTED_DATA_POLICY
 
 
 def _sql_step():
@@ -76,6 +76,14 @@ def fake_llm(monkeypatch):
     return fl
 
 
+def _last_human_prompt(fake_llm):
+    """读取摘要调用的 user 正文，并确认 system 边界保持独立。"""
+    messages = fake_llm.calls[-1]
+    assert messages[0][0] == "system"
+    assert MCP_UNTRUSTED_DATA_POLICY in messages[0][1]
+    return messages[1][1]
+
+
 class TestFullLLMPathPromptContract:
     def test_system_prompt_contains_no_fabrication_rule(self, fake_llm):
         """多步骤全 LLM 路径：system 必须来自 reporter.system（禁编造规则生效）。"""
@@ -92,6 +100,7 @@ class TestFullLLMPathPromptContract:
         assert msgs[0][0] == "system"
         assert "禁止编造" in msgs[0][1], "reporter.system 禁编造规则未到达 LLM"
         assert "不得新增、改写或借用其他来源编号" in msgs[0][1]
+        assert MCP_UNTRUSTED_DATA_POLICY in msgs[0][1]
         assert "只能基于以下内容" in msgs[1][1]
         assert answer == "总结" or "总结" in answer
 
@@ -159,6 +168,9 @@ class TestOneLinerSummary:
         assert fake_llm.bound_kwargs.get("max_tokens") == 64
         # 模板渲染成功（data_summary 变量对齐，含 row_count 摘要）
         assert fake_llm.calls
+        assert fake_llm.calls[0][0] == (
+            "system", MCP_UNTRUSTED_DATA_POLICY,
+        )
         assert "## 总结" in answer or "##" in answer
 
     def test_caller_contract_survives_legacy_active_summary_prompt(
@@ -194,7 +206,10 @@ class TestOneLinerSummary:
             context_filter=False,
         )
 
-        prompt = fake_llm.calls[-1]
+        messages = fake_llm.calls[-1]
+        assert messages[0][0] == "system"
+        assert MCP_UNTRUSTED_DATA_POLICY in messages[0][1]
+        prompt = messages[1][1]
         assert "哪个商品销售额最高？" in prompt
         assert "商品 A" in prompt
         assert "SQL 摘要强制规则" in prompt
@@ -223,7 +238,7 @@ class TestOneLinerSummary:
             context_filter=False,
         )
 
-        prompt = fake_llm.calls[-1]
+        prompt = _last_human_prompt(fake_llm)
         assert "2026年11月的销售额是多少？" in prompt
         assert "2026-11" in prompt
         assert "销售额（元）=12345" in prompt
@@ -249,7 +264,7 @@ class TestOneLinerSummary:
         generate_final_answer("A-17 订单金额是多少？", {"s1": sql, "s2": insight},
                               context_filter=False)
 
-        prompt = fake_llm.calls[-1]
+        prompt = _last_human_prompt(fake_llm)
         assert "A-17" in prompt
         assert "金额（元）=560" in prompt
 
@@ -264,7 +279,7 @@ class TestOneLinerSummary:
         generate_final_answer("查一下订单", {"s1": sql, "s2": insight},
                               context_filter=False)
 
-        prompt = fake_llm.calls[-1]
+        prompt = _last_human_prompt(fake_llm)
         assert "当前没有可展示明细，无法确认是否有匹配记录" in prompt
         assert "只有数据明确确认总数为 0 时，才说“没有匹配记录”" in prompt
         assert "不得把空明细当作 0 行" in prompt
@@ -280,7 +295,7 @@ class TestOneLinerSummary:
         generate_final_answer("查一下订单", {"s1": sql, "s2": insight},
                               context_filter=False)
 
-        prompt = fake_llm.calls[-1]
+        prompt = _last_human_prompt(fake_llm)
         assert "共 0 行，无匹配记录" in prompt
         assert "只有数据明确确认总数为 0 时，才说“没有匹配记录”" in prompt
 
@@ -295,7 +310,7 @@ class TestOneLinerSummary:
         generate_final_answer("查一下订单", {"s1": sql, "s2": insight},
                               context_filter=False)
 
-        prompt = fake_llm.calls[-1]
+        prompt = _last_human_prompt(fake_llm)
         assert "共 12 行，但当前摘要未取得明细" in prompt
         assert "无匹配记录" not in prompt
 
@@ -322,7 +337,7 @@ class TestOneLinerSummary:
             context_filter=False,
         )
 
-        prompt = fake_llm.calls[-1]
+        prompt = _last_human_prompt(fake_llm)
         assert "预览，仅列出 3 / 20 行" in prompt
         assert "不能据此判断全量排名或趋势" in prompt
         assert "商品4" not in prompt
@@ -379,7 +394,7 @@ class TestOneLinerSummary:
             context_filter=False,
         )
 
-        prompt = fake_llm.calls[-1]
+        prompt = _last_human_prompt(fake_llm)
         assert "金额=[值过长，未纳入摘要；请查看结果明细]" in prompt
         assert long_amount_text[:80] not in prompt
         assert "不得猜测、推算或引用被省略的内容" in prompt

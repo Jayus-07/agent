@@ -14,7 +14,7 @@
 | e2e | `e2e/cases.jsonl` | 25 | v1.0 | `load_dataset('e2e')` | manifest case_count 2026-09-15 由 13 校正为 25 |
 | travel-provider | `travel-provider/cases.jsonl` | 8 | v1.0 | `load_dataset('travel-provider')` | Fake Provider 离线探针；`manifest.content_hash` 锁定样本，真实第三方链路见 `backend/scripts/e2e_travel_providers.py` |
 | planner_params | `planner_params.json` | 6 | v1.0 | `backend/tests/evaluation/test_planner_params.py` 直读 | live 模式（真实 LLM）参数填充集，路径被测试硬引用，**勿移动** |
-| tool_selector | `tool_selector_eval.json` | 63 | v1.4 | `backend/evaluation/run_tool_selector_eval.py` | FC 工具选择独立跑批，不走统一 loader |
+| tool_selector | `tool_selector_eval.json` | 63 | v1.4 | `backend/evaluation/run_tool_selector_eval.py` | FC 工具选择独立跑批，不走统一 loader；同一标签集也供 `run_router_candidate_eval.py` 使用，后者忽略样本中的固定候选快照 |
 
 ## 特殊文件
 

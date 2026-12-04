@@ -155,6 +155,7 @@ class GraphRunner:
             trace=preflight.trace,
             start_time=preflight.start_time,
             entry_started=preflight.entry_started,
+            tool_confirmation_id=preflight.tool_confirmation_id,
         )
         executor.start()
 

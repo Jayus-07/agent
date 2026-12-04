@@ -30,6 +30,7 @@ def operation_fingerprint(
     tenant_id: str = "",
     user_id: str = "",
     impact: dict[str, Any] | None = None,
+    tool_spec_version: int | None = None,
 ) -> str:
     payload = {
         "capability": capability,
@@ -38,6 +39,7 @@ def operation_fingerprint(
         "tenant_id": tenant_id,
         "user_id": user_id,
         "impact": normalized_arguments(impact or {}),
+        "tool_spec_version": tool_spec_version,
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

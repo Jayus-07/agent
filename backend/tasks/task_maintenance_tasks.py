@@ -83,6 +83,29 @@ def idempotency_retention() -> dict:
     return {"ok": True, "deleted": deleted}
 
 
-__all__ = ["stale_execution_recovery", "zombie_reconcile", "idempotency_retention",
-           "TASK_RECOVERY_SWEEP_INTERVAL",
-           "TASK_ZOMBIE_RECONCILE_INTERVAL", "TASK_ZOMBIE_THRESHOLD_SECONDS"]
+@celery_app.task(name="tasks.delegated_credential_cleanup")
+def delegated_credential_cleanup() -> dict:
+    """清除已过期的异步 MCP 用户委托密文。"""
+    from backend.services import task_service
+
+    try:
+        deleted = task_service.cleanup_expired_task_delegated_credentials()
+    except Exception as exc:  # noqa: BLE001 — 维护失败由下一周期补偿
+        logger.error("[TaskMaintenance] delegated credential cleanup failed: %s", exc)
+        return {"ok": False, "deleted": 0, "error": str(exc)}
+    if deleted:
+        logger.info(
+            "[TaskMaintenance] delegated credential cleanup deleted=%d", deleted,
+        )
+    return {"ok": True, "deleted": deleted}
+
+
+__all__ = [
+    "TASK_RECOVERY_SWEEP_INTERVAL",
+    "TASK_ZOMBIE_RECONCILE_INTERVAL",
+    "TASK_ZOMBIE_THRESHOLD_SECONDS",
+    "delegated_credential_cleanup",
+    "idempotency_retention",
+    "stale_execution_recovery",
+    "zombie_reconcile",
+]

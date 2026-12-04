@@ -106,8 +106,9 @@ class TestTrainEnvelopeContract:
         }
         captured = {}
 
-        def fake_call_tool(base_url, upstream_tool, arguments):
+        def fake_call_tool(base_url, upstream_tool, arguments, **kwargs):
             captured["tool"] = upstream_tool
+            captured["allow_private"] = kwargs.get("allow_private")
             return payload
 
         # CI 无 .env：TRAIN_MCP_ENABLED 缺省 false，is_train_mcp_enabled()
@@ -128,6 +129,7 @@ class TestTrainEnvelopeContract:
         missing = envelope - set(data)
         assert not missing, f"车票封套契约键缺失: {missing}"
         assert data["source"] == "12306"
+        assert captured["allow_private"] is True
 
     def test_disabled_is_not_configured_envelope(self):
         """未启用是结构化 not_configured，不是异常（查不了≠崩溃）。"""

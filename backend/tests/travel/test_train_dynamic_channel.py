@@ -19,6 +19,9 @@ from unittest.mock import patch
 
 import pytest
 
+from backend.tests.fixtures.mcp_loopback import (
+    allow_private_loopback_for_mcp_mock,
+)
 from backend.travel.services import live_search_service
 from backend.travel.services.live_search_service import LiveSearchError
 
@@ -409,6 +412,8 @@ def test_pg_registered_channel_end_to_end(monkeypatch):
     治理面同步验证撤销语义：revoke 授权后 agent 身份 test-invoke 被拒
     （product_capability_denied），regrant 恢复。
     """
+    allow_private_loopback_for_mcp_mock(monkeypatch)
+
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 

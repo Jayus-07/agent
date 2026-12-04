@@ -70,6 +70,9 @@ content_hash；与 `approved_hash` 不一致即置 `schema_changed=true`，工�
   写操作零重试、Trace/指标全部复用，**不建立第二套 Tool Runtime**。
 - `tool_runtime/policy.get_policy()` 增加动态层：`mcp.*` capability 的
   ToolPolicy 从审核治理配置派生（超时/重试/熔断/操作类型）。
+- 对只读基础操作声明了 `action.enum` 的工具，审核配置中的 `operation_by`
+  必须完整覆盖枚举值；运行时发现未知或缺失映射时按写操作拒绝回退，防止动作
+  漂移绕过确认、授权和幂等要求。
 
 ### D5. 产品授权是执行契约的一部分（ADR-0002 对齐）
 
@@ -92,9 +95,15 @@ content_hash；与 `approved_hash` 不一致即置 `schema_changed=true`，工�
 
 ### D7. 安全基线
 
-- SSRF：连接创建/编辑时 `assert_url_allowed(base_url, allow_private=
-  network_scope=='private')`；调用路径同样复用 url_guard 的校验语义。
-  V1 仅支持 Streamable HTTP，不开放 stdio。
+- SSRF：连接创建/编辑时校验 URL、企业出站白名单和 DNS 全部地址；运行时
+  使用 `assert_url_allowed_and_resolve()` 重新校验并把 IP 固定到实际 TCP
+  连接。HTTP Host/TLS SNI 仍保留原域名，重定向关闭。V1 仅支持
+  Streamable HTTP，不开放 stdio。
+- `network_scope=private` 仅允许 RFC1918 IPv4 和 IPv6 ULA；环回、链路本地、
+  组播、未指定、保留及云元数据地址仍拒绝。
+- 动态写操作从可信请求键、capability、实际操作和参数稳定派生每次调用键；
+  相同调用重放复用键，不同参数分配不同键。派生键进入现有幂等账本，并在
+  上游支持时通过请求头或 Schema 参数传递。
 - 凭据：Fernet 密文分表存储（`mcp_connection_credentials`），API/审计/日志
   只暴露 fingerprint/last4。
 - 审计：连接/凭据/审核/授权/启停/发现全部写 `ai.security_events`

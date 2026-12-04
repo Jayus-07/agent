@@ -42,66 +42,35 @@ class GovernanceDecision:
     preview: OperationPreview | None = None
 
 
-class _ConfirmationStore:
-    def __init__(self) -> None:
-        self._items: dict[str, tuple[OperationPreview, bool]] = {}
-        self._lock = Lock()
-
-    def put(self, preview: OperationPreview) -> None:
-        with self._lock:
-            self._items[preview.confirmation_id] = (preview, False)
-
-    def confirm(self, confirmation_id: str) -> OperationPreview | None:
-        with self._lock:
-            item = self._items.get(confirmation_id)
-            if item is None or item[0].expires_at <= time.time():
-                return None
-            self._items[confirmation_id] = (item[0], True)
-            return item[0]
-
-    def consume(self, confirmation_id: str, fingerprint: str) -> bool:
-        with self._lock:
-            item = self._items.get(confirmation_id)
-            if item is None or item[0].expires_at <= time.time() or not item[1]:
-                return False
-            if item[0].args_hash != fingerprint:
-                return False
-            del self._items[confirmation_id]
-            return True
-
-    def is_confirmed(self, confirmation_id: str, fingerprint: str) -> bool:
-        with self._lock:
-            item = self._items.get(confirmation_id)
-            return bool(
-                item
-                and item[1]
-                and item[0].expires_at > time.time()
-                and item[0].args_hash == fingerprint
-            )
-
-    def reset(self) -> None:
-        with self._lock:
-            self._items.clear()
-
-
 class GovernanceRuntime:
     """所有带 ToolSpec 的执行都应通过此适配器进入 SafeToolExecutor。"""
 
     def __init__(self) -> None:
-        self._confirmations = _ConfirmationStore()
         self._dedupe: dict[str, tuple[float, ToolResult]] = {}
         self._dedupe_lock = Lock()
 
     def _request_context(self, request: ToolCallRequest) -> ToolCallRequest:
-        if request.user_id and request.tenant_id:
+        if (request.user_id and request.tenant_id and request.idempotency_key
+                and request.confirmation_id):
             return request
-        from backend.core.request_context import get_tool_tenant_id, get_tool_user_id
+        from backend.core.request_context import (
+            get_tool_confirmation_id,
+            get_tool_idempotency_key,
+            get_tool_tenant_id,
+            get_tool_user_id,
+        )
 
         return ToolCallRequest(
             **{
                 **request.__dict__,
                 "user_id": request.user_id or get_tool_user_id(),
                 "tenant_id": request.tenant_id or get_tool_tenant_id(),
+                "idempotency_key": (
+                    request.idempotency_key or get_tool_idempotency_key()
+                ),
+                "confirmation_id": (
+                    request.confirmation_id or get_tool_confirmation_id()
+                ),
             }
         )
 
@@ -150,6 +119,7 @@ class GovernanceRuntime:
             tenant_id=request.tenant_id,
             user_id=request.user_id,
             impact=request.impact,
+            tool_spec_version=spec.version,
         )
         if spec.required_roles and not set(spec.required_roles).intersection(request.roles):
             return GovernanceDecision(False, "permission_denied", "当前角色无权执行该 Tool", ToolLifecycle.BLOCKED, request.capability, arguments, fingerprint)
@@ -170,10 +140,47 @@ class GovernanceRuntime:
         ) and not approval_auto
         if needs_confirmation and not request.confirmation_id:
             preview = self._make_preview(request, spec, operation.value, arguments, fingerprint)
-            self._confirmations.put(preview)
+            try:
+                from backend.security.tool_approval import prepare_user_confirmation
+
+                preview = prepare_user_confirmation(
+                    preview,
+                    user_id=request.user_id,
+                    tenant_id=request.tenant_id,
+                )
+            except Exception:
+                return GovernanceDecision(
+                    False,
+                    "confirmation_store_unavailable",
+                    "无法持久保存确认记录，高风险操作已拒绝；请稍后重试或联系管理员",
+                    ToolLifecycle.BLOCKED,
+                    request.capability,
+                    arguments,
+                    fingerprint,
+                )
             return GovernanceDecision(False, "confirmation_required", "高风险操作必须先确认", ToolLifecycle.PENDING_CONFIRMATION, request.capability, arguments, fingerprint, preview)
-        if needs_confirmation and not self._confirmations.is_confirmed(request.confirmation_id, fingerprint):
-            return GovernanceDecision(False, "confirmation_invalid", "确认已过期或操作参数已变化", ToolLifecycle.BLOCKED, request.capability, arguments, fingerprint)
+        if needs_confirmation:
+            try:
+                from backend.security.tool_approval import is_user_confirmation_approved
+
+                confirmed = is_user_confirmation_approved(
+                    request.confirmation_id,
+                    fingerprint,
+                    user_id=request.user_id,
+                    tenant_id=request.tenant_id,
+                )
+            except Exception:
+                return GovernanceDecision(
+                    False,
+                    "confirmation_store_unavailable",
+                    "无法校验持久确认记录，高风险操作已拒绝；请稍后重试或联系管理员",
+                    ToolLifecycle.BLOCKED,
+                    request.capability,
+                    arguments,
+                    fingerprint,
+                )
+            if not confirmed:
+                return GovernanceDecision(False, "confirmation_invalid", "确认已过期、已使用、身份不匹配或操作参数已变化", ToolLifecycle.BLOCKED, request.capability, arguments, fingerprint)
 
         if spec.requires_admin_approval_for(arguments):
             try:
@@ -183,15 +190,16 @@ class GovernanceRuntime:
                     request.capability,
                     operation.value,
                     user_id=request.user_id,
-                    detail={"arguments": arguments, "impact": request.impact},
+                    detail={
+                        "arguments": arguments,
+                        "impact": request.impact,
+                        "tool_spec_version": spec.version,
+                    },
                 )
             except (ImportError, RuntimeError) as exc:
                 return GovernanceDecision(False, "approval_required", str(exc), ToolLifecycle.PENDING_APPROVAL, request.capability, arguments, fingerprint)
             if receipt:
                 return GovernanceDecision(False, "approval_required", receipt, ToolLifecycle.PENDING_APPROVAL, request.capability, arguments, fingerprint)
-
-        if needs_confirmation and not self._confirmations.consume(request.confirmation_id, fingerprint):
-            return GovernanceDecision(False, "confirmation_invalid", "确认已过期或操作参数已变化", ToolLifecycle.BLOCKED, request.capability, arguments, fingerprint)
 
         return GovernanceDecision(True, "", "governance_pass", ToolLifecycle.READY, request.capability, arguments, fingerprint)
 
@@ -211,9 +219,6 @@ class GovernanceRuntime:
             expires_at=time.time() + 600,
             tool_spec_version=spec.version,
         )
-
-    def confirm(self, confirmation_id: str) -> OperationPreview | None:
-        return self._confirmations.confirm(confirmation_id)
 
     def prepare(self, request: ToolCallRequest) -> GovernanceDecision:
         """显式执行 Prepare 阶段，供 API/SSE 确认卡消费。"""
@@ -239,7 +244,21 @@ class GovernanceRuntime:
         decision = self.evaluate(request)
         if not decision.allowed:
             status = ToolStatus.UNAUTHORIZED if decision.code == "permission_denied" else ToolStatus.INVALID_REQUEST
-            return ToolResult(status=status, tool_name=request.capability, error_code=decision.code, error_message=decision.reason)
+            preview = (
+                {
+                    "confirmation_required": True,
+                    "confirmation": decision.preview.to_dict(),
+                }
+                if decision.preview is not None
+                else None
+            )
+            return ToolResult(
+                status=status,
+                tool_name=request.capability,
+                data=preview,
+                error_code=decision.code,
+                error_message=decision.reason,
+            )
         spec = get_tool_spec(request.capability)
         assert spec is not None
         effective_risk = spec.effective_risk(decision.arguments)
@@ -251,7 +270,9 @@ class GovernanceRuntime:
         )
         if budget_error:
             return ToolResult(status=ToolStatus.RATE_LIMITED, tool_name=request.capability, error_code=budget_error, error_message="Tool 调用预算已耗尽")
-        if spec.idempotency_required and not request.idempotency_key:
+        effective_operation = spec.effective_operation(decision.arguments)
+        if (spec.requires_idempotency_for(decision.arguments)
+                and not request.idempotency_key):
             return ToolResult(status=ToolStatus.INVALID_REQUEST, tool_name=request.capability, error_code="idempotency_required", error_message="写操作缺少幂等键")
         if not rate_limiter.allow(
             f"{request.capability}:{request.tenant_id or request.user_id or 'anonymous'}",
@@ -259,12 +280,20 @@ class GovernanceRuntime:
         ):
             return ToolResult(status=ToolStatus.RATE_LIMITED, tool_name=request.capability, error_code="tool_rate_limited", error_message="Tool 触发限流")
 
-        dedupe_enabled = spec.dedupe_enabled and bool(request.user_id or request.tenant_id)
+        dynamic_write = (
+            request.capability.startswith("mcp.")
+            and effective_operation.value != "read"
+        )
+        dedupe_enabled = (
+            spec.dedupe_enabled
+            and bool(request.user_id or request.tenant_id)
+            and not dynamic_write
+        )
         if dedupe_enabled:
             with self._dedupe_lock:
                 cached = self._dedupe.get(decision.fingerprint)
                 if cached and cached[0] > time.time():
-                    if spec.operation is not None and spec.operation.value != "read":
+                    if effective_operation.value != "read":
                         return ToolResult(status=ToolStatus.INVALID_REQUEST, tool_name=request.capability, error_code="idempotency_conflict", error_message="相同写操作已执行")
                     result = cached[1]
                     return ToolResult(**{**result.__dict__, "fallback_used": "dedupe_cache"})
@@ -275,9 +304,55 @@ class GovernanceRuntime:
             circuit_breaker=spec.circuit_breaker_enabled,
             cb_failure_threshold=spec.circuit_failure_threshold,
             cb_recovery_seconds=spec.circuit_cooldown_seconds,
-            operation_type=OperationType.WRITE if spec.effective_operation(decision.arguments).value != "read" else OperationType.READ,
+            operation_type=(
+                OperationType.WRITE if effective_operation.value != "read"
+                else OperationType.READ
+            ),
             idempotent=bool(request.idempotency_key),
         )
+        if effective_operation.value != "read":
+            from dataclasses import replace as dc_replace
+
+            effective_policy = dc_replace(
+                effective_policy.for_write(),
+                operation_type=OperationType.WRITE,
+                idempotent=True,
+            )
+
+        # 参数、授权、预算、幂等键、限流和进程内读去重等本地门禁已通过，
+        # 在进入 SafeToolExecutor 前原子消费一次性确认。Prepare/校验失败不会
+        # 白白耗掉用户确认；并发重放也只有一个请求能进入执行器。
+        approval_auto = False
+        try:
+            from backend.security import tool_approval
+
+            approval_auto = tool_approval.TOOL_APPROVAL_MODE == "auto"
+        except (ImportError, AttributeError):
+            pass
+        if spec.requires_confirmation_for(decision.arguments) and not approval_auto:
+            try:
+                from backend.security.tool_approval import consume_user_confirmation
+
+                consumed = consume_user_confirmation(
+                    request.confirmation_id,
+                    decision.fingerprint,
+                    user_id=request.user_id,
+                    tenant_id=request.tenant_id,
+                )
+            except Exception:
+                return ToolResult(
+                    status=ToolStatus.INVALID_REQUEST,
+                    tool_name=request.capability,
+                    error_code="confirmation_store_unavailable",
+                    error_message="无法消费确认记录，高风险操作已拒绝；请稍后重试",
+                )
+            if not consumed:
+                return ToolResult(
+                    status=ToolStatus.INVALID_REQUEST,
+                    tool_name=request.capability,
+                    error_code="confirmation_invalid",
+                    error_message="确认已过期、已使用、身份不匹配或操作参数已变化",
+                )
         from backend.core.tool_runtime.executor import safe_tool_executor
 
         result = await safe_tool_executor.run(
@@ -326,7 +401,6 @@ class GovernanceRuntime:
         return asyncio.run(self.execute(request, call, **kwargs))
 
     def reset(self) -> None:
-        self._confirmations.reset()
         with self._dedupe_lock:
             self._dedupe.clear()
 

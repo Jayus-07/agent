@@ -2,7 +2,7 @@
 # release.sh — 平台发布统一入口（Platform Readiness STOP E13/G1）
 # 默认流程：身份注入 → 迁移 preflight → 全量构建（stop-the-world）→ 滚动 up。
 # --skip-build：复用已固定摘要的镜像，先执行数据库迁移，再做迁移 preflight。
-# 两种流程随后都会等待健康状态并运行 12 门 Release Gate 冒烟。
+# 两种流程随后都会等待健康状态并运行 13 门 Release Gate 冒烟。
 # 用法：cd 仓库根 && bash scripts/release.sh [--skip-build]
 # 纪律：生产发布只允许从干净且已提交的 Git 工作树构建。
 set -uo pipefail
@@ -137,10 +137,76 @@ print(tags[0])
 fi
 
 echo "== 3. 滚动 up（依赖序由 compose depends_on 保证）=="
-if [ "$SKIP_BUILD" = "true" ]; then
-  docker compose up -d --no-build || exit 1
+COMPOSE_SERVICES="$(docker compose config --services)" || {
+  echo "[release][FATAL] 无法读取当前 Compose 服务清单"; exit 1;
+}
+RELEASE_SERVICES="$(printf '%s\n' "$COMPOSE_SERVICES" | python scripts/select_compose_release_services.py)" || {
+  echo "[release][FATAL] MCP 服务拓扑不完整，拒绝发布"; exit 1;
+}
+mapfile -t RELEASE_SERVICE_LINES <<< "$RELEASE_SERVICES"
+RELEASE_SERVICE_ARGS=()
+for service in "${RELEASE_SERVICE_LINES[@]}"; do
+  # Windows Bash 测试会收到 Python 的 CRLF 输出；去掉行尾 CR 后再匹配服务名。
+  service="${service%$'\r'}"
+  [ -n "$service" ] && RELEASE_SERVICE_ARGS+=("$service")
+done
+PRE_GATE_SERVICE_ARGS=()
+for service in "${RELEASE_SERVICE_ARGS[@]}"; do
+  if [ "$service" != "apisix" ]; then
+    PRE_GATE_SERVICE_ARGS+=("$service")
+  fi
+done
+if printf '%s\n' "$COMPOSE_SERVICES" | grep -Fxq "mcp-knowledge"; then
+  MCP_TOPOLOGY="domains"
+  TARGET_MCP_SERVICES=(mcp-knowledge mcp-data mcp-results)
+  INACTIVE_MCP_SERVICES=(mcp-service)
 else
-  docker compose up -d || exit 1
+  MCP_TOPOLOGY="compat"
+  TARGET_MCP_SERVICES=(mcp-service)
+  INACTIVE_MCP_SERVICES=(mcp-knowledge mcp-data mcp-results)
+fi
+if [ "${#RELEASE_SERVICE_ARGS[@]}" -eq 0 ]; then
+  echo "[release][FATAL] Compose 没有可启动服务"; exit 1
+fi
+echo "[release] mcp_topology=$MCP_TOPOLOGY"
+if [ "$SKIP_BUILD" = "true" ]; then
+  docker compose up -d --no-build "${PRE_GATE_SERVICE_ARGS[@]}" || exit 1
+else
+  docker compose up -d "${PRE_GATE_SERVICE_ARGS[@]}" || exit 1
+fi
+
+echo "== 3.1 等待目标 MCP 服务健康后再切换入口 =="
+for service in "${TARGET_MCP_SERVICES[@]}"; do
+  container_id="$(docker compose ps -q "$service")" || {
+    echo "[release][FATAL] 无法读取目标 MCP 容器：$service"; exit 1;
+  }
+  if [ -z "$container_id" ]; then
+    echo "[release][FATAL] 目标 MCP 服务没有运行容器：$service"; exit 1
+  fi
+  healthy=false
+  for i in $(seq 1 60); do
+    health="$(docker inspect --format '{{.State.Health.Status}}' "$container_id" 2>/dev/null || true)"
+    if [ "$health" = "healthy" ]; then
+      healthy=true
+      break
+    fi
+    if [ "$health" = "unhealthy" ]; then
+      echo "[release][FATAL] 目标 MCP 服务不健康，保留旧拓扑：$service"; exit 1
+    fi
+    sleep 5
+  done
+  if [ "$healthy" != "true" ]; then
+    echo "[release][FATAL] 等待目标 MCP 服务健康超时，保留旧拓扑：$service"; exit 1
+  fi
+done
+
+echo "== 3.2 MCP 服务健康后切换 APISIX 路由 =="
+if printf '%s\n' "${RELEASE_SERVICE_ARGS[@]}" | grep -Fxq "apisix"; then
+  if [ "$SKIP_BUILD" = "true" ]; then
+    docker compose up -d --no-build apisix || exit 1
+  else
+    docker compose up -d apisix || exit 1
+  fi
 fi
 
 echo "== 4. 等待 app healthy =="
@@ -151,8 +217,27 @@ for i in $(seq 1 60); do
 done
 [ "$code" = "200" ] || { echo "[release][FATAL] app 未恢复健康"; exit 1; }
 
-echo "== 5. Release Gate（12 门冒烟）=="
-(cd backend && PYTHONPATH=".." python scripts/verify_release_gate.py --password "${RELEASE_PASSWORD:?需设置 RELEASE_PASSWORD（e2e_domain 口令）}")
-rc=$?
+echo "== 5. Release Gate（13 门冒烟）=="
+if (cd backend && PYTHONPATH=".." python scripts/verify_release_gate.py --password "${RELEASE_PASSWORD:?需设置 RELEASE_PASSWORD（e2e_domain 口令）}"); then
+  rc=0
+else
+  rc=$?
+fi
 echo "== release rc=$rc =="
-exit $rc
+if [ "$rc" -ne 0 ]; then
+  echo "[release][FATAL] Release Gate 未通过；旧 MCP 服务保持运行，供人工回滚使用"
+  exit "$rc"
+fi
+
+echo "== 6. Release Gate 通过，停止未选中的 MCP 服务 =="
+for service in "${INACTIVE_MCP_SERVICES[@]}"; do
+  running="$(docker compose --profile mcp-domains ps -q "$service")" || {
+    echo "[release][FATAL] 无法检查旧 MCP 服务状态：$service"; exit 1;
+  }
+  if [ -n "$running" ]; then
+    docker compose --profile mcp-domains stop "$service" || {
+      echo "[release][FATAL] 无法停止未选中的 MCP 服务：$service"; exit 1;
+    }
+  fi
+done
+exit 0

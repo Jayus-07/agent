@@ -43,9 +43,10 @@ powershell -NoProfile -File scripts/worktree_lifecycle.ps1 `
 .\devctl.bat restart all /y
 .\devctl.bat rebuild /y
 .\devctl.bat rebuild admin /y
+.\devctl.bat rebuild mcp /y
 ~~~
 
-`rebuild` 默认重建后端与两个容器化前端；可指定 `backend`、`admin` 或 `web` 只重建对应服务，避免为单个前端改动重启无关后端。后端重建会将当前 Git commit、UTC 构建时间和工作树状态写入镜像 OCI 标签、启动日志及 `/health.build`。dirty 开发构建会显示 `dirty: true`；正式发布只接受 `dirty: false`。日常查看状态和日志优先使用下面的 Compose 命令。共享环境中不要擅自停止或重建服务。
+`rebuild` 默认重建后端与两个容器化前端；可指定 `backend`、`mcp`、`admin` 或 `web` 只重建对应服务。`mcp` 只构建并替换标准 `mcp-service`，不重建 app、Worker 或其他 MCP 域，Compose 依赖使用 `--no-deps` 保持共享栈服务不受影响；重建流程最多等待 90 秒健康检查，容器不健康或超时会返回失败，`status` 也会显示 MCP 健康状态。后端重建会将当前 Git commit、UTC 构建时间和工作树状态写入镜像 OCI 标签、启动日志及 `/health.build`。dirty 开发构建会显示 `dirty: true`；正式发布只接受 `dirty: false`。日常查看状态和日志优先使用下面的 Compose 命令。共享环境中不要擅自停止或重建服务。
 
 脚本内部把 Compose 项目名固定为共享栈的 `agent`：从目录名不是 `agent` 的任务工作树运行时，若未显式导出 `COMPOSE_PROJECT_NAME`，脚本会自动设为 `agent` 并打印一行提示，避免构建出平行项目镜像；调用方已导出该变量时以调用方为准。在 Git Bash 中运行时确认参数用 `-y`（`/y` 会被 MSYS 路径转换吞掉）。
 

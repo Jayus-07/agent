@@ -18,22 +18,36 @@ critique.py — Plan Critique 节点（P2 性能优化：规则化）
 """
 import json
 
-from backend.infra.llm import llm
-from backend.orchestration.capability_registry import tool_registry
 from backend.agents.planner.plan_utils import (
     MAX_PLAN_DEPTH,
+)
+from backend.agents.planner.plan_utils import (
     extract_json as _extract_json,
+)
+from backend.agents.planner.plan_utils import (
     normalize_plan as _normalize_plan,
+)
+from backend.agents.planner.plan_utils import (
     plan_depth as _plan_depth,
 )
-from backend.observability.alerts import make_alert, log_degradation
-from backend.prompts.service import prompt_service
-from backend.shared.logger import logger
 from backend.config import ENABLE_PLAN_CRITIQUE
+from backend.infra.llm import llm
+from backend.observability.alerts import log_degradation, make_alert
+from backend.prompts.service import prompt_service
+from backend.security.mcp_prompt_policy import append_mcp_untrusted_data_policy
+from backend.shared.logger import logger
 
 # ── 规则引擎需要知道的 Knowledge Skill ──
 _KNOWLEDGE_CAPS = {"rag.search", "web.search", "web.crawl"}
 _ANALYSIS_TRIGGER_WORDS = ["分析", "风险", "建议", "洞察", "报告", "report", "insight"]
+
+
+def _render_critique_system_prompt(capabilities_schema: str) -> str:
+    """渲染审查模板，并追加代码固定的工具数据边界。"""
+    rendered = prompt_service.render_sync(
+        "planner.critique", capabilities_schema=capabilities_schema,
+    ).text
+    return append_mcp_untrusted_data_policy(rendered)
 
 
 def _check_capabilities_exist(nodes: dict, allowed: set[str]) -> list[str]:
@@ -238,8 +252,9 @@ def critique_node(state: dict) -> dict:
     )
     from backend.orchestration.router.manifest import effective_manifest
 
-    visible = set(filter_capabilities_for_state(
+    visible_names = tuple(filter_capabilities_for_state(
         effective_manifest().planner_visible_capability_names, state))
+    visible = set(visible_names)
     product_id = product_id_from_state(state)
 
     # ── 阶段1: 规则引擎（0ms）──
@@ -266,8 +281,21 @@ def critique_node(state: dict) -> dict:
 
     # ── 阶段3: LLM 修正（仅余复杂问题）──
     logger.info(f"[Critique] {len(remaining)} 个问题需 LLM 修正: {remaining}")
-    capabilities_schema = tool_registry.get_capabilities_schema_text(allowed=visible)
-    system_prompt = prompt_service.render_sync("planner.critique", capabilities_schema=capabilities_schema).text
+    router_decision = state.get("route_decision") or {}
+    router_candidates = (
+        router_decision.get("candidates", [])
+        if isinstance(router_decision, dict) else []
+    )
+    from backend.agents.planner.planner import (
+        _format_capabilities_schema_for_context,
+    )
+
+    capabilities_schema = _format_capabilities_schema_for_context(
+        visible_names,
+        router_candidates,
+        plan=auto_fixed,
+    )
+    system_prompt = _render_critique_system_prompt(capabilities_schema)
 
     user_message = f"""原始用户问题: {question}
 

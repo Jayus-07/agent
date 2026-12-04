@@ -7,6 +7,12 @@ services:
     image: ${IMAGE_BACKEND:?IMAGE_BACKEND is required}
   mcp-service:
     image: ${IMAGE_BACKEND:?IMAGE_BACKEND is required}
+  mcp-knowledge:
+    image: ${IMAGE_BACKEND:?IMAGE_BACKEND is required}
+  mcp-data:
+    image: ${IMAGE_BACKEND:?IMAGE_BACKEND is required}
+  mcp-results:
+    image: ${IMAGE_BACKEND:?IMAGE_BACKEND is required}
   business-mock:
     image: ${IMAGE_BACKEND:?IMAGE_BACKEND is required}
   agent-worker:

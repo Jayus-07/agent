@@ -245,11 +245,18 @@ def maybe_offload(
     }
 
 
-def resolve_ref(ref_id: str, tenant_id: str, user_id: str = "") -> Any:
+def resolve_ref(
+    ref_id: str,
+    tenant_id: str,
+    user_id: str = "",
+    *,
+    require_user_match: bool = False,
+) -> Any:
     """按 ref_id 取回整包 payload（受控解引用点专用）。
 
     - 不存在 / 已过期 → LookupError；
-    - 租户不匹配 → PermissionError（硬校验，user_id 仅随行留痕）。
+    - 租户不匹配 → PermissionError（硬校验）；
+    - require_user_match=True 时，用户也必须与登记人相同（MCP 外部结果页）。
     """
     if not ref_id:
         raise LookupError("结果引用 id 为空")
@@ -257,7 +264,7 @@ def resolve_ref(ref_id: str, tenant_id: str, user_id: str = "") -> Any:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT payload, tenant_id, expires_at
+                SELECT payload, tenant_id, user_id, expires_at
                 FROM ai.task_result_refs WHERE id = %(id)s
                 """,
                 {"id": ref_id},
@@ -265,13 +272,15 @@ def resolve_ref(ref_id: str, tenant_id: str, user_id: str = "") -> Any:
             row = cur.fetchone()
     if row is None:
         raise LookupError(f"结果引用不存在或已清理: {ref_id}")
-    payload, row_tenant, expires_at = row
+    payload, row_tenant, row_user, expires_at = row
     if expires_at is not None and _now() >= expires_at:
         raise LookupError(f"结果引用已过期: {ref_id}")
     if (row_tenant or "default") != (tenant_id or "default"):
         raise PermissionError(
             f"结果引用 {ref_id} 不属于当前租户，拒绝访问"
         )
+    if require_user_match and (not user_id or row_user != user_id):
+        raise PermissionError("结果引用不属于当前用户，拒绝访问")
     logger.info(f"[ResultRefs] resolve {ref_id}（tenant={tenant_id}, user={user_id}）")
     return payload
 

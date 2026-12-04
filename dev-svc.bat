@@ -135,6 +135,7 @@ goto usage
 :do_status
 echo Service status:
 call :status_backend
+call :status_mcp
 call :status_next "%ADMIN_PORT%" admin
 call :status_next "%CS_PORT%" cs
 call :status_next "%WEB_PORT%" web
@@ -168,6 +169,7 @@ exit /b 0
 call :confirm rebuild
 if errorlevel 1 exit /b 0
 if /i "!TARGET!"=="backend" goto rebuild_backend_only
+if /i "!TARGET!"=="mcp" goto rebuild_mcp_only
 if /i "!TARGET!"=="admin" goto rebuild_frontend_only
 if /i "!TARGET!"=="web" goto rebuild_frontend_only
 if /i "!TARGET!"=="all" goto rebuild_all
@@ -178,6 +180,12 @@ exit /b 1
 call :rebuild_backend
 if errorlevel 1 exit /b 1
 call :do_status
+exit /b 0
+
+:rebuild_mcp_only
+call :rebuild_mcp
+if errorlevel 1 exit /b 1
+call :status_mcp
 exit /b 0
 
 :rebuild_frontend_only
@@ -264,6 +272,26 @@ if not errorlevel 1 (
 )
 exit /b 0
 
+:status_mcp
+set "MCP_CONTAINER="
+for /f "tokens=*" %%s in ('docker compose ps --status running -q mcp-service 2^>nul') do set "MCP_CONTAINER=%%s"
+if not defined MCP_CONTAINER (
+    echo   [DOWN] mcp-service container not running
+    exit /b 0
+)
+set "MCP_HEALTH=unavailable"
+for /f "tokens=*" %%s in ('docker inspect --format "{{.State.Health.Status}}" !MCP_CONTAINER! 2^>nul') do set "MCP_HEALTH=%%s"
+if /i "!MCP_HEALTH!"=="healthy" (
+    echo   [UP  ] mcp-service healthy
+    exit /b 0
+)
+if /i "!MCP_HEALTH!"=="starting" (
+    echo   [WAIT] mcp-service starting
+    exit /b 0
+)
+echo   [DOWN] mcp-service !MCP_HEALTH!
+exit /b 0
+
 :start_backend
 echo   [backend] docker compose up -d --no-build --no-recreate app business-mock apisix rag-service mcp-service agent-worker rag-index-worker maintenance-worker report-worker beat cs-dispatcher ...
 pushd "%ROOT%"
@@ -336,6 +364,50 @@ exit /b 0
 set "RC=%ERRORLEVEL%"
 popd
 echo   [ERROR] docker compose rebuild failed, rc=%RC%
+exit /b 1
+
+:: =====================================================================
+:: MCP-only rebuild keeps the shared app, workers and other domains intact.
+:: =====================================================================
+:rebuild_mcp
+call :set_build_identity
+if errorlevel 1 exit /b 1
+pushd "%ROOT%"
+echo   [mcp] docker compose build mcp-service ...
+docker compose build mcp-service
+if errorlevel 1 goto rebuild_mcp_fail
+echo   [mcp] docker compose up -d --no-deps mcp-service ...
+docker compose up -d --no-deps mcp-service
+if errorlevel 1 goto rebuild_mcp_fail
+call :wait_mcp_health
+if errorlevel 1 goto rebuild_mcp_fail
+popd
+exit /b 0
+
+:rebuild_mcp_fail
+set "RC=%ERRORLEVEL%"
+popd
+echo   [ERROR] docker compose MCP rebuild failed, rc=%RC%
+exit /b 1
+
+:wait_mcp_health
+set "MCP_WAIT_SECONDS=0"
+:wait_mcp_health_loop
+set "MCP_CONTAINER="
+for /f "tokens=*" %%s in ('docker compose ps --status running -q mcp-service 2^>nul') do set "MCP_CONTAINER=%%s"
+if defined MCP_CONTAINER (
+    set "MCP_HEALTH=unavailable"
+    for /f "tokens=*" %%s in ('docker inspect --format "{{.State.Health.Status}}" !MCP_CONTAINER! 2^>nul') do set "MCP_HEALTH=%%s"
+    if /i "!MCP_HEALTH!"=="healthy" exit /b 0
+    if /i "!MCP_HEALTH!"=="unhealthy" goto wait_mcp_health_failed
+)
+if !MCP_WAIT_SECONDS! GEQ 90 goto wait_mcp_health_failed
+ping -n 3 127.0.0.1 >nul
+set /a MCP_WAIT_SECONDS+=2
+goto wait_mcp_health_loop
+
+:wait_mcp_health_failed
+echo   [ERROR] mcp-service health did not become healthy within 90 seconds
 exit /b 1
 
 :: =====================================================================
@@ -575,9 +647,10 @@ exit /b 0
 :usage
 echo dev-svc.bat - shared impl of dev-start / dev-stop / dev-restart / dev-rebuild / devctl
 echo.
-echo   dev-svc.bat [status^|start^|stop^|restart^|rebuild] [backend^|admin^|cs^|web^|all] [/y]
+echo   dev-svc.bat [status^|start^|stop^|restart^|rebuild] [backend^|mcp^|admin^|cs^|web^|all] [/y]
 echo.
 echo   backend = docker compose app service   127.0.0.1:8000
+echo   mcp     = rebuild-only target for docker compose mcp-service
 echo   admin   = frontend-admin container     :3200
 echo   cs      = frontend-cs next dev         :3300
 echo   web     = frontend container           :3100

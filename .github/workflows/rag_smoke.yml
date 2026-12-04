@@ -121,6 +121,15 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
+      auth-redis-test:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
     env:
       PGHOST: localhost
       PGPORT: "5432"
@@ -128,6 +137,10 @@ jobs:
       PGPASSWORD: postgres
       MEMORY_PGDATABASE: agent_memory_test
       BUSINESS_PGDATABASE: agent_business_test
+      MCP_E2E_TEST_PGDATABASE: agent_memory_test
+      MCP_E2E_TEST_BUSINESS_PGDATABASE: agent_business_test
+      MCP_PERSISTENCE_TEST: "1"
+      MCP_TENANT_RATE_LIMIT_TEST_REDIS_URL: redis://127.0.0.1:6380/15
       VECTOR_PGDATABASE: agent_memory_test
       RAG_STORES_PGDATABASE: agent_memory_test
       DOC_REGISTRY_PGDATABASE: agent_memory_test
@@ -175,6 +188,63 @@ jobs:
           python -m pytest tests/test_rag_smoke_path_filter.py \
             backend/tests/api/test_auth_sso.py \
             backend/tests/api/test_admin_mcp_api.py::TestToolListPayload \
+            backend/tests/api/test_admin_mcp_api.py::TestAuthenticatedTransport \
+            backend/tests/api/test_admin_mcp_api.py::TestEgressAllowlist::test_validate_function_exact_wildcard_case_insensitive \
+            backend/tests/api/test_admin_mcp_api.py::TestEgressAllowlist::test_production_egress_allowlist_requires_exact_hosts \
+            backend/tests/services/test_model_config_persistence.py::test_update_provider_invalidates_manual_health_after_credential_rotation \
+            backend/tests/services/test_model_config_persistence.py::test_update_provider_invalidates_only_on_effective_call_config_change \
+            backend/tests/services/test_specialized_model_config.py \
+            backend/tests/api/test_operator_role_rbac.py \
+            backend/tests/test_mcp_dynamic_e2e_guard.py \
+            backend/tests/test_mcp_dynamic_e2e.py \
+            backend/tests/test_mcp_dynamic_idempotency.py \
+            backend/tests/security/test_tool_approval.py \
+            backend/tests/api/test_mcp_user_confirmation.py \
+            backend/tests/api/test_chat_tool_confirmation.py \
+            backend/tests/orchestration/test_request_context.py \
+            backend/tests/test_chat_plan_handoff.py \
+            backend/tests/test_mcp_oauth.py \
+            backend/tests/test_mcp_delegation.py \
+            backend/tests/test_mcp_task_delegation.py \
+            backend/tests/api/test_agent_chat_tasks.py \
+            backend/tests/test_tool_quota_runtime.py \
+            backend/tests/test_zhihu_search_tool.py \
+            backend/tests/travel/test_provider_contracts.py \
+            backend/tests/test_mcp_client_discovery.py \
+            backend/tests/test_mcp_client_response_limit.py \
+            backend/tests/test_mcp_pinned_transport.py \
+            backend/tests/test_mcp_probe_redirect.py \
+            backend/tests/test_url_guard.py \
+            backend/tests/test_planner_tool_search.py \
+            backend/tests/agents/test_planner_critique.py \
+            backend/tests/orchestration/graph/test_tool_selector.py \
+            backend/tests/orchestration/graph/test_tool_selector_discovery.py \
+            backend/tests/evaluation/test_tool_selector_eval_reporting.py \
+            backend/tests/test_mcp_output.py \
+            backend/tests/test_mcp_context_eval.py \
+            backend/tests/evaluation/test_router_candidate_eval.py \
+            backend/tests/test_mcp_server_domains.py \
+            backend/tests/test_mcp_env_documentation.py \
+            backend/tests/test_mcp_prompt_policy.py \
+            backend/tests/mcp_registry/test_health_probe.py \
+            backend/tests/api/test_mcp_health_monitor.py \
+            backend/tests/test_mcp_tenant_rate_limit.py \
+            backend/tests/test_mcp_business_tools.py \
+            backend/tests/test_mcp_protocol.py \
+            backend/tests/test_registry_consistency.py::TestProtocolEndpointParity \
+            backend/tests/mcp_registry/test_specs.py \
+            backend/tests/mcp_registry/test_runtime_merge.py \
+            backend/tests/mcp_registry/test_migration_registration.py \
+            backend/tests/mcp_registry/test_persistent_state.py \
+            backend/tests/test_http_tool_client_idempotency.py \
+            backend/tests/test_train_mcp_tool.py \
+            backend/tests/tool_governance/test_runtime.py::test_idempotency_key_is_bound_from_trusted_request_context \
+            backend/tests/tool_governance/test_runtime.py::test_high_risk_prepare_confirm_and_parameter_change_invalidates_confirmation \
+            backend/tests/tool_governance/test_runtime.py::test_high_risk_prepare_fails_closed_when_confirmation_storage_is_unavailable \
+            backend/tests/tool_governance/test_runtime.py::test_prepare_response_contains_confirmation_details_for_the_caller \
+            backend/tests/tool_governance/test_runtime.py::test_dynamic_mcp_low_risk_write_does_not_require_confirmation \
+            backend/tests/tool_governance/test_runtime.py::test_dynamic_operation_risk_requires_confirmation_only_for_write_action \
+            backend/tests/tool_governance/test_runtime.py::test_operation_fingerprint_changes_when_tool_contract_version_changes \
             backend/tests/api/test_admin_mcp_modular_architecture.py \
             backend/tests/api/test_rbac_modular_architecture.py \
             backend/tests/observability/test_metrics_modular_architecture.py \
@@ -217,6 +287,7 @@ jobs:
             backend/tests/scripts/test_validate_production_secrets.py \
             backend/tests/scripts/test_release_script_identity.py \
             backend/tests/scripts/test_verify_release_gate_readiness.py \
+            backend/tests/scripts/test_verify_release_gate_smoke.py \
             tests/evaluation/test_rag_ci_workflow_contracts.py \
             tests/evaluation/test_rag_runner.py \
             tests/evaluation/test_cs_live_entrypoint.py \
@@ -327,6 +398,7 @@ jobs:
             backend/tests/test_model_override_validation.py \
             backend/tests/orchestration/graph/test_clarify_flow.py \
             backend/tests/orchestration/graph/test_main_conversation_fast_path.py \
+            backend/tests/orchestration/router/test_domain_classifier.py \
             backend/tests/orchestration/router/test_product_scope.py \
             backend/tests/orchestration/router/test_knowledge_followup_routing.py \
             backend/tests/skills/test_rag_skill.py \
@@ -415,6 +487,17 @@ jobs:
             backend/tests/api/test_cs_dashboard_knowledge.py \
             backend/tests/api/test_business_mock_failclosed.py \
             -q --no-cov
+
+      - name: Celery Worker MCP session revocation E2E (isolated)
+        env:
+          AUTH_REDIS_ENABLED: "true"
+          AUTH_REDIS_URL: redis://127.0.0.1:6380/14
+          REDIS_ENABLED: "false"
+          CELERY_BROKER_URL: redis://127.0.0.1:6380/12
+          CELERY_RESULT_BACKEND: redis://127.0.0.1:6380/13
+          MCP_WORKER_CONTROL_REDIS_URL: redis://127.0.0.1:6380/15
+          MCP_WORKER_DELEGATION_TEST: "1"
+        run: python -m pytest backend/tests/test_mcp_worker_revocation.py -q --no-cov
 
       - name: Declare skipped real-API scope
         env:

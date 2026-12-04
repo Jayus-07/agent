@@ -9,6 +9,8 @@
 6. 驳回 → 不放行
 7. 不同指纹 → 不同审批单
 """
+import time
+
 import pytest
 
 from backend.security import tool_approval
@@ -25,10 +27,26 @@ from backend.security.tool_approval import (
 @pytest.fixture()
 def memory_store():
     """强制使用全新内存存储（隔离 DB，测试可重复）。"""
+    previous_store = tool_approval._store
+    previous_degraded = tool_approval._store_degraded
     store = _MemoryApprovalStore()
     tool_approval._store = store
+    tool_approval._store_degraded = False
     yield store
+    tool_approval._store = previous_store
+    tool_approval._store_degraded = previous_degraded
+
+
+@pytest.fixture()
+def clean_store_state():
+    """为存储恢复测试隔离全局单例状态。"""
+    previous_store = tool_approval._store
+    previous_degraded = tool_approval._store_degraded
     tool_approval._store = None
+    tool_approval._store_degraded = False
+    yield
+    tool_approval._store = previous_store
+    tool_approval._store_degraded = previous_degraded
 
 
 @pytest.fixture(autouse=True)
@@ -160,6 +178,89 @@ class TestIdentityBinding:
         assert len(pending) == 2
         assert {r["user_id"] for r in pending} == {"u1", "u2"}
 
+    def test_user_confirmation_is_actor_tenant_fingerprint_bound_and_one_time(
+        self, memory_store,
+    ):
+        from backend.core.tool_governance.models import OperationPreview
+        from backend.security.tool_approval import (
+            confirm_user_request,
+            consume_user_confirmation,
+            is_user_confirmation_approved,
+            prepare_user_confirmation,
+        )
+
+        preview = OperationPreview(
+            confirmation_id="b26a6251f4664c30a83ff999bf268c33",
+            capability="mcp.dynamic.issue_tracker",
+            operation="update",
+            reason="更新工单",
+            target={"ticket": "T-123"},
+            impact={"irreversible": False},
+            preview={"arguments": {"action": "update", "ticket": "T-123"}},
+            args_hash="f" * 64,
+            expires_at=time.time() + 60,
+            tool_spec_version=3,
+        )
+        prepared = prepare_user_confirmation(
+            preview, user_id="user-a", tenant_id="tenant-a",
+        )
+        assert prepared.confirmation_id == preview.confirmation_id
+
+        assert confirm_user_request(
+            preview.confirmation_id, user_id="user-b", tenant_id="tenant-a",
+        ) is None
+        assert confirm_user_request(
+            preview.confirmation_id, user_id="user-a", tenant_id="tenant-b",
+        ) is None
+        confirmed = confirm_user_request(
+            preview.confirmation_id, user_id="user-a", tenant_id="tenant-a",
+        )
+        assert confirmed is not None
+        assert is_user_confirmation_approved(
+            preview.confirmation_id, preview.args_hash,
+            user_id="user-a", tenant_id="tenant-a",
+        )
+        assert not is_user_confirmation_approved(
+            preview.confirmation_id, "0" * 64,
+            user_id="user-a", tenant_id="tenant-a",
+        )
+        assert not consume_user_confirmation(
+            preview.confirmation_id, preview.args_hash,
+            user_id="user-b", tenant_id="tenant-a",
+        )
+        assert consume_user_confirmation(
+            preview.confirmation_id, preview.args_hash,
+            user_id="user-a", tenant_id="tenant-a",
+        )
+        assert not consume_user_confirmation(
+            preview.confirmation_id, preview.args_hash,
+            user_id="user-a", tenant_id="tenant-a",
+        )
+        assert memory_store.list(tenant_id="tenant-a") == []
+
+    def test_expired_confirmation_cannot_be_confirmed(self, memory_store):
+        from backend.core.tool_governance.models import OperationPreview
+        from backend.security.tool_approval import (
+            confirm_user_request,
+            prepare_user_confirmation,
+        )
+
+        preview = OperationPreview(
+            confirmation_id="0bb3e95fb48b4a16b4bb0d98f10c5d83",
+            capability="mcp.dynamic.issue_tracker",
+            operation="delete",
+            reason="删除工单",
+            target={}, impact={"irreversible": True}, preview={"arguments": {}},
+            args_hash="e" * 64, expires_at=time.time() - 1,
+            tool_spec_version=3,
+        )
+        prepare_user_confirmation(
+            preview, user_id="user-a", tenant_id="tenant-a",
+        )
+        assert confirm_user_request(
+            preview.confirmation_id, user_id="user-a", tenant_id="tenant-a",
+        ) is None
+
     def test_empty_user_normalized_to_default(self, memory_store):
         """user_id 缺省归一为 default：同参数两次触发复用同一单。"""
         r1 = ensure_approved("send_email", "send", "", {"to": "a@b.c"})
@@ -211,3 +312,98 @@ class TestListToolFilter:
 
         ensure_approved("execute_sql_tool", "update", user_id="u1", detail={"sql": "UPDATE x"})
         assert list_requests(tool="email.send") == []
+
+
+class TestApprovalStoreRecovery:
+    def test_required_durable_store_retries_after_initial_failure(
+        self, monkeypatch, clean_store_state,
+    ):
+        from backend.security.tool_approval import ApprovalStorageUnavailableError
+
+        durable_store = object()
+        attempts = 0
+
+        def create_store():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("temporary database outage")
+            return durable_store
+
+        monkeypatch.setattr(tool_approval, "_PgApprovalStore", create_store)
+
+        with pytest.raises(ApprovalStorageUnavailableError):
+            tool_approval.get_store(require_durable=True)
+        assert tool_approval.is_degraded()
+
+        assert tool_approval.get_store(require_durable=True) is durable_store
+        assert not tool_approval.is_degraded()
+        assert attempts == 2
+
+    def test_durable_retry_replaces_memory_fallback_after_recovery(
+        self, monkeypatch, clean_store_state,
+    ):
+        durable_store = object()
+        attempts = 0
+
+        def create_store():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("temporary database outage")
+            return durable_store
+
+        monkeypatch.setattr(tool_approval, "_PgApprovalStore", create_store)
+
+        memory_store = tool_approval.get_store()
+        assert isinstance(memory_store, _MemoryApprovalStore)
+        assert tool_approval.is_degraded()
+
+        assert tool_approval.get_store(require_durable=True) is durable_store
+        assert tool_approval._store is durable_store
+        assert not tool_approval.is_degraded()
+        assert attempts == 2
+
+    def test_admin_decision_fails_closed_while_store_is_unavailable(
+        self, monkeypatch, clean_store_state,
+    ):
+        from backend.security.tool_approval import ApprovalStorageUnavailableError
+
+        def unavailable_store():
+            raise RuntimeError("database unavailable")
+
+        monkeypatch.setattr(tool_approval, "_PgApprovalStore", unavailable_store)
+        memory_store = tool_approval.get_store()
+        memory_store.create("write_tool", "update", "fp", {}, "user-1")
+
+        with pytest.raises(ApprovalStorageUnavailableError):
+            tool_approval.decide_request("memory-only", approve=True)
+
+        assert tool_approval.is_degraded()
+        assert memory_store.list(status=STATUS_PENDING)
+
+    def test_runtime_connection_failure_uses_storage_unavailable_error(self):
+        from psycopg import OperationalError
+
+        from backend.security.tool_approval import (
+            ApprovalStorageUnavailableError,
+            _PgApprovalStore,
+        )
+
+        class FailingLease:
+            def __enter__(self):
+                raise OperationalError("database temporarily unavailable")
+
+            def __exit__(self, *_args):
+                return False
+
+        class FailingPool:
+            def connection(self):
+                return FailingLease()
+
+        store = _PgApprovalStore.__new__(_PgApprovalStore)
+        store._pool = FailingPool()
+
+        with pytest.raises(ApprovalStorageUnavailableError):
+            with store._cursor():
+                pytest.fail("unavailable database must not yield a cursor")

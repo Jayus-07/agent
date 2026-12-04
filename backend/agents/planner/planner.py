@@ -19,12 +19,13 @@ Tool 选择由 Supervisor + ToolRegistry 完成。
 import copy
 import hashlib
 import json
+import re
 
 from backend.infra.cache import get_cache
 from backend.infra.llm import llm
-from backend.observability.alerts import log_degradation, make_alert
 from backend.orchestration.capability_registry import format_params_schema, tool_registry
 from backend.prompts.planner import build_output_example, is_knowledge_question
+from backend.security.mcp_prompt_policy import append_mcp_untrusted_data_policy
 from backend.shared.logger import logger
 
 
@@ -42,6 +43,8 @@ def _cache_key(question: str, kb_id: str, product_id: str = "", domain: str = ""
 
 
 _planner_cache = get_cache("planner", ttl=300)
+
+_DEFERRED_SCHEMA_SUMMARY_MAX_CHARS = 28
 
 
 def _planner_visible_capabilities() -> tuple[str, ...]:
@@ -74,7 +77,73 @@ def _authorized_visible_capabilities(product_id: str, domain: str) -> tuple[str,
 # Planner 节点
 # =====================================================
 
-def _format_capabilities_schema(visible: tuple[str, ...] | None = None) -> str:
+def _schema_candidate_names(
+    visible: tuple[str, ...],
+    router_candidates: list[dict],
+    *,
+    top_k: int,
+    threshold: int = 20,
+    pinned_names: tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    """大目录仅为授权计划工具和 Router Top-K 加载完整 Schema。"""
+    if len(visible) <= threshold:
+        return tuple(visible)
+
+    allowed = set(visible)
+    selected = []
+    seen = set()
+    for value in pinned_names:
+        name = str(value or "")
+        if name in allowed and name not in seen:
+            selected.append(name)
+            seen.add(name)
+
+    router_limit = max(1, int(top_k))
+    router_seen = set()
+    router_count = 0
+    for candidate in router_candidates:
+        if not isinstance(candidate, dict):
+            continue
+        name = str(candidate.get("name") or "")
+        if name not in allowed or name in router_seen:
+            continue
+        router_seen.add(name)
+        router_count += 1
+        if name not in seen:
+            selected.append(name)
+            seen.add(name)
+        if router_count >= router_limit:
+            break
+    return tuple(selected)
+
+
+def _plan_capability_names(plan: dict | None) -> tuple[str, ...]:
+    """当前计划中实际使用的工具，供复核/修订提示优先加载 Schema。"""
+    nodes = plan.get("nodes") if isinstance(plan, dict) else None
+    if not isinstance(nodes, dict):
+        return ()
+    return tuple(dict.fromkeys(
+        str(node.get("capability") or "")
+        for node in nodes.values()
+        if isinstance(node, dict) and node.get("capability")
+    ))
+
+
+def _deferred_schema_summary(description: str) -> str:
+    """给未命中的能力保留一句短摘要，完整描述在命中后再加载。"""
+    summary = " ".join(str(description or "").split())
+    sentence_end = re.search(r"[。！？.!?]", summary)
+    if sentence_end:
+        summary = summary[:sentence_end.end()]
+    if len(summary) > _DEFERRED_SCHEMA_SUMMARY_MAX_CHARS:
+        summary = summary[:_DEFERRED_SCHEMA_SUMMARY_MAX_CHARS - 1].rstrip() + "…"
+    return summary
+
+
+def _format_capabilities_schema(
+    visible: tuple[str, ...] | None = None,
+    schema_candidates: tuple[str, ...] | None = None,
+) -> str:
     """格式化 Planner 可见 capability 的 schema 为 prompt 用。
 
     注：依赖 tool_registry 保留在 planner.py 而非 prompts/planner.py
@@ -86,11 +155,28 @@ def _format_capabilities_schema(visible: tuple[str, ...] | None = None) -> str:
     `visible` 传入 `_authorized_visible_capabilities` 的结果（产品授权
     过滤后）——未传时退回 manifest 全量可见集（仅供离线/单测）。
     """
+    visible_names = tuple(
+        visible if visible is not None else _planner_visible_capabilities()
+    )
+    candidate_set = (
+        set(visible_names) if schema_candidates is None
+        else set(schema_candidates) & set(visible_names)
+    )
+    ordered_names = list(visible_names)
+    if schema_candidates is not None:
+        ordered_names = [
+            name for name in schema_candidates if name in candidate_set
+        ] + [name for name in visible_names if name not in candidate_set]
+
     lines = []
-    for cap_name in (visible if visible is not None
-                     else _planner_visible_capabilities()):
+    deferred = []
+    for cap_name in ordered_names:
         schema = tool_registry.get_schema(cap_name)
         if not schema:
+            continue
+        if cap_name not in candidate_set:
+            description = _deferred_schema_summary(schema.get("description"))
+            deferred.append(f"- {cap_name}: {description}")
             continue
         lines.append(f"### {cap_name}")
         lines.append(f"描述: {schema['description']}")
@@ -99,7 +185,33 @@ def _format_capabilities_schema(visible: tuple[str, ...] | None = None) -> str:
         if "示例" in schema:
             lines.append(f"示例: {json.dumps(schema['示例'], ensure_ascii=False)}")
         lines.append("")
+    if deferred:
+        lines.append("## 其他可用能力（只展示名称和摘要，参数 Schema 按需加载）")
+        lines.extend(deferred)
     return "\n".join(lines)
+
+
+def _format_capabilities_schema_for_context(
+    visible: tuple[str, ...],
+    router_candidates: list[dict] | None,
+    *,
+    plan: dict | None = None,
+) -> str:
+    """复核/修订时复用 Planner 的延迟加载规则。"""
+    if not isinstance(router_candidates, list):
+        router_candidates = []
+    from backend.config import TOOL_SELECTOR_MAX_CANDIDATES
+
+    schema_candidates = _schema_candidate_names(
+        visible,
+        router_candidates,
+        top_k=TOOL_SELECTOR_MAX_CANDIDATES,
+        pinned_names=_plan_capability_names(plan),
+    )
+    return _format_capabilities_schema(
+        visible,
+        schema_candidates if len(visible) > 20 else None,
+    )
 
 
 def _format_schema_overview() -> str:
@@ -124,6 +236,38 @@ def _format_schema_overview() -> str:
     for schema in sorted(by_schema):
         lines.append(f"  {schema}: " + "、".join(by_schema[schema]))
     return "\n".join(lines)
+
+
+def _render_planner_system_prompt(
+    *,
+    schema_overview: str,
+    capabilities_schema: str,
+    output_example: str,
+    cap_example: str,
+) -> str:
+    """渲染 Planner 模板，并追加代码固定的工具数据边界。"""
+    from backend.prompts.service import prompt_service
+
+    try:
+        rendered = prompt_service.render_sync(
+            "planner.system",
+            schema_overview=schema_overview,
+            capabilities_schema=capabilities_schema,
+            output_example=output_example,
+            # v1 DB 模板仍引用 cap_example；v2 已由 output_example 内嵌。
+            # renderer 按模板实际所需取变量，v1/v2 同一调用并存。
+            cap_example=cap_example,
+        ).text
+    except Exception:
+        from backend.prompts.planner import PLANNER_SYSTEM
+
+        rendered = PLANNER_SYSTEM.format(
+            schema_overview=schema_overview,
+            capabilities_schema=capabilities_schema,
+            output_example=output_example,
+            cap_example=cap_example,
+        )
+    return append_mcp_untrusted_data_policy(rendered)
 
 
 def planner_node(state: dict) -> dict:
@@ -163,13 +307,37 @@ def planner_node(state: dict) -> dict:
 
     # ── 2026-08-11: Router candidates hint ──
     router_decision = state.get("route_decision") or {}
-    router_candidates = router_decision.get("candidates", []) if isinstance(router_decision, dict) else []
+    router_candidates = (
+        router_decision.get("candidates", [])
+        if isinstance(router_decision, dict) else []
+    )
+    if not isinstance(router_candidates, list):
+        router_candidates = []
+    from backend.config import TOOL_SELECTOR_MAX_CANDIDATES
+
+    schema_candidates = _schema_candidate_names(
+        visible,
+        router_candidates,
+        top_k=TOOL_SELECTOR_MAX_CANDIDATES,
+    )
+    defer_schemas = len(visible) > 20
+    if defer_schemas:
+        selected_names = set(schema_candidates)
+        router_candidates = [
+            candidate for candidate in router_candidates
+            if isinstance(candidate, dict)
+            and candidate.get("name") in selected_names
+        ]
     router_hint_text = ""
     if router_candidates:
         caps_text = ", ".join(
-            f"{c['name']}({c['score']:.2f})" for c in router_candidates
+            f"{c['name']}({float(c.get('score') or 0):.2f})"
+            for c in router_candidates if isinstance(c, dict)
         )
-        router_hint_text = f"\n\n【Router 建议】以下能力可能相关（仅供参考，可扩展）：{caps_text}"
+        if caps_text:
+            router_hint_text = (
+                f"\n\n【Router 建议】以下能力可能相关（仅供参考，可扩展）：{caps_text}"
+            )
 
     # ── P2 性能优化：缓存命中 → 跳过 LLM ──
     from backend.prompts.service import prompt_service
@@ -204,30 +372,28 @@ def planner_node(state: dict) -> dict:
             return {"plan": cached}
         logger.warning("[Planner] 缓存计划契约无效，重新请求模型")
 
-    capabilities_schema = _format_capabilities_schema(visible)
+    capabilities_schema = _format_capabilities_schema(
+        visible,
+        schema_candidates if defer_schemas else None,
+    )
+    if defer_schemas:
+        full_schema_count = sum(
+            1 for name in schema_candidates if name in set(visible)
+        )
+        logger.info(
+            "[Planner] 按需加载能力 Schema: authorized=%s full=%s chars=%s",
+            len(visible), full_schema_count, len(capabilities_schema),
+        )
     cap_example = visible[0] if visible else "rag.search"
     schema_overview = _format_schema_overview()
     output_example = build_output_example(cap_example)
 
-    try:
-        r = prompt_service.render_sync(
-            "planner.system",
-            schema_overview=schema_overview,
-            capabilities_schema=capabilities_schema,
-            output_example=output_example,
-            # v1 DB 模板仍引用 cap_example；v2 已由 output_example 内嵌。
-            # renderer 按模板实际所需取变量，v1/v2 同一调用并存。
-            cap_example=cap_example,
-        )
-        prompt = r.text
-    except Exception:
-        from backend.prompts.planner import PLANNER_SYSTEM
-        prompt = PLANNER_SYSTEM.format(
-            schema_overview=schema_overview,
-            capabilities_schema=capabilities_schema,
-            output_example=output_example,
-            cap_example=cap_example,
-        )
+    prompt = _render_planner_system_prompt(
+        schema_overview=schema_overview,
+        capabilities_schema=capabilities_schema,
+        output_example=output_example,
+        cap_example=cap_example,
+    )
     user_msg = f"用户问题: {question}{router_hint_text}\n\n请输出 JSON:"
 
     logger.info(f"[Planner] 分析问题: {question[:80]}...")

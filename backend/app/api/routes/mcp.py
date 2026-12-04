@@ -11,10 +11,14 @@ ContextVar 身份执行（rag：RagAuthorization；sql：策略链 fail-closed�
 """
 from typing import Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from backend.app.api.identity import Identity, require_identity
+from backend.app.api.identity import (
+    Identity,
+    require_identity,
+    require_product_identity,
+)
 from mcp_servers.manager import manager
 from backend.shared.logger import logger
 
@@ -43,6 +47,7 @@ async def list_servers():
 class CallRequest(BaseModel):
     tool_name: str
     params: dict = {}
+    confirmation_id: str = ""
 
 
 def _params_fingerprint(params: dict) -> str:
@@ -75,6 +80,8 @@ async def call_tool(
         set_tool_permissions,
         set_tool_roles,
         set_tool_tenant_id,
+        set_tool_confirmation_id,
+        set_tool_idempotency_key,
         set_tool_user_id,
     )
 
@@ -86,7 +93,41 @@ async def call_tool(
     set_tool_tenant_id(ident.tenant_id)
     set_tool_roles(ident.roles or ())
     set_tool_permissions(ident.permissions)
+    set_tool_confirmation_id(
+        req.confirmation_id or request.headers.get("X-Tool-Confirmation-ID", "")
+    )
+    set_tool_idempotency_key(request.headers.get("Idempotency-Key", ""))
     logger.info(f"[MCP] call {req.tool_name} "
                 f"params({_params_fingerprint(req.params)}) "
                 f"actor={ident.user_id} tenant={ident.tenant_id or '-'}")
     return manager.route(req.tool_name, req.params)
+
+
+@router.post("/confirmations/{confirmation_id}/confirm")
+async def confirm_tool_operation(
+    confirmation_id: str,
+    ident: Identity = Depends(require_product_identity),
+):
+    """发起用户确认自己租户内的高风险操作；确认后客户端需原参重试。"""
+    from backend.security.tool_approval import (
+        ApprovalStorageUnavailableError,
+        confirm_user_request,
+    )
+
+    try:
+        preview = confirm_user_request(
+            confirmation_id,
+            user_id=ident.user_id,
+            tenant_id=ident.tenant_id,
+        )
+    except ApprovalStorageUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="无法校验确认记录，高风险操作未放行；请稍后重试",
+        ) from None
+    if preview is None:
+        # 不区分不存在、他人记录、过期和已处理，避免枚举确认单。
+        raise HTTPException(status_code=404, detail="确认记录不存在、已过期或已处理")
+    return {"confirmed": True, "confirmation": preview.to_dict()}

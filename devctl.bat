@@ -7,7 +7,7 @@ setlocal
 ::   devctl.bat start   [backend^|admin^|web^|all]
 ::   devctl.bat stop    [backend^|admin^|web^|all] [/y]
 ::   devctl.bat restart [backend^|admin^|web^|all] [/y]
-::   devctl.bat rebuild [backend^|admin^|web^|all] [/y]
+::   devctl.bat rebuild [backend^|mcp^|admin^|web^|all] [/y]
 ::                                  - rebuild the selected code services;
 ::                                    defaults to all
 ::   shortcuts: dev-start.bat / dev-stop.bat / dev-restart.bat / dev-rebuild.bat

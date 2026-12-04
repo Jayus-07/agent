@@ -541,6 +541,7 @@ class BaseSkill(ABC):
         # 重新合并；候选和 intent_fit 也只从上游选择快照读取。
         from backend.core.tool_governance.guard import ToolCallRequest, governance_runtime
         from backend.core.tool_governance.registry import get_tool_spec
+        from backend.core.request_context import get_tool_confirmation_id
 
         governance_spec = get_tool_spec(cap)
         auto_names = set(governance_spec.auto_params) if governance_spec else set()
@@ -556,7 +557,11 @@ class BaseSkill(ABC):
             intent_fit=str(state.get("tool_intent_fit") or "match"),
             selection_reason=str(selection.get("selection_reason") or ""),
             runtime_injected=injected_params,
-            confirmation_id=str(state.get("tool_confirmation_id") or ""),
+            confirmation_id=str(
+                state.get("tool_confirmation_id")
+                or get_tool_confirmation_id()
+                or ""
+            ),
             idempotency_key=str(params.get("idempotency_key") or ""),
         )
         if governance_spec is None:
@@ -676,6 +681,13 @@ class BaseSkill(ABC):
 
         # ── 失败/降级分支：按 criticality 决定 workflow 走向（§8/§15/§16）──
         user_msg = result.user_friendly_message()
+        pending_confirmation = (
+            result.error_code == "confirmation_required"
+            and isinstance(result.data, dict)
+            and result.data.get("confirmation_required") is True
+        )
+        if pending_confirmation:
+            user_msg = result.error_message or "该操作尚未执行，需要当前用户确认"
         sr["needs_verification"] = bool(
             result.fallback_used == "check_operation_status")
 
@@ -699,9 +711,16 @@ class BaseSkill(ABC):
             result.original_exception or RuntimeError(user_msg),
             source="skill",
         ).to_dict()
-        sr.update(status="failed", output=None, error=user_msg,
-                  error_type=_status_to_error_type(result.status, result.error_code or ""),
+        sr.update(status="failed",
+                  output=result.data if pending_confirmation else None,
+                  error=user_msg,
+                  error_type=(
+                      "approval_required" if pending_confirmation
+                      else _status_to_error_type(result.status, result.error_code or "")
+                  ),
                   error_protocol=error_protocol, finished_at=time.time())
+        if pending_confirmation:
+            sr["lifecycle"] = "pending_confirmation"
         _record_skill_failure(self.name, result.status, result.error_code or "")
         step_results[sr["step_id"]] = dict(sr)
 

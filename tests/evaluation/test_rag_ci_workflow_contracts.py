@@ -19,6 +19,18 @@ def test_rag_required_gate_and_cost_artifacts_follow_ci_contract():
     # The stable required check distinguishes offline deferral from an actual
     # Live pass; a skipped paid job alone is never reported as Live success.
     assert "rag-smoke-gate:\n    name: RAG Smoke (8 cases)" in smoke
+    # 动态 MCP 跨租户与 Schema 漂移 E2E 必须运行在 PR 的隔离数据库门禁中。
+    assert "backend/tests/test_mcp_dynamic_e2e.py" in smoke
+    # 用户登出后的 OBO 拒绝必须由独立真实 Celery Worker 和 CI Redis 验收。
+    worker_step = smoke.split(
+        "- name: Celery Worker MCP session revocation E2E (isolated)", 1,
+    )[1].split("- name:", 1)[0]
+    assert "backend/tests/test_mcp_worker_revocation.py" in worker_step
+    assert "MCP_WORKER_DELEGATION_TEST: \"1\"" in worker_step
+    assert "AUTH_REDIS_URL: redis://127.0.0.1:6380/14" in worker_step
+    assert "CELERY_BROKER_URL: redis://127.0.0.1:6380/12" in worker_step
+    assert "CELERY_RESULT_BACKEND: redis://127.0.0.1:6380/13" in worker_step
+    assert "MCP_WORKER_CONTROL_REDIS_URL: redis://127.0.0.1:6380/15" in worker_step
     assert "needs: [detect-changes, rag-smoke-pr-static, rag-smoke]" in smoke
     assert "if: ${{ always() }}" in smoke
     assert 'PR_PREFLIGHT_RESULT" != "success" || "$SMOKE_RESULT" != "skipped"' in smoke
@@ -47,7 +59,11 @@ def test_rag_required_gate_and_cost_artifacts_follow_ci_contract():
     assert "EVAL_MULTIQUERY: ${{ inputs.multiquery }}" in smoke
     assert 'if [[ "$EVAL_MULTIQUERY" == "true" ]]; then' in smoke
     assert 'MULTIQUERY_ARGS+=(--multiquery)' in smoke
-    assert 'if [[ "$EVENT_NAME" == "push" && "$BASE_SHA" == "0000000000000000000000000000000000000000" ]]; then' in smoke
+    assert (
+        'if [[ "$EVENT_NAME" == "push" && "$BASE_SHA" == '
+        '"0000000000000000000000000000000000000000" ]]; then'
+        in smoke
+    )
     assert "BASE_SHA\" || -z \"$HEAD_SHA" in smoke
     assert "git diff --name-only \"$BASE_SHA\" \"$HEAD_SHA\" > \"$changed_paths\"" in smoke
     assert (
@@ -122,6 +138,69 @@ def _cost_attribution_script(workflow: str) -> str:
     script_start += len("python - <<'PY'\n")
     script_end = workflow.index("\n          PY", script_start)
     return textwrap.dedent(workflow[script_start:script_end])
+
+
+def test_mcp_health_monitor_regressions_run_in_pr_smoke_with_database():
+    """MCP 健康巡检单测和数据库集成测试必须留在免费 PR Smoke。"""
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/rag_smoke.yml").read_text(encoding="utf-8")
+    )
+    job = workflow["jobs"]["rag-smoke-pr-static"]
+    commands = "\n".join(
+        f"{step.get('name', '')}\n{step.get('run', '')}"
+        for step in job.get("steps", [])
+    )
+
+    assert "postgres" in job.get("services", {})
+    assert "backend/tests/mcp_registry/test_health_probe.py" in commands
+    assert "backend/tests/api/test_mcp_health_monitor.py" in commands
+    assert commands.index("Initialize isolated database") < commands.index(
+        "Targeted regression tests"
+    )
+
+
+def test_summary_embedding_lineage_regressions_run_in_pr_smoke():
+    """文档摘要向量的模型身份与处理运行归属必须保留在 PR Smoke。"""
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/rag_smoke.yml").read_text(encoding="utf-8")
+    )
+    job = workflow["jobs"]["rag-smoke-pr-static"]
+    commands = "\n".join(
+        step.get("run", "")
+        for step in job.get("steps", [])
+        if isinstance(step, dict)
+    )
+
+    assert (
+        "backend/tests/rag/test_doc_summary_embedding_lineage.py::"
+        "test_incremental_indexer_exposes_embedding_identity_without_embedder"
+    ) in commands
+    assert (
+        "backend/tests/rag/test_doc_summary_embedding_lineage.py::"
+        "test_doc_summary_embedding_is_bound_to_processing_run"
+    ) in commands
+
+
+def test_mcp_boundary_regressions_run_in_pr_smoke():
+    """MCP 出站与调用方边界回归必须列在免费 PR Smoke 命令中。"""
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/rag_smoke.yml").read_text(encoding="utf-8")
+    )
+    job = workflow["jobs"]["rag-smoke-pr-static"]
+    commands = "\n".join(
+        step.get("run", "")
+        for step in job.get("steps", [])
+        if isinstance(step, dict)
+    )
+
+    for required in (
+        "backend/tests/api/test_admin_mcp_api.py::TestEgressAllowlist::test_validate_function_exact_wildcard_case_insensitive",
+        "backend/tests/api/test_admin_mcp_api.py::TestEgressAllowlist::test_production_egress_allowlist_requires_exact_hosts",
+        "backend/tests/test_tool_quota_runtime.py",
+        "backend/tests/test_zhihu_search_tool.py",
+        "backend/tests/travel/test_provider_contracts.py",
+    ):
+        assert required in commands, f"rag_smoke 缺少 MCP 调用边界回归：{required}"
 
 
 def test_cost_artifacts_mark_unpriced_calls_unverified(tmp_path, monkeypatch):
@@ -300,12 +379,45 @@ def test_production_release_workflows_auto_deploy_verified_main_digests():
     assert 'github.event_name == \'workflow_run\'' in deploy_text
     assert '"$latest_main_sha" != "$IMAGE_SHA"' in deploy_text
     assert '--repo "$GITHUB_REPOSITORY"' in deploy_text
-    assert (
-        'optional = ("PROMETHEUS_URL", "PROMETHEUS_BEARER_TOKEN")'
-        in deploy_text
-    )
+    optional_block = deploy_text.split("optional = (", 1)[1].split(")", 1)[0]
+    assert '"PROMETHEUS_URL"' in optional_block
+    assert '"PROMETHEUS_BEARER_TOKEN"' in optional_block
+    for name in (
+        "MCP_OAUTH_ISSUER_URL",
+        "MCP_OAUTH_RESOURCE_URL",
+        "MCP_OAUTH_RESOURCE_URL_KNOWLEDGE",
+        "MCP_OAUTH_RESOURCE_URL_DATA",
+        "MCP_OAUTH_RESOURCE_URL_RESULTS",
+    ):
+        assert f'"{name}"' in optional_block
+    assert "MCP_OAUTH_CLIENT_SECRET" not in optional_block
     assert "runtime_names =" in deploy_text
     release_text = release_path.read_text(encoding="utf-8")
+    assert "scripts/select_compose_release_services.py" in release_text
+    assert 'COMPOSE_SERVICES="$(docker compose config --services)"' in release_text
+    assert (
+        'RELEASE_SERVICES="$(printf \'%s\\n\' "$COMPOSE_SERVICES" '
+        '| python scripts/select_compose_release_services.py)"'
+        in release_text
+    )
+    assert 'PRE_GATE_SERVICE_ARGS+=("$service")' in release_text
+    assert 'docker compose up -d --no-build "${PRE_GATE_SERVICE_ARGS[@]}"' in release_text
+    assert 'docker compose up -d "${PRE_GATE_SERVICE_ARGS[@]}"' in release_text
+    assert 'docker compose up -d --no-build apisix' in release_text
+    assert 'docker compose up -d apisix' in release_text
+    assert "mcp_topology=$MCP_TOPOLOGY" in release_text
+    assert release_text.index(
+        'docker compose up -d --no-build "${PRE_GATE_SERVICE_ARGS[@]}"'
+    ) < release_text.index(
+        'docker inspect --format \'{{.State.Health.Status}}\' "$container_id"'
+    ) < release_text.index(
+        'docker compose up -d --no-build apisix'
+    ) < release_text.index(
+        'docker compose --profile mcp-domains stop "$service"'
+    )
+    assert "保留旧拓扑" in release_text
+    assert "TARGET_MCP_SERVICES=(mcp-knowledge mcp-data mcp-results)" in release_text
+    assert "TARGET_MCP_SERVICES=(mcp-service)" in release_text
     assert 'if [ -z "${GIT_COMMIT:-}" ]' in release_text
     assert '"$GIT_COMMIT"*) ;;' in release_text
     assert 'if [ "$SKIP_BUILD" = "true" ]; then' in release_text
@@ -319,6 +431,11 @@ def test_production_release_workflows_auto_deploy_verified_main_digests():
     env_template_text = env_template.read_text(encoding="utf-8")
     assert "LLM_BUDGET_MODE=observe" in env_template_text
     assert "validate_production_env.py" in deploy_text
+    assert "COMPOSE_PROFILES: mcp-domains" in deploy_text
+    pull_command = deploy_text.split("docker compose pull \\\n", 1)[1].split("\n\n", 1)[0]
+    for service in ("mcp-knowledge", "mcp-data", "mcp-results"):
+        assert service in pull_command
+    assert "mcp-service" not in pull_command
 
     migration_gate_text = (ROOT / "backend/scripts/verify_release_gate.py").read_text(
         encoding="utf-8"
@@ -336,6 +453,9 @@ def test_production_release_workflows_auto_deploy_verified_main_digests():
         "app",
         "rag-service",
         "mcp-service",
+        "mcp-knowledge",
+        "mcp-data",
+        "mcp-results",
         "business-mock",
         "agent-worker",
         "rag-index-worker",
@@ -354,6 +474,11 @@ def test_production_release_workflows_auto_deploy_verified_main_digests():
         services[name]["image"] == "${IMAGE_BACKEND:?IMAGE_BACKEND is required}"
         for name in backend_services
     )
+    production_compose = (ROOT / "部署/prod-4c8g/docker-compose.4c8g.yml").read_text(
+        encoding="utf-8"
+    )
+    for name in ("mcp-knowledge", "mcp-data", "mcp-results"):
+        assert f"  {name}:\n    <<: *production" in production_compose
     frontend_images = {
         "frontend": "${IMAGE_FRONTEND:?IMAGE_FRONTEND is required}",
         "frontend-admin": "${IMAGE_ADMIN:?IMAGE_ADMIN is required}",
@@ -366,14 +491,72 @@ def test_production_release_workflows_auto_deploy_verified_main_digests():
     assert "docker compose up -d --no-build" in release_text
 
 
+def test_release_service_selection_keeps_one_mcp_topology():
+    selector = ROOT / "scripts/select_compose_release_services.py"
+
+    def select(service_names):
+        return subprocess.run(
+            [sys.executable, str(selector)],
+            input="\n".join(service_names),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    compat = select(["app", "mcp-service", "postgres"])
+    assert compat.returncode == 0
+    assert compat.stdout.splitlines() == ["app", "mcp-service", "postgres"]
+
+    domains = select([
+        "app",
+        "mcp-service",
+        "mcp-knowledge",
+        "mcp-data",
+        "mcp-results",
+        "postgres",
+    ])
+    assert domains.returncode == 0
+    assert domains.stdout.splitlines() == [
+        "app",
+        "mcp-knowledge",
+        "mcp-data",
+        "mcp-results",
+        "postgres",
+    ]
+
+    incomplete = select(["app", "mcp-service", "mcp-knowledge", "postgres"])
+    assert incomplete.returncode == 1
+    assert incomplete.stdout == ""
+
+
+def _valid_production_env_text(valid_key):
+    return f"""LLM_BUDGET_MODE=observe
+SECRETS_ENCRYPTION_KEY={valid_key}
+ENVIRONMENT=production
+MCP_PROTOCOL_AUTH_MODE=oauth
+TOOL_APPROVAL_MODE=required
+MCP_OAUTH_ISSUER_URL=https://identity.example.com/issuer
+MCP_OAUTH_RESOURCE_URL=https://mcp.example.com/mcp
+MCP_OAUTH_RESOURCE_URL_KNOWLEDGE=https://mcp.example.com/mcp/domains/knowledge
+MCP_OAUTH_RESOURCE_URL_DATA=https://mcp.example.com/mcp/domains/data
+MCP_OAUTH_RESOURCE_URL_RESULTS=https://mcp.example.com/mcp/domains/results
+MCP_OAUTH_INTROSPECTION_URL=https://identity.example.com/introspect
+MCP_OAUTH_CLIENT_ID=mcp-production
+MCP_OAUTH_CLIENT_SECRET=example-ci-client-secret
+MCP_ALLOWED_HOSTS=
+MCP_EGRESS_ALLOWLIST=mcp.example.com,mcp-backup.example.net
+COMPOSE_PROFILES=mcp-domains
+"""
+
+
 def test_production_env_preflight_checks_mode_and_encryption_key(tmp_path):
     validator = ROOT / ".github/scripts/validate_production_env.py"
     valid_key = base64.urlsafe_b64encode(b"x" * 32).decode("ascii")
     env_file = tmp_path / ".env.production"
-    env_file.write_text(
-        f"LLM_BUDGET_MODE=observe\nSECRETS_ENCRYPTION_KEY={valid_key}\n",
-        encoding="utf-8",
-    )
+    valid_env = _valid_production_env_text(valid_key)
+    env_file.write_text(valid_env, encoding="utf-8")
 
     valid = subprocess.run(
         [sys.executable, str(validator), str(env_file)],
@@ -386,7 +569,7 @@ def test_production_env_preflight_checks_mode_and_encryption_key(tmp_path):
     assert "required settings are valid" in valid.stdout
 
     env_file.write_text(
-        "LLM_BUDGET_MODE=invalid\nSECRETS_ENCRYPTION_KEY=" + valid_key + "\n",
+        valid_env.replace("LLM_BUDGET_MODE=observe", "LLM_BUDGET_MODE=invalid"),
         encoding="utf-8",
     )
     invalid = subprocess.run(
@@ -400,7 +583,8 @@ def test_production_env_preflight_checks_mode_and_encryption_key(tmp_path):
     assert "LLM_BUDGET_MODE" in invalid.stderr
 
     env_file.write_text(
-        "LLM_BUDGET_MODE=observe\nSECRETS_ENCRYPTION_KEY=change_me\n",
+        valid_env.replace(f"SECRETS_ENCRYPTION_KEY={valid_key}",
+                          "SECRETS_ENCRYPTION_KEY=change_me"),
         encoding="utf-8",
     )
     invalid = subprocess.run(
@@ -413,6 +597,189 @@ def test_production_env_preflight_checks_mode_and_encryption_key(tmp_path):
     assert invalid.returncode == 1
     assert "SECRETS_ENCRYPTION_KEY" in invalid.stderr
     assert "change_me" not in invalid.stdout + invalid.stderr
+    assert "example-ci-client-secret" not in invalid.stdout + invalid.stderr
+
+
+def test_production_env_preflight_rejects_mcp_auth_downgrade_and_bad_routes(tmp_path):
+    validator = ROOT / ".github/scripts/validate_production_env.py"
+    valid_key = base64.urlsafe_b64encode(b"x" * 32).decode("ascii")
+    env_file = tmp_path / ".env.production"
+    invalid_env = _valid_production_env_text(valid_key)
+    invalid_env = invalid_env.replace(
+        "MCP_PROTOCOL_AUTH_MODE=oauth", "MCP_PROTOCOL_AUTH_MODE=api_key"
+    )
+    invalid_env = invalid_env.replace(
+        "ENVIRONMENT=production", "ENVIRONMENT=development"
+    )
+    invalid_env = invalid_env.replace(
+        "MCP_OAUTH_RESOURCE_URL_DATA=https://mcp.example.com/mcp/domains/data",
+        "MCP_OAUTH_RESOURCE_URL_DATA=https://mcp.example.com/other",
+    )
+    invalid_env = invalid_env.replace(
+        "MCP_OAUTH_ISSUER_URL=https://identity.example.com/issuer",
+        "MCP_OAUTH_ISSUER_URL=",
+    )
+    invalid_env = invalid_env.replace(
+        "MCP_OAUTH_CLIENT_SECRET=example-ci-client-secret",
+        "MCP_OAUTH_CLIENT_SECRET=",
+    )
+    env_file.write_text(invalid_env, encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(validator), str(env_file)],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert "ENVIRONMENT must be production" in result.stderr
+    assert "MCP_PROTOCOL_AUTH_MODE must be oauth" in result.stderr
+    assert "MCP_OAUTH_ISSUER_URL must be configured" in result.stderr
+    assert "MCP_OAUTH_CLIENT_SECRET must be configured" in result.stderr
+    assert "MCP_OAUTH_RESOURCE_URL_DATA path must be /mcp/domains/data" in result.stderr
+    assert "example-ci-client-secret" not in result.stdout + result.stderr
+
+
+def test_domain_profile_does_not_require_compat_resource_or_host(tmp_path):
+    validator = ROOT / ".github/scripts/validate_production_env.py"
+    valid_key = base64.urlsafe_b64encode(b"x" * 32).decode("ascii")
+    env_file = tmp_path / ".env.production"
+    domain_env = _valid_production_env_text(valid_key).replace(
+        "MCP_OAUTH_RESOURCE_URL=https://mcp.example.com/mcp",
+        "MCP_OAUTH_RESOURCE_URL=",
+    )
+    env_file.write_text(domain_env, encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(validator), str(env_file)],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "example-ci-client-secret" not in result.stdout + result.stderr
+
+
+def test_production_preflight_rejects_compat_only_profile(tmp_path):
+    validator = ROOT / ".github/scripts/validate_production_env.py"
+    valid_key = base64.urlsafe_b64encode(b"x" * 32).decode("ascii")
+    env_file = tmp_path / ".env.production"
+    default_env = _valid_production_env_text(valid_key).replace(
+        "COMPOSE_PROFILES=mcp-domains", "COMPOSE_PROFILES="
+    )
+    env_file.write_text(default_env, encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(validator), str(env_file)],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert "COMPOSE_PROFILES must include mcp-domains" in result.stderr
+
+
+def test_domain_profile_rejects_missing_or_invalid_domain_resources(tmp_path):
+    validator = ROOT / ".github/scripts/validate_production_env.py"
+    valid_key = base64.urlsafe_b64encode(b"x" * 32).decode("ascii")
+    env_file = tmp_path / ".env.production"
+    valid_env = _valid_production_env_text(valid_key)
+    invalid_cases = (
+        (
+            valid_env.replace(
+                "MCP_OAUTH_RESOURCE_URL_KNOWLEDGE=https://mcp.example.com/mcp/domains/knowledge",
+                "MCP_OAUTH_RESOURCE_URL_KNOWLEDGE=",
+            ),
+            "MCP_OAUTH_RESOURCE_URL_KNOWLEDGE must be configured",
+        ),
+        (
+            valid_env.replace(
+                "MCP_OAUTH_RESOURCE_URL_DATA=https://mcp.example.com/mcp/domains/data",
+                "MCP_OAUTH_RESOURCE_URL_DATA=http://mcp.example.com/mcp/domains/data",
+            ),
+            "MCP_OAUTH_RESOURCE_URL_DATA must be a valid HTTPS URL",
+        ),
+        (
+            valid_env.replace(
+                "MCP_OAUTH_RESOURCE_URL_RESULTS=https://mcp.example.com/mcp/domains/results",
+                "MCP_OAUTH_RESOURCE_URL_RESULTS=https://mcp.example.com/mcp/other",
+            ),
+            "MCP_OAUTH_RESOURCE_URL_RESULTS path must be /mcp/domains/results",
+        ),
+    )
+
+    for invalid_env, expected_error in invalid_cases:
+        env_file.write_text(invalid_env, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(validator), str(env_file)],
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+            check=False,
+        )
+        assert result.returncode == 1
+        assert expected_error in result.stderr
+        assert "example-ci-client-secret" not in result.stdout + result.stderr
+
+
+def test_production_env_preflight_requires_explicit_oauth_and_egress_allowlist(
+    tmp_path,
+):
+    validator = ROOT / ".github/scripts/validate_production_env.py"
+    valid_key = base64.urlsafe_b64encode(b"x" * 32).decode("ascii")
+    env_file = tmp_path / ".env.production"
+    valid_env = _valid_production_env_text(valid_key)
+    invalid_cases = (
+        (
+            valid_env.replace(
+                "MCP_PROTOCOL_AUTH_MODE=oauth", "MCP_PROTOCOL_AUTH_MODE="
+            ),
+            "MCP_PROTOCOL_AUTH_MODE must be oauth",
+        ),
+        (
+            valid_env.replace(
+                "TOOL_APPROVAL_MODE=required", "TOOL_APPROVAL_MODE=auto"
+            ),
+            "TOOL_APPROVAL_MODE must be required in production",
+        ),
+        (
+            valid_env.replace("TOOL_APPROVAL_MODE=required", "TOOL_APPROVAL_MODE="),
+            "TOOL_APPROVAL_MODE must be required in production",
+        ),
+        (
+            valid_env.replace(
+                "MCP_EGRESS_ALLOWLIST=mcp.example.com,mcp-backup.example.net",
+                "MCP_EGRESS_ALLOWLIST=",
+            ),
+            "MCP_EGRESS_ALLOWLIST must contain approved hosts",
+        ),
+        (
+            valid_env.replace(
+                "MCP_EGRESS_ALLOWLIST=mcp.example.com,mcp-backup.example.net",
+                "MCP_EGRESS_ALLOWLIST=*.com",
+            ),
+            "MCP_EGRESS_ALLOWLIST must use exact hosts in production",
+        ),
+    )
+
+    for invalid_env, expected_error in invalid_cases:
+        env_file.write_text(invalid_env, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(validator), str(env_file)],
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+            check=False,
+        )
+        assert result.returncode == 1
+        assert expected_error in result.stderr
+        assert "example-ci-client-secret" not in result.stdout + result.stderr
 
 
 def test_release_gate_migration_uses_compose_production_environment(monkeypatch):

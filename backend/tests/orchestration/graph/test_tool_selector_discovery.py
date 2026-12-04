@@ -102,9 +102,12 @@ class TestAdaptiveMultiRound(DiscoveryB2TestBase):
         self._set_policy(mode="adaptive", max_rounds=2, top_k=3)
         fake = _FakeLLM([
             # 第一轮：email.read 已注册但不在候选 [email.send] → 越界
-            AIMessage(content="", tool_calls=[_tc("email__read", {})]),
+            AIMessage(content="", tool_calls=[_tc("email__read", {})],
+                      usage_metadata=_usage(125)),
             # 第二轮：扩展池中出现 email.search → 选中 + 填参
-            AIMessage(content="", tool_calls=[_tc("email__search", {"action": "search"})]),
+            AIMessage(content="", tool_calls=[
+                _tc("email__search", {"action": "search"})],
+                      usage_metadata=_usage(95)),
         ])
         with patch.object(ts, "llm", fake):
             out = tool_selector_node(_state(
@@ -119,6 +122,9 @@ class TestAdaptiveMultiRound(DiscoveryB2TestBase):
         assert sel["discovery_rounds"] == 2
         assert sel["policy_mode"] == "adaptive"
         assert set(sel["candidates"]) == {"email.send", "email.search", "email.read"}
+        assert sel["selector_invocation_attempts"] == 2
+        assert sel["selector_reported_total_tokens"] == 220
+        assert sel["selector_usage_complete"] is True
 
     def test_param_failure_round_also_expands(self):
         """参数校验失败同样触发候选重算（同越界分支语义）。"""
@@ -230,6 +236,10 @@ class TestCostBudget(DiscoveryB2TestBase):
                 [{"name": "email.send", "score": 0.7}], domain="communication"))
         assert fake.bound_calls == 2
         assert out["_tool_selection"]["source"] == "fc"
+        sel = out["_tool_selection"]
+        assert sel["selector_invocation_attempts"] == 2
+        assert sel["selector_reported_total_tokens"] == 1800
+        assert sel["selector_usage_complete"] is True
 
     def test_missing_usage_does_not_trigger_budget(self):
         """usage 缺失按 0 记账（local 模式禁伪造 token）→ 不误拦。"""
@@ -243,6 +253,10 @@ class TestCostBudget(DiscoveryB2TestBase):
                 [{"name": "email.send", "score": 0.7}], domain="communication"))
         assert fake.bound_calls == 2
         assert out["_tool_selection"]["source"] == "fc"
+        sel = out["_tool_selection"]
+        assert sel["selector_invocation_attempts"] == 2
+        assert sel["selector_reported_total_tokens"] == 0
+        assert sel["selector_usage_complete"] is False
 
 
 class TestPolicyFallback(DiscoveryB2TestBase):

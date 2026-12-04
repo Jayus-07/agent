@@ -30,6 +30,10 @@ _SLUG_STRIP_RE = re.compile(r"[^a-z0-9_]+")
 _TEMPLATE_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 
 MAX_DESCRIPTION_CHARS = 500
+MAX_UPSTREAM_DESCRIPTION_CHARS = 16_384
+MAX_SCHEMA_BYTES = 8 * 1024
+MAX_SCHEMA_DEPTH = 16
+MAX_SCHEMA_NODES = 2048
 
 
 def slugify(text: str, *, max_length: int = 48) -> str:
@@ -71,8 +75,76 @@ def content_hash(description: str, input_schema: dict | None,
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
+class SpecDeriveError(ValueError):
+    """治理配置非法或上游工具契约超限，工具不能进入运行时快照。"""
+
+
+def validate_schema_budget(
+    schema: dict[str, Any], *, field_name: str = "Schema",
+) -> None:
+    """拒绝过大、过深或非 JSON 的上游 Schema，避免发现和提示词膨胀。"""
+    if not isinstance(schema, dict):
+        raise SpecDeriveError(f"{field_name} 必须是 JSON 对象")
+
+    stack: list[tuple[Any, int]] = [(schema, 1)]
+    node_count = 0
+    character_count = 0
+    while stack:
+        value, depth = stack.pop()
+        node_count += 1
+        if node_count > MAX_SCHEMA_NODES:
+            raise SpecDeriveError(
+                f"{field_name} 结构过于复杂（节点超过 {MAX_SCHEMA_NODES}）"
+            )
+        if depth > MAX_SCHEMA_DEPTH:
+            raise SpecDeriveError(
+                f"{field_name} 嵌套超过 {MAX_SCHEMA_DEPTH} 层"
+            )
+
+        if isinstance(value, dict):
+            character_count += 2
+            for key, child in value.items():
+                if not isinstance(key, str):
+                    raise SpecDeriveError(f"{field_name} 的键必须是字符串")
+                character_count += len(key)
+                stack.append((child, depth + 1))
+        elif isinstance(value, list):
+            character_count += 2
+            stack.extend((child, depth + 1) for child in value)
+        elif isinstance(value, str):
+            character_count += len(value)
+        elif value is None or isinstance(value, (bool, int, float)):
+            character_count += 8
+        else:
+            raise SpecDeriveError(f"{field_name} 包含非 JSON 值")
+
+        if character_count > MAX_SCHEMA_BYTES:
+            raise SpecDeriveError(
+                f"{field_name} 超过 {MAX_SCHEMA_BYTES} 字节上限"
+            )
+
+    try:
+        serialized = json.dumps(
+            schema,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError, RecursionError, UnicodeEncodeError) as exc:
+        raise SpecDeriveError(f"{field_name} 不是有效 JSON") from exc
+    if len(serialized) > MAX_SCHEMA_BYTES:
+        raise SpecDeriveError(
+            f"{field_name} 超过 {MAX_SCHEMA_BYTES} 字节上限"
+        )
+
+
 def normalize_input_schema(schema: dict | None) -> dict[str, Any]:
     """上游 inputSchema → 平台统一的 JSON Schema object（默认拒绝未知参数）。"""
+    if schema is not None and not isinstance(schema, dict):
+        raise SpecDeriveError("inputSchema 必须是 JSON 对象")
+    if schema is not None:
+        validate_schema_budget(schema, field_name="inputSchema")
     normalized = dict(schema or {})
     if normalized.get("type") != "object":
         normalized["type"] = "object"
@@ -84,11 +156,8 @@ def normalize_input_schema(schema: dict | None) -> dict[str, Any]:
         for name, value in properties.items()
     }
     normalized["additionalProperties"] = False
+    validate_schema_budget(normalized, field_name="inputSchema")
     return normalized
-
-
-class SpecDeriveError(ValueError):
-    """治理配置非法，工具不能进入运行时快照（fail-fast，逐工具隔离）。"""
 
 
 _VALID_OPERATIONS = {item.value for item in Operation}
@@ -185,6 +254,30 @@ def validate_invocation(invocation: dict | None,
     return normalized
 
 
+def _enum_mapping(
+    capability: str,
+    field_name: str,
+    raw_value: Any,
+    valid_values: set[str],
+    enum_type: Any,
+) -> dict[str, Any]:
+    """治理 action 映射转为强类型；配置非法时拒绝整项工具。"""
+    if raw_value is None:
+        return {}
+    if not isinstance(raw_value, dict):
+        raise SpecDeriveError(f"{capability}: {field_name} 必须是对象")
+    result = {}
+    for key, value in raw_value.items():
+        action, token = str(key).strip(), str(value)
+        if not action:
+            raise SpecDeriveError(f"{capability}: {field_name} 的 action 不能为空")
+        if token not in valid_values:
+            raise SpecDeriveError(
+                f"{capability}: {field_name}.{action} 非法: {token}")
+        result[action] = enum_type(token)
+    return result
+
+
 def derive_tool_spec(
     capability: str,
     description: str,
@@ -210,11 +303,64 @@ def derive_tool_spec(
         raise SpecDeriveError(f"{capability}: risk_level 非法: {risk_level}")
     if approval not in _VALID_APPROVALS:
         raise SpecDeriveError(f"{capability}: confirmation_policy 非法: {approval}")
+    schema = normalize_input_schema(input_schema)
     # 与静态注册表同等安全底线：高风险必须带用户确认
     if risk_level in ("R2", "R3") and approval not in (
         ApprovalPolicy.USER_CONFIRMATION.value, ApprovalPolicy.DUAL.value,
     ):
         raise SpecDeriveError(f"{capability}: R2/R3 必须声明用户确认")
+
+    operation_by = _enum_mapping(
+        capability, "operation_by", raw.get("operation_by"),
+        _VALID_OPERATIONS, Operation,
+    )
+    risk_by = _enum_mapping(
+        capability, "risk_by", raw.get("risk_by"), _VALID_RISKS, RiskLevel,
+    )
+    confirmation_by = _enum_mapping(
+        capability, "confirmation_by", raw.get("confirmation_by"),
+        _VALID_APPROVALS, ApprovalPolicy,
+    )
+    action_schema = (schema.get("properties") or {}).get("action")
+    action_enum = action_schema.get("enum") if isinstance(action_schema, dict) else None
+    if operation_by and not isinstance(action_enum, list):
+        raise SpecDeriveError(
+            f"{capability}: 声明 operation_by 时，action 必须使用枚举 Schema")
+    required_fields = schema.get("required")
+    if operation_by and (
+        not isinstance(required_fields, list) or "action" not in required_fields
+    ):
+        raise SpecDeriveError(
+            f"{capability}: 声明 operation_by 时，action 必须是必填参数")
+    if isinstance(action_enum, list) and operation == "read":
+        if not action_enum or any(
+            not isinstance(value, str) or not value.strip()
+            for value in action_enum
+        ):
+            raise SpecDeriveError(
+                f"{capability}: 只读基础操作的 action.enum 必须是非空字符串枚举")
+        expected_actions = set(action_enum)
+        mapped_actions = set(operation_by)
+        if expected_actions != mapped_actions:
+            missing = sorted(expected_actions - mapped_actions)
+            extra = sorted(mapped_actions - expected_actions)
+            raise SpecDeriveError(
+                f"{capability}: operation_by 必须完整覆盖 action.enum"
+                f"（缺少: {missing}；多余: {extra}）")
+    base_risk = RiskLevel(risk_level)
+    base_approval = ApprovalPolicy(approval)
+    for action, mapped_operation in operation_by.items():
+        action_risk = risk_by.get(
+            action, risk_by.get(mapped_operation.value, base_risk))
+        action_approval = confirmation_by.get(
+            action,
+            confirmation_by.get(mapped_operation.value, base_approval),
+        )
+        if action_risk in (RiskLevel.R2, RiskLevel.R3) and action_approval not in (
+            ApprovalPolicy.USER_CONFIRMATION, ApprovalPolicy.DUAL,
+        ):
+            raise SpecDeriveError(
+                f"{capability}: action {action} 为 R2/R3，必须声明用户确认")
 
     runtime = raw.get("runtime") or {}
     retry = raw.get("retry") or {}
@@ -222,11 +368,15 @@ def derive_tool_spec(
     rate_limit = raw.get("rate_limit") or {}
     breaker = raw.get("circuit_breaker") or {}
     idem = raw.get("idempotency") or {}
-    schema = normalize_input_schema(input_schema)
     # 写操作强制幂等要求与零重试（治理底线，审核者不可放开）
-    is_write = operation != "read"
+    is_write = operation != "read" or any(
+        item.value != "read" for item in operation_by.values())
     retry_max = 0 if is_write else int(retry.get("max_attempts", 0))
-    idempotency_required = bool(idem.get("required", False)) or is_write
+    idempotency_required_always = bool(idem.get("required", False))
+    idempotency_required = idempotency_required_always or is_write
+    idempotency_param_declared = (
+        "idempotency_key" in (schema.get("properties") or {})
+    )
 
     def _tuple(value: Any) -> tuple[str, ...]:
         if value is None:
@@ -264,7 +414,11 @@ def derive_tool_spec(
         circuit_failure_threshold=int(breaker.get("failure_threshold", 5)),
         circuit_cooldown_seconds=float(breaker.get("cooldown_seconds", 30)),
         idempotency_required=idempotency_required,
-        auto_params=(),
+        idempotency_required_always=idempotency_required_always,
+        operation_by=operation_by,
+        risk_by=risk_by,
+        confirmation_by=confirmation_by,
+        auto_params=("idempotency_key",) if idempotency_param_declared else (),
     )
 
 
@@ -289,7 +443,16 @@ def derive_capability_decl(
     planner_example = raw.get("planner_example")
     if not isinstance(planner_example, dict):
         planner_example = {}
-    risk_level = str(raw.get("risk_level") or "R1").upper()
+    declared_risks = [str(raw.get("risk_level") or "R1").upper()]
+    risk_by = raw.get("risk_by")
+    if isinstance(risk_by, dict):
+        declared_risks.extend(str(value).upper() for value in risk_by.values())
+    risk_order = {"R0": 0, "R1": 1, "R2": 2, "R3": 3}
+    risk_level = max(
+        (value for value in declared_risks if value in risk_order),
+        key=lambda value: risk_order[value],
+        default="R1",
+    )
     return CapabilityDecl(
         name=capability,
         skill="mcp_dynamic",
