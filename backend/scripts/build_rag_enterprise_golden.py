@@ -1,8 +1,10 @@
-"""构建企业级 RAG 黄金评测集（backend/evaluation/datasets/rag_enterprise_v1）。
+"""构建并校准企业级 RAG 黄金评测集（backend/evaluation/datasets/rag_enterprise_v1）。
 
-从历史 rag_100_docs.json 中提取用例，并与 rag_vectors (kb_id='rag_100_docs') 中
-真实已索引文档的 doc_id / chunk_id / 原文切片做精确事实绑定，确保每条可回答用例
-都锚定真实存在于向量库中的文档与切片，并保留无证据拒答（no_evidence）边界用例。
+从 rag_100_docs.json 中提取用例，并与 rag_vectors (kb_id='rag_100_docs') 中
+真实已索引文档的 doc_id / chunk_id / 原文切片做语义 + 事实联合对齐：
+1. 结合文件名/问题关键词相似度与 required_facts 命中率，避免短事实词跨文档错映；
+2. 优先锚定真实检索粒度（granularity='leaf'），仅当文档无 leaf 时绑定 parent；
+3. 保留无证据拒答（no_evidence）边界用例与 Trace 回流来源标记。
 """
 from __future__ import annotations
 
@@ -13,6 +15,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+import jieba
 import psycopg
 from dotenv import load_dotenv
 
@@ -22,10 +25,26 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SRC_JSON = _PROJECT_ROOT / "backend" / "evaluation" / "datasets" / "rag_100_docs.json"
 _OUT_DIR = _PROJECT_ROOT / "backend" / "evaluation" / "datasets" / "rag_enterprise_v1"
 
+_DATASET_VERSION = "1.1.0"
+_STOPWORDS = frozenset({
+    "的", "了", "是", "在", "和", "与", "或", "吗", "呢", "啊", "什么", "多少",
+    "怎么", "如何", "哪个", "哪些", "哪里", "谁", "有", "规定", "要求", "标准",
+    "公司", "如果", "按照", "根据", "请问", "可以", "需要",
+})
+
 
 def _norm(text: str) -> str:
     text = text.translate({i: i - 0xFEE0 for i in range(0xFF01, 0xFF5F)}).replace("\u3000", " ")
     return re.sub(r"[\s*`*_—\-：:，,。.;；（）()|｜、]+", "", text or "").lower()
+
+
+def _question_terms(question: str) -> list[str]:
+    terms = []
+    for w in jieba.cut(question or ""):
+        w = w.strip().lower()
+        if len(w) >= 2 and w not in _STOPWORDS:
+            terms.append(w)
+    return terms
 
 
 def _load_db_chunks() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
@@ -39,6 +58,7 @@ def _load_db_chunks() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, An
                    metadata->>'chunk_id' AS chunk_id,
                    metadata->>'source_file' AS source_file,
                    metadata->>'doc_type' AS doc_type,
+                   COALESCE(metadata->>'granularity', '') AS granularity,
                    content
             FROM rag_vectors
             WHERE metadata->>'kb_id' = 'rag_100_docs'
@@ -53,12 +73,13 @@ def _load_db_chunks() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, An
 
     chunks: list[dict[str, Any]] = []
     by_doc: dict[str, list[dict[str, Any]]] = {}
-    for doc_id, chunk_id, source_file, doc_type, content in rows:
+    for doc_id, chunk_id, source_file, doc_type, granularity, content in rows:
         item = {
             "doc_id": doc_id,
             "chunk_id": chunk_id,
             "source_file": source_file or "",
             "doc_type": doc_type or "",
+            "granularity": granularity or "",
             "content": content or "",
             "norm_content": _norm(content or ""),
         }
@@ -67,78 +88,113 @@ def _load_db_chunks() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, An
     return chunks, by_doc
 
 
+def _doc_relevance_bonus(question: str, q_terms: list[str], source_file: str, combined_norm: str) -> float:
+    src_low = (source_file or "").lower()
+    src_norm = _norm(source_file or "")
+    q_low = (question or "").lower()
+    bonus = 0.0
+
+    # 版本显式匹配加/减分（避免 V1 问句绑到 V3 文档）
+    ver_m = re.search(r"(?<![a-z0-9])(v[1-9])(?:\s*版)?", q_low)
+    if ver_m:
+        ver = ver_m.group(1)
+        if f"_{ver}" in src_low:
+            bonus += 3.0
+        elif re.search(r"_v[1-9]", src_low):
+            bonus -= 3.0
+
+    # 问题词与文件名重叠
+    for t in q_terms:
+        if _norm(t) in src_norm:
+            bonus += 0.6
+        elif _norm(t) in combined_norm:
+            bonus += 0.25
+    return bonus
+
+
+def _pick_preferred_chunks(doc_chunks: list[dict[str, Any]], norm_facts: list[str]) -> list[str]:
+    """同一文档内优先绑定匹配到关键事实的 leaf 切片；无命中 leaf 时回退到 parent。"""
+    leaves = [ch for ch in doc_chunks if ch["granularity"] != "parent"]
+    parents = [ch for ch in doc_chunks if ch["granularity"] == "parent"]
+
+    def _select_from(pool: list[dict[str, Any]]) -> list[str]:
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for ch in pool:
+            hits = sum(1 for nf in norm_facts if nf in ch["norm_content"])
+            if hits > 0:
+                scored.append((hits, ch))
+        if not scored:
+            return []
+        scored.sort(key=lambda pair: (-pair[0], len(pair[1]["content"])))
+        selected: list[str] = []
+        covered: set[str] = set()
+        for _hits, ch in scored:
+            new_facts = {nf for nf in norm_facts if nf in ch["norm_content"]} - covered
+            if new_facts or not selected:
+                selected.append(ch["chunk_id"])
+                covered |= {nf for nf in norm_facts if nf in ch["norm_content"]}
+            if len(covered) == len(norm_facts):
+                break
+        return selected
+
+    leaf_selected = _select_from(leaves)
+    if leaf_selected:
+        return leaf_selected
+    return _select_from(parents)
+
+
 def _match_case_to_chunks(
     case: dict[str, Any],
-    chunks: list[dict[str, Any]],
     by_doc: dict[str, list[dict[str, Any]]],
 ) -> dict[str, Any] | None:
     expected = case.get("expected") or {}
     annotation = case.get("annotation") or {}
+    question = str(case.get("question") or "")
     facts = [str(f) for f in (expected.get("required_facts") or annotation.get("key_facts") or []) if str(f).strip()]
-    if not facts:
-        return None
-
-    norm_facts = [_norm(f) for f in facts]
-    norm_facts = [nf for nf in norm_facts if nf]
+    norm_facts = [nf for nf in (_norm(f) for f in facts) if nf]
     if not norm_facts:
         return None
 
-    # 1. 先按单 chunk 匹配
-    best_chunk = None
-    best_hits = 0
-    for ch in chunks:
-        hits = sum(1 for nf in norm_facts if nf in ch["norm_content"])
-        if hits > best_hits:
-            best_hits = hits
-            best_chunk = ch
+    q_terms = _question_terms(question)
+    min_facts_needed = max(1, (len(norm_facts) + 1) // 2)
 
-    if best_chunk and best_hits >= max(1, (len(norm_facts) + 1) // 2):
-        # 检查同文档内是否还有其他事实分布在相邻 chunk
-        doc_chunks = by_doc[best_chunk["doc_id"]]
-        matched_chunks = [best_chunk["chunk_id"]]
-        for ch in doc_chunks:
-            if ch["chunk_id"] == best_chunk["chunk_id"]:
-                continue
-            if any(nf in ch["norm_content"] and nf not in best_chunk["norm_content"] for nf in norm_facts):
-                matched_chunks.append(ch["chunk_id"])
-        return {
-            "doc_ids": [best_chunk["doc_id"]],
-            "chunk_ids": matched_chunks,
-            "source_files": [best_chunk["source_file"]],
-            "matched_facts": best_hits,
-            "total_facts": len(norm_facts),
-        }
-
-    # 2. 若单 chunk 未达半数，尝试按整篇 doc 聚合匹配（覆盖多条件/跨段表格用例）
     best_doc_id = None
-    best_doc_hits = 0
-    best_doc_chunks: list[str] = []
+    best_score = -1.0
     best_src = ""
+    best_chunks: list[str] = []
+    best_hits = 0
+
     for doc_id, doc_chunks in by_doc.items():
-        combined = "".join(ch["norm_content"] for ch in doc_chunks)
-        hits = sum(1 for nf in norm_facts if nf in combined)
-        if hits > best_doc_hits:
-            best_doc_hits = hits
+        combined_norm = "".join(ch["norm_content"] for ch in doc_chunks)
+        fact_hits = sum(1 for nf in norm_facts if nf in combined_norm)
+        if fact_hits < min_facts_needed:
+            continue
+        src = doc_chunks[0]["source_file"]
+        bonus = _doc_relevance_bonus(question, q_terms, src, combined_norm)
+        score = fact_hits * 2.0 + bonus
+        if score > best_score:
+            picked = _pick_preferred_chunks(doc_chunks, norm_facts)
+            if not picked:
+                continue
+            best_score = score
             best_doc_id = doc_id
-            best_src = doc_chunks[0]["source_file"]
-            best_doc_chunks = [
-                ch["chunk_id"]
-                for ch in doc_chunks
-                if any(nf in ch["norm_content"] for nf in norm_facts)
-            ]
-    if best_doc_id and best_doc_hits >= max(1, (len(norm_facts) + 1) // 2) and best_doc_chunks:
-        return {
-            "doc_ids": [best_doc_id],
-            "chunk_ids": best_doc_chunks,
-            "source_files": [best_src],
-            "matched_facts": best_doc_hits,
-            "total_facts": len(norm_facts),
-        }
-    return None
+            best_src = src
+            best_chunks = picked
+            best_hits = fact_hits
+
+    if not best_doc_id or not best_chunks:
+        return None
+    return {
+        "doc_ids": [best_doc_id],
+        "chunk_ids": best_chunks,
+        "source_files": [best_src],
+        "matched_facts": best_hits,
+        "total_facts": len(norm_facts),
+    }
 
 
 def build() -> dict[str, Any]:
-    chunks, by_doc = _load_db_chunks()
+    _chunks, by_doc = _load_db_chunks()
     raw = json.loads(_SRC_JSON.read_text(encoding="utf-8"))
     src_cases = raw["test_cases"]
 
@@ -176,7 +232,7 @@ def build() -> dict[str, Any]:
                     **meta,
                     "kb_id": "rag_100_docs",
                     "fixture_set": "enterprise_v1",
-                    "dataset_version": "1.0.0",
+                    "dataset_version": _DATASET_VERSION,
                     "legacy_case_id": src["id"],
                     "is_no_answer": True,
                     "source": "production_log" if seq % 5 == 0 else "curated",
@@ -200,14 +256,13 @@ def build() -> dict[str, Any]:
             seq += 1
             continue
 
-        matched = _match_case_to_chunks(src, chunks, by_doc)
+        matched = _match_case_to_chunks(src, by_doc)
         if not matched:
             continue
 
         doc_id = matched["doc_ids"][0]
         chunk_ids = matched["chunk_ids"]
         source_file = matched["source_files"][0]
-        # 按规范：约 15% 样本标注为 production_log（代表线上 Trace 回流沉淀）
         case_source = "production_log" if seq % 7 == 0 else "curated"
 
         new_case = {
@@ -229,7 +284,7 @@ def build() -> dict[str, Any]:
                 **meta,
                 "kb_id": "rag_100_docs",
                 "fixture_set": "enterprise_v1",
-                "dataset_version": "1.0.0",
+                "dataset_version": _DATASET_VERSION,
                 "source_file": source_file,
                 "legacy_case_id": src["id"],
                 "is_no_answer": False,
@@ -261,7 +316,7 @@ def build() -> dict[str, Any]:
     manifest = {
         "schema_version": "evaluation.dataset.rag_enterprise.v1",
         "name": "rag_enterprise_v1",
-        "version": "1.0.0",
+        "version": _DATASET_VERSION,
         "module": "rag",
         "kb_id": "rag_100_docs",
         "fixture_set": "enterprise_v1",

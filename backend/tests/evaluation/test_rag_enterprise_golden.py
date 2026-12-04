@@ -1,16 +1,22 @@
-"""企业级 RAG 黄金评测集（rag_enterprise_v1）契约与 Scope 隔离测试。"""
+"""企业级 RAG 黄金评测集（rag_enterprise_v1）契约与检索优化单元测试。"""
 from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 
 import pytest
+from langchain_core.documents import Document
 
 from backend.evaluation.dataset.loader import DATASET_DIR, load_dataset
 from backend.evaluation.dataset.validator import validate_dataset
 from backend.evaluation.models import TestCase
+from backend.evaluation.runners._common import extract_query_entities
 from backend.evaluation.runners.rag import build_eval_scope
+from backend.rag.retrieval.hybrid import filter_redundant_parent_hits, scope_by_named_files
+from backend.rag.retrieval.pg_fulltext_retriever import (
+    _tokenize_for_pg_tsquery,
+    extract_exact_codes,
+)
 
 
 def test_enterprise_golden_manifest_and_hash():
@@ -75,3 +81,36 @@ def test_enterprise_eval_scope_and_frozen_suites_preserved():
 
     assert len(load_dataset("rag")) == 24
     assert len(load_dataset("rag", selection="desktop_upload_smoke")) == 8
+
+
+def test_filter_redundant_parent_hits_preserves_parent_only_docs():
+    """有 leaf 命中的文档剔除冗余 parent；仅 parent 命中的文档必须保留。"""
+    leaf = Document(page_content="leaf", metadata={"doc_id": "d1", "granularity": "leaf"})
+    redundant_parent = Document(page_content="p1", metadata={"doc_id": "d1", "granularity": "parent"})
+    parent_only = Document(page_content="p2", metadata={"doc_id": "d2", "granularity": "parent"})
+
+    kept = filter_redundant_parent_hits([leaf, redundant_parent, parent_only])
+    assert kept == [leaf, parent_only]
+
+
+def test_exact_code_extraction_and_tsquery_tokens():
+    """复合编号提取与 tsquery 分词必须保留完整编号并剔除标点虚词。"""
+    q = "资产编号 ZC-2021-118 与 2026Q2 统计是谁？"
+    assert extract_exact_codes(q) == ["ZC-2021-118", "2026Q2"]
+    tokens = _tokenize_for_pg_tsquery(q)
+    assert "ZC-2021-118" in tokens
+    assert "2026Q2" in tokens
+    assert "的" not in tokens
+    assert "？" not in tokens
+
+
+def test_explicit_version_scope_and_year_entities():
+    """显式单版本问句收口且跨版本比较保持全量；年份实体必须保留。"""
+    v1 = Document(page_content="v1", metadata={"source_file": "sop_fault_v1.md"})
+    v3 = Document(page_content="v3", metadata={"source_file": "sop_fault_v3.pdf"})
+
+    assert scope_by_named_files([v1, v3], "V1 版故障 SOP 怎么处理？") == [v1]
+    assert scope_by_named_files([v1, v3], "对比 V1 版和 V3 版的差异") == [v1, v3]
+
+    entities = extract_query_entities("公司 2024 年营业收入是多少？")
+    assert "2024" in entities
