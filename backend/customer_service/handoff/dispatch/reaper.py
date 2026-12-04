@@ -17,11 +17,12 @@ worker 的 tick 间隔是 1 秒，reaper 排在同 tick 派单之前，因此
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config.cs_dispatch import (
@@ -72,14 +73,19 @@ class TimeoutSummary:
     ticket_id: str
     tenant_id: str
     user_texts: list[str]
-    title: str
-    description: str
     footer: str
+    fallback_hash: str
+    attempt_count: int = 0
 
 
 _SUMMARY_JOBS = "cs_timeout_summary_jobs"
 _MAX_SUMMARY_TASKS = 4
+_SUMMARY_BATCH_LIMIT = 4
+_SUMMARY_LEASE_SECONDS = 300
+_SUMMARY_RETRY_BASE_SECONDS = 30
+_SUMMARY_RETRY_MAX_SECONDS = 900
 _summary_tasks: set[asyncio.Task] = set()
+_pending_summary_scan_task: asyncio.Task | None = None
 
 
 _COMPRESS_PROMPT = (
@@ -112,34 +118,251 @@ def _compress_request_sync(user_texts: list[str]) -> str | None:
 
 
 async def _enrich_timeout_ticket(job: TimeoutSummary) -> None:
-    from backend.customer_service.models.ticket import CSTicket
+    """立即尝试摘要；任务状态先落库，失败后维护扫描器可续跑。"""
+    try:
+        await process_pending_timeout_ticket_summaries(
+            tenant_id=job.tenant_id,
+            ticket_ids=[job.ticket_id],
+            limit=1,
+        )
+    except Exception:
+        # 认领租约到期后会由维护扫描器重新认领；不回滚已提交工单。
+        logger.warning("[Reaper] 工单摘要任务失败，将在租约到期后续跑", exc_info=True)
+
+
+def _summary_retry_delay(attempt_count: int) -> timedelta:
+    """有限退避并封顶，避免模型故障期间高速重试或永久放弃工单。"""
+    exponent = max(0, min(int(attempt_count) - 1, 20))
+    seconds = min(
+        _SUMMARY_RETRY_BASE_SECONDS * (2 ** exponent),
+        _SUMMARY_RETRY_MAX_SECONDS,
+    )
+    return timedelta(seconds=seconds)
+
+
+async def _claim_timeout_summary_jobs(
+    *, tenant_id: str | None, ticket_ids: list[str] | None, limit: int,
+) -> list[TimeoutSummary]:
+    """用行锁与租约认领到期任务，多扫描器不会同时处理同一工单。"""
+    from backend.customer_service.models.message import CSMessage
+    from backend.customer_service.models.ticket import CSTimeoutTicketSummaryJob
     from backend.memory.database import AsyncSessionLocal
 
-    try:
-        summary = await asyncio.to_thread(_compress_request_sync, job.user_texts)
-        if not summary:
-            return
-        async with AsyncSessionLocal() as session, session.begin():
-            await session.execute(
-                update(CSTicket)
-                .where(
-                    CSTicket.tenant_id == job.tenant_id,
-                    CSTicket.ticket_id == job.ticket_id,
-                    CSTicket.status == "open",
-                    CSTicket.title == job.title,
-                    CSTicket.description == job.description,
-                )
-                .values(
-                    title=f"人工超时留言：{summary[:60]}",
-                    description=f"[超时降级] {summary}\n{job.footer}",
-                )
+    now = _now()
+    async with AsyncSessionLocal() as session, session.begin():
+        statement = (
+            select(CSTimeoutTicketSummaryJob)
+            .where(
+                CSTimeoutTicketSummaryJob.status == "pending",
+                CSTimeoutTicketSummaryJob.next_attempt_at <= now,
+                or_(
+                    CSTimeoutTicketSummaryJob.lease_until.is_(None),
+                    CSTimeoutTicketSummaryJob.lease_until <= now,
+                ),
             )
+            .order_by(
+                CSTimeoutTicketSummaryJob.next_attempt_at,
+                CSTimeoutTicketSummaryJob.created_at,
+            )
+            .limit(max(1, min(limit, _SUMMARY_BATCH_LIMIT)))
+            .with_for_update(skip_locked=True)
+        )
+        if tenant_id is not None:
+            statement = statement.where(
+                CSTimeoutTicketSummaryJob.tenant_id == tenant_id
+            )
+        if ticket_ids is not None:
+            statement = statement.where(
+                CSTimeoutTicketSummaryJob.ticket_id.in_(ticket_ids)
+            )
+        rows = (await session.execute(statement)).scalars().all()
+        jobs: list[TimeoutSummary] = []
+        for row in rows:
+            row.attempt_count = int(row.attempt_count or 0) + 1
+            row.lease_until = now + timedelta(seconds=_SUMMARY_LEASE_SECONDS)
+            row.updated_at = now
+            message_ids = [int(message_id) for message_id in row.message_ids or []]
+            message_rows = (
+                await session.execute(
+                    select(CSMessage.id, CSMessage.content)
+                    .where(
+                        CSMessage.id.in_(message_ids),
+                        CSMessage.conversation_id == row.conversation_id,
+                        CSMessage.sender_type == "user",
+                        CSMessage.private.is_(False),
+                    )
+                    .order_by(CSMessage.id.asc())
+                )
+            ).all() if message_ids else []
+            message_texts = {
+                int(message_id): content
+                for message_id, content in message_rows
+                if content
+            }
+            user_texts = [
+                message_texts[message_id]
+                for message_id in message_ids
+                if message_id in message_texts
+            ]
+            if not user_texts:
+                row.status = "superseded"
+                row.message_ids = []
+                row.lease_until = None
+                row.completed_at = now
+                row.updated_at = now
+                continue
+            jobs.append(TimeoutSummary(
+                ticket_id=row.ticket_id,
+                tenant_id=row.tenant_id,
+                user_texts=user_texts,
+                footer=row.footer or "",
+                fallback_hash=row.fallback_hash,
+                attempt_count=row.attempt_count,
+            ))
+    return jobs
+
+
+async def _finish_timeout_summary_job(
+    job: TimeoutSummary, summary: str | None,
+) -> None:
+    """提交摘要或安排重试；用 attempt_count 阻止过期认领者覆盖新结果。"""
+    from backend.customer_service.models.ticket import (
+        CSTicket,
+        CSTimeoutTicketSummaryJob,
+    )
+    from backend.memory.database import AsyncSessionLocal
+
+    now = _now()
+    async with AsyncSessionLocal() as session, session.begin():
+        ticket = None
+        if summary:
+            ticket = (
+                await session.execute(
+                    select(CSTicket)
+                    .where(
+                        CSTicket.tenant_id == job.tenant_id,
+                        CSTicket.ticket_id == job.ticket_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+        current = (
+            await session.execute(
+                select(CSTimeoutTicketSummaryJob)
+                .where(
+                    CSTimeoutTicketSummaryJob.tenant_id == job.tenant_id,
+                    CSTimeoutTicketSummaryJob.ticket_id == job.ticket_id,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if (
+            current is None
+            or current.status != "pending"
+            or current.attempt_count != job.attempt_count
+        ):
+            return
+
+        if summary:
+            can_update_ticket = bool(
+                ticket is not None
+                and ticket.status == "open"
+                and _timeout_ticket_fallback_hash(
+                    ticket.title or "", ticket.description or "",
+                ) == job.fallback_hash
+            )
+            result = None
+            if can_update_ticket:
+                result = await session.execute(
+                    update(CSTicket)
+                    .where(
+                        CSTicket.tenant_id == job.tenant_id,
+                        CSTicket.ticket_id == job.ticket_id,
+                        CSTicket.status == "open",
+                        CSTicket.title == ticket.title,
+                        CSTicket.description == ticket.description,
+                    )
+                    .values(
+                        title=f"人工超时留言：{summary[:60]}",
+                        description=f"[超时降级] {summary}\n{job.footer}",
+                    )
+                )
+            current.status = (
+                "completed" if result is not None and result.rowcount
+                else "superseded"
+            )
+            current.message_ids = []
+            current.footer = None
+            current.completed_at = now
+            current.last_error_code = None
+        else:
+            current.next_attempt_at = now + _summary_retry_delay(
+                job.attempt_count,
+            )
+            current.last_error_code = "summary_unavailable"
+        current.lease_until = None
+        current.updated_at = now
+
+
+def _timeout_ticket_fallback_hash(title: str, description: str) -> str:
+    """用摘要指纹识别人工已改过的工单，队列表不重复存客户原文。"""
+    payload = f"{title}\0{description}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+async def _run_claimed_timeout_summary(job: TimeoutSummary) -> None:
+    summary = await asyncio.to_thread(_compress_request_sync, job.user_texts)
+    await _finish_timeout_summary_job(job, summary)
+
+
+async def process_pending_timeout_ticket_summaries(
+    *,
+    tenant_id: str | None = None,
+    ticket_ids: list[str] | None = None,
+    limit: int = _SUMMARY_BATCH_LIMIT,
+) -> int:
+    """处理已提交的摘要工作；失败保留在数据库中供后续维护扫描续跑。"""
+    jobs = await _claim_timeout_summary_jobs(
+        tenant_id=tenant_id, ticket_ids=ticket_ids, limit=limit,
+    )
+    if not jobs:
+        return 0
+    await asyncio.gather(*(_run_claimed_timeout_summary(job) for job in jobs))
+    return len(jobs)
+
+
+async def _resume_pending_timeout_ticket_summaries() -> None:
+    """在后台续跑持久摘要任务，不阻塞维护扫描和 SLA 告警广播。"""
+    try:
+        await process_pending_timeout_ticket_summaries()
     except Exception:
-        logger.warning("[Reaper] 异步诉求压缩失败，保留已登记的诉求", exc_info=True)
+        logger.warning(
+            "[Reaper] 续跑超时工单摘要失败，将在后续扫描重试",
+            exc_info=True,
+        )
+
+
+def start_pending_timeout_ticket_summaries() -> None:
+    """非阻塞地启动一次续跑；任务仍处理中时合并重复调度。"""
+    global _pending_summary_scan_task
+
+    if (
+        _pending_summary_scan_task is not None
+        and not _pending_summary_scan_task.done()
+    ):
+        return
+    if len(_summary_tasks) >= _MAX_SUMMARY_TASKS:
+        logger.info("[Reaper] 摘要并发已满，持久任务留待下轮维护扫描")
+        return
+
+    task = asyncio.create_task(_resume_pending_timeout_ticket_summaries())
+    _pending_summary_scan_task = task
+    _summary_tasks.add(task)
+    task.add_done_callback(_summary_tasks.discard)
 
 
 def start_committed_timeout_summaries(session: AsyncSession) -> None:
-    """事务提交后安排摘要优化，工单已保存，后台繁忙时保留原文摘要。"""
+    """事务提交后立即尝试；持久任务由维护扫描器负责失败续跑。"""
     for job in session.info.pop(_SUMMARY_JOBS, []):
         if len(_summary_tasks) >= _MAX_SUMMARY_TASKS:
             logger.info("[Reaper] 摘要任务达到并发上限，保留工单诉求: %s", job.ticket_id)
@@ -158,7 +381,10 @@ async def _build_timeout_ticket(
 ) -> tuple[str, str]:
     """在关单事务中登记工单，数据库写入失败时由调用方回滚并重试。"""
     from backend.customer_service.models.message import CSMessage
-    from backend.customer_service.models.ticket import CSTicket
+    from backend.customer_service.models.ticket import (
+        CSTicket,
+        CSTimeoutTicketSummaryJob,
+    )
 
     rows = (
         await session.execute(
@@ -213,9 +439,29 @@ async def _build_timeout_ticket(
         description=description,
     ))
     await session.flush()
-    if user_texts:
+    message_ids = [
+        int(row.id) for row in reversed(rows)
+        if row.content and getattr(row, "id", None) is not None
+    ]
+    if user_texts and message_ids:
+        fallback_hash = _timeout_ticket_fallback_hash(title, description)
+        job = TimeoutSummary(
+            ticket_id=ticket_id,
+            tenant_id=tenant_id,
+            user_texts=[],
+            footer=footer,
+            fallback_hash=fallback_hash,
+        )
+        session.add(CSTimeoutTicketSummaryJob(
+            tenant_id=tenant_id,
+            ticket_id=ticket_id,
+            conversation_id=str(handoff.conversation_id),
+            message_ids=message_ids,
+            fallback_hash=fallback_hash,
+            footer=footer,
+        ))
         session.info.setdefault(_SUMMARY_JOBS, []).append(
-            TimeoutSummary(ticket_id, tenant_id, user_texts, title, description, footer)
+            job
         )
     return ticket_id, fallback
 

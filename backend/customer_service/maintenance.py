@@ -113,6 +113,8 @@ def scan_handoff_timeouts() -> dict[str, Any]:
                     closed_items=closed,
                 )
             reaper.start_committed_timeout_summaries(db)
+            # 只排入后台，不等待模型调用；扫描返回后仍要广播已提交的 SLA 告警。
+            reaper.start_pending_timeout_ticket_summaries()
         return alerts, closed
 
     operation = _scan()

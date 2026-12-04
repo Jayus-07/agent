@@ -426,6 +426,43 @@ async def test_total_deadline_creates_ticket_and_notice(scenario: Scenario) -> N
     ), "outbox 事件必须带 ticket_id"
 
 
+async def test_repeated_timeout_scan_creates_only_one_ticket(
+    scenario: Scenario, monkeypatch,
+) -> None:
+    from backend.customer_service.models.ticket import CSTicket
+
+    scenario.overdue_candidates = [(TENANT, "hd-1", "conv-1")]
+    scenario.handoff = _handoff(
+        handoff_state="waiting_human",
+        assigned_agent_id=None,
+        total_deadline_at=NOW - timedelta(seconds=1),
+    )
+    scenario.assignments = []
+
+    async def lock_only_waiting(*_args, **_kwargs):
+        if scenario.handoff.handoff_state != "waiting_human":
+            return None
+        return scenario.handoff
+
+    monkeypatch.setattr(
+        repository, "lock_overdue_waiting_handoff", lock_only_waiting,
+    )
+
+    first = await reaper.reap_overdue_waiting(
+        scenario.session, now=NOW, limit=50,
+    )
+    second = await reaper.reap_overdue_waiting(
+        scenario.session, now=NOW, limit=50,
+    )
+
+    tickets = [
+        row for row in scenario.session.added if isinstance(row, CSTicket)
+    ]
+    assert first.closed == 1
+    assert second.closed == 0
+    assert len(tickets) == 1
+
+
 async def test_ticket_priority_alias_mapping(scenario: Scenario) -> None:
     """handoffs 宽松 priority 域收敛到 tickets 合法枚举。"""
     from backend.customer_service.models.ticket import TICKET_PRIORITIES
@@ -448,9 +485,11 @@ async def test_ticket_priority_alias_mapping(scenario: Scenario) -> None:
 async def test_timeout_ticket_does_not_wait_for_summary(
     scenario: Scenario, monkeypatch,
 ) -> None:
+    from backend.customer_service.models.ticket import CSTimeoutTicketSummaryJob
+
     class UserMessages(_EmptyResult):
         def all(self):
-            return [SimpleNamespace(content="订单迟迟没发货")]
+            return [SimpleNamespace(id=101, content="订单迟迟没发货")]
 
     scenario.session.execute = AsyncMock(return_value=UserMessages())
     scenario.overdue_candidates = [(TENANT, "hd-1", "conv-1")]
@@ -465,6 +504,13 @@ async def test_timeout_ticket_does_not_wait_for_summary(
     result = await reaper.reap_overdue_waiting(scenario.session, now=NOW, limit=50)
     assert result.closed == 1
     assert "订单迟迟没发货" in _ticket_of(scenario.session).description
+    jobs = [
+        row for row in scenario.session.added
+        if isinstance(row, CSTimeoutTicketSummaryJob)
+    ]
+    assert len(jobs) == 1, "摘要任务必须和超时工单在同一事务登记"
+    assert jobs[0].ticket_id == _ticket_of(scenario.session).ticket_id
+    assert jobs[0].message_ids == [101]
     assert not started.is_set()
 
     reaper.start_committed_timeout_summaries(scenario.session)
