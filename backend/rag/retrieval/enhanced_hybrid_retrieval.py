@@ -141,11 +141,12 @@ def _enhanced_hybrid_retrieve_impl(
     # attach_parent_context 扩展通道提供上下文，独立命中会挤占融合名额
     # （2026-10-19 faq_only.docx 实证问题的增强路径回归）。
     from backend.config.rag import RAG_FILTER_PARENT_RECALL
+    from backend.rag.retrieval.hybrid import filter_redundant_parent_hits
 
     def _drop_parent_hits(docs: list) -> list:
         if not RAG_FILTER_PARENT_RECALL:
             return docs
-        return [d for d in docs if d.metadata.get("granularity") != "parent"]
+        return filter_redundant_parent_hits(docs)
 
     try:
         if rule_future:

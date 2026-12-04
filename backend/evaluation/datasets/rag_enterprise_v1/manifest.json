@@ -1,14 +1,14 @@
 {
   "schema_version": "evaluation.dataset.rag_enterprise.v1",
   "name": "rag_enterprise_v1",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "module": "rag",
   "kb_id": "rag_100_docs",
   "fixture_set": "enterprise_v1",
   "cases_file": "cases.jsonl",
   "cases_count": 129,
-  "content_hash": "7a796811696ec176",
-  "distinct_docs": 72,
+  "content_hash": "3469023300d9af00",
+  "distinct_docs": 76,
   "query_type_distribution": {
     "faq": 5,
     "exact_id": 24,
