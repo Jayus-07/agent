@@ -36,6 +36,22 @@ def test_approved_sandbox_case_has_no_wallet_refund_claim():
     assert view["status_display"] == "沙箱审核通过，钱包余额不变"
 
 
+def test_resolved_refund_case_without_review_is_not_shown_as_pending():
+    from backend.customer_service.case.service import _refund_request_view
+
+    view = _refund_request_view(SimpleNamespace(
+        case_id="sandbox-resolved-case",
+        status="resolved",
+        created_at=None,
+        updated_at=None,
+        context={"refund_request": {"order_no": "WEB-TEST", "amount": "99.00"}},
+    ))
+
+    assert view["status"] == "resolved"
+    assert view["review"] is None
+    assert view["status_display"] == "申请已结束，审核结果待核实"
+
+
 def _pg():
     # CI 无 .env（批十/十二同款 .env 文件依赖）：统一 MEMORY_DB_CONFIG 口径
     from backend.config.database import MEMORY_DB_CONFIG

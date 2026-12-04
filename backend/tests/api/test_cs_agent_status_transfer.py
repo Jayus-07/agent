@@ -257,6 +257,37 @@ def test_transfer_success_flow(db, offers_client):
     assert "conversation.offered" in types
 
 
+def test_transfer_ignores_closed_handoff_history(db, offers_client):
+    agent_a = _seed_agent(_PREFIX + "agent-a", auth_user_id="p3t-auth-user")
+    agent_b = _seed_agent(_PREFIX + "agent-b", status="online")
+    conversation_id = _PREFIX + uuid.uuid4().hex[:10]
+    _seed_conversation(conversation_id, "user-p3t")
+    closed_handoff_id = _seed_handoff(
+        conversation_id, "user-p3t", state="closed", assigned=agent_a,
+    )
+    active_handoff_id = _seed_handoff(
+        conversation_id, "user-p3t", state="human_active", assigned=agent_a,
+    )
+
+    response = offers_client.post(
+        f"/cs/conversations/{conversation_id}/transfer",
+        json={"target_agent_id": agent_b, "reason": "技能更匹配"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["handoff_state"] == "agent_offered"
+
+    with _pg() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT handoff_id, handoff_state, assigned_agent_id"
+            " FROM customer_service.handoffs"
+            " WHERE handoff_id IN (%s, %s)",
+            (closed_handoff_id, active_handoff_id),
+        )
+        handoffs = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+    assert handoffs[closed_handoff_id] == ("closed", agent_a)
+    assert handoffs[active_handoff_id] == ("agent_offered", agent_b)
+
+
 def test_transfer_rejects_away_target(db, offers_client):
     agent_a = _seed_agent(_PREFIX + "agent-a", auth_user_id="p3t-auth-user")
     agent_b = _seed_agent(_PREFIX + "agent-b", status="away")

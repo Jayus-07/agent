@@ -6,6 +6,7 @@
 - maintenance 两个扫描函数：DB 异常降级（ok=False 不穿透）、正常路径计数
 - beat 调度存在性：celery 不可导入的环境下以源码文本断言（本环境无 celery 包）
 """
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -208,6 +209,64 @@ class TestMaintenanceScans:
         assert result["ok"] is True
         assert result["count"] == 1
         assert mock_run.called
+
+    def test_handoff_scan_does_not_wait_for_summary_retry(self, monkeypatch):
+        from backend.customer_service import maintenance
+        from backend.customer_service.handoff.dispatch import reaper
+
+        class Transaction:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, _exc_type, _exc, _traceback):
+                return False
+
+        db = AsyncMock()
+        db.__aenter__.return_value = db
+        db.__aexit__.return_value = False
+        db.begin = MagicMock(return_value=Transaction())
+        empty_rows = MagicMock()
+        empty_rows.scalars.return_value.all.return_value = []
+        db.execute.return_value = empty_rows
+        scheduled = []
+
+        async def wait_forever():
+            await asyncio.Event().wait()
+
+        def bounded_run_sync(coroutine):
+            return asyncio.run(asyncio.wait_for(coroutine, timeout=0.2))
+
+        monkeypatch.setattr(
+            "backend.memory.database.AsyncSessionLocal", lambda: db,
+        )
+        monkeypatch.setattr(
+            "backend.customer_service._db_loop.run_sync", bounded_run_sync,
+        )
+        monkeypatch.setattr(
+            reaper, "reap_overdue_waiting", AsyncMock(),
+        )
+        monkeypatch.setattr(
+            reaper, "start_committed_timeout_summaries", lambda _db: None,
+        )
+        monkeypatch.setattr(
+            reaper,
+            "process_pending_timeout_ticket_summaries",
+            wait_forever,
+        )
+        monkeypatch.setattr(
+            reaper,
+            "start_pending_timeout_ticket_summaries",
+            lambda: scheduled.append(True),
+        )
+        monkeypatch.setattr(
+            "backend.customer_service.realtime.get_agent_hub",
+            lambda: MagicMock(),
+        )
+
+        result = maintenance.scan_handoff_timeouts()
+
+        assert result["ok"] is True
+        assert scheduled == [True]
 
     def test_confirmation_scan_normal_path(self):
         from backend.customer_service import maintenance

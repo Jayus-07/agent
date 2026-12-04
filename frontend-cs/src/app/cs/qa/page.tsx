@@ -172,14 +172,14 @@ export default function Cs2QaPage() {
     setSelectedId(task.id)
     setNotice(null)
     setAppealReason('')
-    if (task.status === 'draft' && task.scores.service != null) {
+    if (task.scores.service != null) {
       setDims({
         service: task.scores.service ?? 0,
         accuracy: task.scores.accuracy ?? 0,
         compliance: task.scores.compliance ?? 0,
         timeliness: task.scores.timeliness ?? 0,
       })
-      if (task.verdict) setVerdict(task.verdict)
+      setVerdict(task.verdict ?? 'pass')
       setNote(task.note ?? '')
     } else {
       setDims({ service: 0, accuracy: 0, compliance: 0, timeliness: 0 })

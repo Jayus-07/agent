@@ -230,6 +230,29 @@ describe('Cs2QaPage（P6 质检中心）', () => {
     expect(c.textContent).toContain('85')
   })
 
+  it('选中已评分任务时展示已保存的分数和评语', async () => {
+    const c = await mount()
+    await act(async () => {})
+    const rows = Array.from(c.querySelectorAll('tbody tr'))
+    await act(async () => {
+      rows[1]?.querySelector('td')?.click()
+    })
+
+    const sliders = Array.from(
+      c.querySelectorAll('input[type="range"]'),
+    ) as HTMLInputElement[]
+    expect(sliders.map((slider) => Number(slider.value))).toEqual([
+      24, 23, 24, 21,
+    ])
+    expect(sliders.every((slider) => slider.disabled)).toBe(true)
+    expect(c.textContent).toContain('92')
+
+    const note = c.querySelector(
+      'textarea[aria-label="评语"]',
+    ) as HTMLTextAreaElement
+    expect(note.value).toBe('流程完整，安抚到位')
+    expect(note.disabled).toBe(true)
+  })
   it('提交评分改状态：调用 score 接口并刷新列表；已评分任务表单锁定', async () => {
     const c = await mount()
     await act(async () => {})

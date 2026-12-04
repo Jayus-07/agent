@@ -33,6 +33,7 @@ EXACT_ENTRIES = frozenset({
 NON_RAG_EXACT_ENTRIES = frozenset({
     "backend/infra/llm/price_page_monitor.py",
     "backend/sql/migrations/099_model_price_source_monitor.sql",
+    "backend/sql/migrations/159_cs_timeout_ticket_summary_jobs.sql",
     "backend/evaluation/datasets/memory_golden.manifest.json",
     "backend/evaluation/runners/travel.py",
     "backend/evaluation/datasets/travel/cases.jsonl",
