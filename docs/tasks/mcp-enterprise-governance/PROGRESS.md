@@ -64,11 +64,24 @@
 
 ## 当前阶段与下一步
 
+PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `main`（merge commit `a91b3d6`）；该提交的 PR CI 与生产镜像发布/摘要校验通过。截至 2026-12-04，`origin/main` 已到 `157e24d`，比当前任务基线领先 2 个提交，且没有触及本工作树现有 4 个改动文件。当前验收记录位于分支 `codex/mcp-enterprise-acceptance-status`，基线为 `a91b3d6`；本工作树有未提交的验收文档、离线基准修复和对应回归测试。任务仍进行中，生产与真实 Provider 验收未完成。
+
+- Router 实际路由评测为 29/29 条工具路由 Top-3 命中；另有 18/47 正向样本走澄清或固定流程，不能据此推断线上端到端成功率。真实 Provider Selector 准确率和工具执行成功率仍未实测。
+- 2026-12-04 本地 MCP 上下文离线基准曾因引用已改名的 Planner 函数失败；修正调用并新增回归测试后，`py_compile`、`ruff check` 和定向测试 4 项通过，基准完整运行。当前授权目录 16 个工具，未超过 20 项搜索阈值，Schema 估算节省 0%；合成 24/32/100 项目录估算节省 85.67%/86.98%/88.42%。合成 1000 行结果首屏 20 项，初始响应估算节省 97.89%，50 页可完整还原 1000 项。报告计数器为 calibrated estimated；基准未调用 Router 或 Provider，不能替代线上真实用量验收。报告保存在 `D:\tmp\mcp_context_eval_20261204_after-fix.json`。
+- 生产部署工作流 `47169802965` 已结束为 `cancelled`；镜像摘要预检成功，`Deploy selected images` 被取消且没有执行步骤，未部署。2026-12-03 生产配置只读记录显示 OAuth/审批/分域/精确出站白名单参数缺失。2026-12-04 `agent-hk-admin` SSH 已可连接，APISIX 健康检查返回 200，但通用及 knowledge/data/results 四个 OAuth 元数据地址都返回 404；串行发送只读 MCP `initialize` 请求时，knowledge、data、results 三个入口也都返回 404。服务器可用内存约 3.9 GiB、`/data` 剩余约 5.2 GiB；管理员账号无 Docker Socket 权限，不能读取 `/opt/agent/.env.production`，`sudo -n` 需要密码，故未能改配置或复核服务拓扑，也未修改生产。生产仍只有单体 MCP 的上次检查记录，Gate 13、真实用户/租户授权与 OBO、限流、容量和回滚均未验收。
+- 最新生产工作流 `47291026274` 针对 `main` `157e24d`，镜像摘要校验成功；截至本次检查，`Deploy selected images` 仍在等待 `production` 环境审批且没有执行步骤，未开始部署。该审批不能由本任务代替。
+- 本机真实 Provider 评测未运行，因为它会发起真实模型请求，并把用量写入共享 PostgreSQL `localhost:5433/agent_memory`；CI 按仓库规则跳过付费 API 评测。实测需安排有隔离用量账本和费用边界的环境。
+- 2026-12-04 再次尝试正式 Codex Security diff scan：目标主工作树 setup 明确识别为非裸 Git worktree，且 `reviewChangesSupported=true`，精确范围 `4f77031..a91b3d6` 有效；但启动仍返回 `Review changes requires a non-bare Git worktree with a resolvable HEAD.`，没有 scan ID 或报告，正式差异扫描仍未完成。CI `scan` 不能替代正式扫描。当前账号 Daybreak 权限未获授权，受保护结果可能不可见。
+
+下一步按顺序推进：身份沿用公司现有已获批 IdP，不新建或另行选型 IdP；由目标环境负责人把该 IdP 的 issuer/introspection 地址、client 凭据和三个域资源 URL 配入生产密钥配置，并补齐审批模式、分域 profile 与精确出站主机。生产预检通过后，再按受保护发布流程审批部署。部署后验收 knowledge/data/results 三域、Gate 13、真实 IdP 用户/租户授权与 OBO、跨域租户限流、审计/Trace、4C8G 容量及回滚。另在隔离用量账本中完成真实 Provider Selector 与 Token 节省测量，并在扫描服务提供受支持入口后完成正式 diff scan。
+
+## 历史续工记录（截至 2026-12-03）
+
 阶段 0–6 中与设计图相关的主要代码与配置切片已落地：能力契约、Top-K、Gateway/OAuth、持久确认与幂等、结果输出及分域 Compose/APISIX。任务仍进行中，不能把离线代码测试等同于真实发布验收。
 
-最新续工状态：真实 Router 候选检索已在隔离向量库完成复测，Top-3 在 29 条实际工具路由中命中 29 条。2026-12-03 再发现 `mcp-service` 镜像早于最新协议/OAuth源码，现用缓存重建并只替换当前工作树管理的该服务；镜像 SHA 为 `sha256:08f5ef2f09893d41048b29d7d2fbac4312302b2d52b20b8dc59c2ec264e7d877`，容器 `running/healthy`，同一镜像内实际 MCP HTTP `initialize`、`tools/list` 成功，11 项目录完整返回；匿名调用为 401。宿主可用内存约 3.2–3.4 GB，运行容器数保持 13。`agent-app-1` 仍属于其他工作树，未替换。该结果只证明当前兼容域 MCP 服务，不证明生产分域拓扑运行本任务源码。生产 Gate 13、真实 IdP/OBO、云端 Selector/端到端授权执行、正式差异安全扫描、完整变更复核和生产验收仍未完成；本任务工作树有大量未提交改动，不能据此声称已发布或整体验收通过。
+当时续工状态：真实 Router 候选检索已在隔离向量库完成复测，Top-3 在 29 条实际工具路由中命中 29 条。2026-12-03 再发现 `mcp-service` 镜像早于最新协议/OAuth源码，现用缓存重建并只替换当前工作树管理的该服务；镜像 SHA 为 `sha256:08f5ef2f09893d41048b29d7d2fbac4312302b2d52b20b8dc59c2ec264e7d877`，容器 `running/healthy`，同一镜像内实际 MCP HTTP `initialize`、`tools/list` 成功，11 项目录完整返回；匿名调用为 401。宿主可用内存约 3.2–3.4 GB，运行容器数保持 13。`agent-app-1` 仍属于其他工作树，未替换。该结果只证明当时的兼容域 MCP 服务，不证明生产分域拓扑运行本任务源码。生产 Gate 13、真实 IdP/OBO、云端 Selector/端到端授权执行、正式差异安全扫描、完整变更复核和生产验收仍未完成；不能据此声称整体验收通过。
 
-下一步的发布前实证关口：
+当时的发布前实证关口：
 
 1. `backend/evaluation/run_router_candidate_eval.py` 已调用真实 `HierarchicalRouter.route()`，忽略数据集里的固定候选快照。隔离真实 Embedding 服务复测 47 条正向样本：29 条实际进入工具路由，Top-3 命中 29/29；另外 18 条走澄清或固定流程。仍需用已登记云 Provider 单独测 Tool Selector，验证可信用户/租户授权和完整任务成功率；不得将 Router 召回率当作端到端成功率。
 2. 当前 `mcp-service` 镜像已由本任务工作树构建并通过容器健康检查。聊天 API 的 Header、FastAPI 路由和请求上下文传播已用本任务源码 `TestClient` 定向复验；随后又用同一源码镜像在内网隔离栈启动 app，并连通临时 PostgreSQL/Redis（见文末）。共享 `agent-app-1` 属于其他工作树，禁止重建或重启。独立 RAG 全量预热、Provider 与完整生产拓扑仍未验收；此前 APISIX 隔离路由、Agent API 健康及协议鉴权只证明各自当时的验证范围，不能合并成完整生产部署证据。
@@ -1129,4 +1142,13 @@
 - 增加仅供专项模型探测使用的显式例外；必须同时是私网范围，且目标精确为明文 HTTP `127.0.0.1:8088`。其他 loopback、其他端口、MCP 出站和固定目标传输仍按原规则拒绝。补充 URL 守卫与专项探测回归用例。
 - 本机定向验证：`backend/tests/test_url_guard.py` 与 `backend/tests/services/test_specialized_model_probe.py` 共 `40 passed`；四个变更 Python 文件 `py_compile` 和聚焦 Ruff 检查通过，`git diff --check` 通过。
 - 修复提交 `7737c04` 的 PR CI 通过：RAG Smoke 离线预检 `5m59s`、8 案例 Smoke、SQL/Planner、Evaluation V2、管理端构建/功能/安全、合同、静态结构、actionlint 和 CI `scan` 均通过。8 条真实 API 评测按同仓 PR 规则跳过；这不等同正式 Codex Security 差异扫描，后者仍为 `UNVERIFIED`。
-- 验证边界：本机 pytest 的全局会话收尾钩子会执行 `cleanup_residue()`，该钩子调用 `task_service.ensure_schema()`；本次日志确认它对本机配置的共享 PostgreSQL `localhost:5433/agent_memory` 执行了任务表幂等 schema ensure。没有出现残留清理计数输出，表示未报告测试残留行的删除或更新。发现该行为后不再本机重跑这组 pytest，后续验证交给隔离 CI；没有连接生产或启动/重建容器。
+- 验证边界：本机 pytest 的全局会话收尾钩子会执行 `cleanup_residue()`，该钩子调用 `task_service.ensure_schema()`；日志确认它对本机配置的共享 PostgreSQL `localhost:5433/agent_memory` 执行任务表幂等 schema ensure。2026-12-04 为提交前复核再次运行 `backend/tests/test_mcp_context_eval.py -q`，4 项通过（22.07s），退出日志再次出现 schema ensured。没有显示残留清理计数，因此未观察到测试残留行删除或更新；本轮未检查数据库前后差异，不能据此断言共享数据库完全无变化。为避免继续触碰共享库，不再本机运行 pytest，后续验证交给隔离 CI；没有连接生产或启动/重建容器。
+
+### PR #610 合并后的生产预检与验收阻断（2026-12-04）
+
+- PR #610 已 squash merge 到 `main`，合并提交为 `a91b3d6befc043bac47dfc5807e35666438c5c74`。合并后的 SQL/Planner、RAG Smoke、前端管理端、Evaluation V2 合同、密钥扫描等检查通过；四个生产镜像已发布，部署前镜像摘要校验通过。PR 合入只证明代码与 CI 门禁，不代表生产验收完成。
+- GitHub 工作流 `47169802965` 于 2026-12-04 结束为 `cancelled`；`Deploy selected images` 没有步骤记录，部署未运行。2026-12-03 对服务器 `/opt/agent/.env.production` 的只读检查记录缺少 `MCP_PROTOCOL_AUTH_MODE=oauth`、`TOOL_APPROVAL_MODE=required`、包含 `mcp-domains` 的 `COMPOSE_PROFILES`、`MCP_OAUTH_ISSUER_URL`、`MCP_OAUTH_INTROSPECTION_URL`、`MCP_OAUTH_CLIENT_ID`、`MCP_OAUTH_CLIENT_SECRET`、`MCP_OAUTH_RESOURCE_URL_KNOWLEDGE`、`MCP_OAUTH_RESOURCE_URL_DATA`、`MCP_OAUTH_RESOURCE_URL_RESULTS` 和精确主机 `MCP_EGRESS_ALLOWLIST`。2026-12-04 管理员账号无法读该文件或 Docker 状态，`sudo -n` 要求密码；用同一现有 SSH 凭据登录文件所有者 `deploy` 也被拒绝。所以上述缺项尚未重验。工作流会在拉镜像和迁移前运行 `validate_production_env.py`，因此按 2026-12-03 只读检查的配置会在预检失败；没有读取或记录任何密钥值，也没有修改生产。
+- 生产仍只有单体 `agent-mcp-service-1`，没有 knowledge/data/results 三个域服务，Gate 13 不通过。`/data` 约 5.2 GiB 可用；四个新镜像去重后的压缩层约 1.02 GiB，解压后占用尚未测量。发布前还需核实磁盘余量及 4C8G 峰值容量，不能把单时点资源数据当成容量通过证据。
+- 本机真实 Provider Selector 评测未运行：评测会发起真实模型请求，并把调用用量写入本机共享 PostgreSQL `localhost:5433/agent_memory` 的用量账本（当前 `OBS_ANALYTICS_ENABLED=true`）；为避免共享账本污染和未核定的真实调用费用，没有在本机执行。PR CI 按仓库规则跳过付费真实 API 评测，因此真实 Provider 的选择效果、报告 token 与上下文节省比例仍为 `UNVERIFIED`。
+- 正式 Codex Security 差异扫描仍为 `UNVERIFIED`：针对提交范围 `4f77031..a91b3d6`，扫描设置检查已确认工作树、HEAD 和基线有效，但正式启动仍返回 `Review changes requires a non-bare Git worktree with a resolvable HEAD.`，没有生成 scan ID 或报告。当前账号 Daybreak 权限未开通，提示受保护扫描结果可能无法显示；它不替代或否定启动错误。CI 的 `scan` 检查不替代该正式差异扫描。
+- 下一步由有权限的目标环境负责人沿用公司现有已获批 IdP，把 OAuth/OIDC 地址、client 凭据和三个域资源 URL 写入服务器安全配置（不新建或采购 IdP），并补齐审批、分域和精确出站主机配置；之后通过现有 `.github/workflows/deploy-production.yml` 的 `agent-production-deploy` self-hosted Runner 执行预检，获 `production` 环境批准后再部署。部署后核对磁盘/峰值预算，完成分域部署后的 Gate 13、真实用户/租户授权与回滚验收。真实 Provider 用量评测也需转到有隔离账本和费用边界的环境执行。以上前置未满足前，生产部署及完整验收保持 `BLOCKED` / `UNVERIFIED`，不得报告为通过。
