@@ -242,7 +242,9 @@ class RerankCompressor(BaseDocumentCompressor):
             metrics["degrade"] = "query_scoring_incomplete"
 
         result_docs = [documents[idx] for idx, _score, _winner in selected]
-        result_docs = self._rescue_exact_code_docs(documents, result_docs, query)
+        result_docs = self._rescue_exact_code_docs(
+            documents, result_docs, queries[0] if queries else "",
+        )
         trace_collector.add_event(
             span, "multi_query_rerank", "info" if overall == "success" else "warn",
             f"多查询评分 {len(scored_queries)}/{len(queries)} 条查询，"
