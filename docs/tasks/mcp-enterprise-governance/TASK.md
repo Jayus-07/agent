@@ -3,15 +3,17 @@
 状态：进行中 \
 启动日期：2026-11-30 \
 起始基线：main `d947438adb6d10062e1645131b64261443457154` \
-当前同步基线：`origin/main` `4f77031`
+改造基线：`main` `a91b3d6`（PR #610）；PR #613 分支已同步到 `main` `157e24d`（2026-12-04）。
 工作树：`C:\Users\wh\.codex\worktrees\mcp-enterprise-hardening\agent` \
-分支：`feat/mcp-enterprise-governance-full`
+当前验收记录分支：`codex/mcp-enterprise-acceptance-status`（PR #613，待审）
 
 ## 目标
 
 按用户提供的三张企业级 MCP 设计图，完成适用于 Agent Platform 的完整改造：统一能力治理、按需工具发现、Schema 与描述契约、输出与错误契约、写操作状态与幂等、身份委托、企业 Gateway、防投毒、观测和按业务域部署，并同步维护长期架构/开发文档。
 
 本任务包含两条调用方向：
+
+身份提供方沿用公司现有已获批 IdP；本任务不包括新 IdP 选型、采购或建设，只完成 MCP 所需生产参数接入和验证。
 
 1. 平台把已治理的内部能力通过 MCP 提供给外部 Host/Agent。
 2. 平台把经审核的外部 MCP 能力接入内部 Router/Skill/Tool Runtime。

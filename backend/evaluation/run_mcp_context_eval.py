@@ -153,7 +153,7 @@ def _measure_schema(
     expanded_lazy_total = 0
     for case in cases:
         candidates = case.get("candidates") or []
-        actual_selected = planner._planner_schema_candidate_names(
+        actual_selected = planner._schema_candidate_names(
             visible, candidates, top_k=top_k,
         )
         actual_deferred = (
@@ -164,7 +164,7 @@ def _measure_schema(
         )
         actual_effective_total += _token_count(actual_text, model)
 
-        expanded_selected = planner._planner_schema_candidate_names(
+        expanded_selected = planner._schema_candidate_names(
             expanded_names, candidates, top_k=top_k,
         )
         expanded_text = _render_catalog(

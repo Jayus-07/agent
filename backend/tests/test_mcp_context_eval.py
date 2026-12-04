@@ -1,8 +1,11 @@
 """MCP 上下文基准的候选口径与结果分页完整性。"""
 
+from types import SimpleNamespace
+
 from backend.evaluation.run_mcp_context_eval import (
     _expanded_catalog,
     _measure_output,
+    _measure_schema,
     candidate_recall,
 )
 
@@ -66,3 +69,52 @@ def test_output_benchmark_keeps_initial_response_bounded_and_pages_complete():
     assert result["page_count"] == 50
     assert result["reassembled_item_count"] == 1000
     assert result["all_items_reassembled_without_truncation"] is True
+
+
+def test_schema_benchmark_uses_current_planner_candidate_helper(monkeypatch):
+    visible = ("ticket.search", "ticket.read")
+    schemas = {name: {"description": name} for name in visible}
+
+    def select_candidates(names, candidates, *, top_k):
+        allowed = set(names)
+        return tuple(dict.fromkeys(
+            str(item.get("name") or "")
+            for item in candidates
+            if isinstance(item, dict) and item.get("name") in allowed
+        ))[:top_k]
+
+    planner = SimpleNamespace(_schema_candidate_names=select_candidates)
+    monkeypatch.setattr(
+        "backend.evaluation.run_mcp_context_eval._runtime_catalog",
+        lambda: (planner, visible, schemas),
+    )
+    monkeypatch.setattr(
+        "backend.evaluation.run_mcp_context_eval._render_catalog",
+        lambda _planner, names, _schemas, candidates: " ".join(
+            names if candidates is None else candidates
+        ),
+    )
+    monkeypatch.setattr(
+        "backend.evaluation.run_mcp_context_eval._token_count",
+        lambda text, _model: len(text),
+    )
+    monkeypatch.setattr(
+        "backend.context_budget.token_counter.get_counter",
+        lambda model=None: SimpleNamespace(
+            provider="test", strategy="test", estimated=True,
+        ),
+    )
+
+    result = _measure_schema(
+        [{
+            "expected": {"capability": "ticket.search"},
+            "candidates": [{"name": "ticket.search"}],
+        }],
+        top_k=3,
+        catalog_size=24,
+        model=None,
+    )
+
+    assert result["current_catalog"]["search_active"] is False
+    assert result["expanded_stress_catalog"]["meets_at_least_85_percent_reference"]
+    assert result["token_counter"]["estimated"] is True
