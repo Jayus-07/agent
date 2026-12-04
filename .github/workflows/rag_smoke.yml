@@ -272,6 +272,7 @@ jobs:
             backend/tests/agents/test_planner_output_contract.py \
             backend/tests/evaluation/test_planner_contract.py \
             backend/tests/evaluation/test_dataset_schema_preflight.py \
+            backend/tests/evaluation/test_rag_enterprise_golden.py \
             backend/tests/evaluation/test_eval_preflight.py \
             backend/tests/evaluation/test_judge_cs_forbidden_golden.py \
             backend/tests/evaluation/test_provider_breaker.py \

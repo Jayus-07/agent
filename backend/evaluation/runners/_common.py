@@ -54,12 +54,24 @@ _QUERY_STOPWORDS = {
 
 
 def extract_query_entities(question: str) -> list[str]:
-    """jieba 分词提取问题候选实体（长度 >=2、去停用词）。"""
+    """jieba 分词提取问题候选实体（保留 4 位年份/季度与长度>=2实体，去停用词）。"""
+    import re
     import jieba
-    return [
-        w for w in jieba.cut(question)
-        if len(w) >= 2 and w not in _QUERY_STOPWORDS and not w.isdigit()
-    ]
+
+    entities: list[str] = []
+    seen: set[str] = set()
+    for w in jieba.cut(question):
+        w = w.strip()
+        if not w or w in _QUERY_STOPWORDS:
+            continue
+        is_year = bool(re.fullmatch(r"(?:19|20)\d{2}", w))
+        is_quarter = bool(re.fullmatch(r"(?:19|20)\d{2}q[1-4]", w, re.IGNORECASE))
+        if (len(w) >= 2 and (not w.isdigit() or is_year)) or is_quarter:
+            low = w.lower()
+            if low not in seen:
+                seen.add(low)
+                entities.append(w)
+    return entities
 
 
 def entities_all_present(entities: list[str], details: list[dict], top_n: int = 3) -> bool:

@@ -242,6 +242,9 @@ class RerankCompressor(BaseDocumentCompressor):
             metrics["degrade"] = "query_scoring_incomplete"
 
         result_docs = [documents[idx] for idx, _score, _winner in selected]
+        result_docs = self._rescue_exact_code_docs(
+            documents, result_docs, queries[0] if queries else "",
+        )
         trace_collector.add_event(
             span, "multi_query_rerank", "info" if overall == "success" else "warn",
             f"多查询评分 {len(scored_queries)}/{len(queries)} 条查询，"
@@ -265,6 +268,57 @@ class RerankCompressor(BaseDocumentCompressor):
             + (f"（{metrics['degrade']}）" if skipped else "")
         )
         return result_docs
+
+    def _rescue_exact_code_docs(self, documents, result_docs, query: str) -> list:
+        """精确编号/季度编码（如 SL-0031、ZC-2021-118、2026Q2）保底保留。
+
+        短表格切片仅含紧凑 KV 字段时，Cross-Encoder 可能打分低于 threshold=0.3
+        而被全数误杀为空召回；若原查询含复合编号且候选正文精确匹配该编号，
+        保留最先命中的候选（优先非 parent）进入后续证据链。
+        """
+        from backend.rag.retrieval.pg_fulltext_retriever import extract_exact_codes
+
+        codes = extract_exact_codes(query)
+        if not codes or not documents:
+            return result_docs
+        code_lows = [c.lower() for c in codes]
+        existing_ids = {
+            id(d) for d in result_docs
+        } | {
+            (d.metadata or {}).get("chunk_id")
+            for d in result_docs
+            if (d.metadata or {}).get("chunk_id")
+        }
+        already_matched = any(
+            any(c in (d.page_content or "").lower() for c in code_lows)
+            for d in result_docs
+        )
+        if already_matched:
+            return result_docs
+
+        rescued = []
+        for d in sorted(
+            documents,
+            key=lambda doc: (
+                0 if (doc.metadata or {}).get("granularity") != "parent" else 1,
+            ),
+        ):
+            cid = (d.metadata or {}).get("chunk_id")
+            if id(d) in existing_ids or (cid and cid in existing_ids):
+                continue
+            text_low = (d.page_content or "").lower()
+            if any(c in text_low for c in code_lows):
+                d.metadata["exact_code_rescue"] = True
+                d.metadata.setdefault("rerank_score", round(max(float(self.threshold), 0.35), 4))
+                rescued.append(d)
+                if len(rescued) >= 2:
+                    break
+        if not rescued:
+            return result_docs
+        if not result_docs:
+            return rescued
+        keep_head = max(0, self.top_k - len(rescued))
+        return list(result_docs[:keep_head]) + rescued
 
     def compress_documents(self, documents, query, **kwargs):
         from backend.observability.tracer import trace_collector
@@ -326,6 +380,7 @@ class RerankCompressor(BaseDocumentCompressor):
                 top_k=self.top_k,
                 threshold=self.threshold,
             )
+            result_docs = self._rescue_exact_code_docs(documents, result_docs, query)
             self._log_evictions(documents, result_docs, span)
 
             trace_collector.end_span(

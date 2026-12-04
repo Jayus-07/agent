@@ -121,15 +121,31 @@ def _doc_source_file(doc) -> str:
     return ""
 
 
+_EXPLICIT_SINGLE_VERSION_RE = re.compile(r"(?<![A-Za-z0-9])(v[1-9]\d*)(?:\s*版)?(?![A-Za-z0-9])", re.IGNORECASE)
+_MULTI_VERSION_COMPARE_HINTS = ("对比", "比较", "区别", "差异", "至今", "调整过", "演进", "历版", "所有版本")
+
+
 def scope_by_named_files(docs: list, query: str) -> list:
-    """查询点名了来源文件时，只保留该文件的候选（有命中才收口）。"""
-    named = {m.group(1).lower() for m in _QUERY_NAMED_FILE_RE.finditer(query or "")}
-    if not named:
-        return docs
-    kept = [d for d in docs if _doc_source_file(d) in named]
-    if not kept:
-        return docs
-    return kept
+    """查询点名了来源文件或明确指定单一版本号时，优先收口到匹配候选（有命中才收口）。"""
+    q_text = query or ""
+    named = {m.group(1).lower() for m in _QUERY_NAMED_FILE_RE.finditer(q_text)}
+    if named:
+        kept = [d for d in docs if _doc_source_file(d) in named]
+        if kept:
+            return kept
+
+    versions = {m.group(1).lower() for m in _EXPLICIT_SINGLE_VERSION_RE.finditer(q_text)}
+    if len(versions) == 1 and not any(h in q_text for h in _MULTI_VERSION_COMPARE_HINTS):
+        ver = next(iter(versions))
+        ver_tag = f"_{ver}"
+        matched = [
+            d for d in docs
+            if ver_tag in _doc_source_file(d)
+            or str((d.metadata or {}).get("version_id") or "").lower() == ver
+        ]
+        if matched and len(matched) < len(docs):
+            return matched
+    return docs
 
 
 import re
@@ -503,6 +519,25 @@ from backend.rag.retrieval.review_filter import (  # noqa: E402
 )
 
 
+def filter_redundant_parent_hits(docs: list) -> list:
+    """仅对当前候选中已有非 parent（leaf）命中的文档过滤冗余 parent 切片。
+
+    避免全篇仅含 parent 切片（如会议纪要/资产清单）或仅 parent 命中查询的
+    文档在 Stage 2 被无条件误删成空召回；同时保持既有文档在 leaf 命中时不
+    被虚拟 parent 挤占 RRF 名额。
+    """
+    leaf_doc_ids = {
+        d.metadata.get("doc_id")
+        for d in docs
+        if d.metadata.get("granularity") != "parent" and d.metadata.get("doc_id")
+    }
+    return [
+        d for d in docs
+        if d.metadata.get("granularity") != "parent"
+        or d.metadata.get("doc_id") not in leaf_doc_ids
+    ]
+
+
 def _hybrid_retrieve_impl(query, vector_retriever, bm25_retriever, k=5, doc_ids=None, rrf_k=60, metadata_filter=None,
                           expanded_queries: list[str] | None = None):
     """增强版混合检索实现（原 hybrid_retrieve 主体，4.1b 拆出便于结果过滤包装）。"""
@@ -607,11 +642,10 @@ def _hybrid_retrieve_impl(query, vector_retriever, bm25_retriever, k=5, doc_ids=
                     bm25_docs = await_retrieval(submit_rag_task(
                         "inner", bm25_retriever.invoke, query,
                     ))
-                    # P0：同主融合路，BM25 兜底也过滤独立 parent 命中
+                    # P0：同主融合路，BM25 兜底也仅过滤已有 leaf 命中的冗余 parent
                     from backend.config.rag import RAG_FILTER_PARENT_RECALL
                     if RAG_FILTER_PARENT_RECALL:
-                        bm25_docs = [d for d in bm25_docs
-                                     if d.metadata.get("granularity") != "parent"]
+                        bm25_docs = filter_redundant_parent_hits(bm25_docs)
                     bm25_docs = _filter_by_metadata(bm25_docs, metadata_filter)
                     if doc_ids:
                         bm25_docs = [d for d in bm25_docs
@@ -780,8 +814,7 @@ def _hybrid_retrieve_impl(query, vector_retriever, bm25_retriever, k=5, doc_ids=
     # 向量出口的过滤同源同开关。
     from backend.config.rag import RAG_FILTER_PARENT_RECALL
     if RAG_FILTER_PARENT_RECALL:
-        bm25_docs = [d for d in bm25_docs
-                     if d.metadata.get("granularity") != "parent"]
+        bm25_docs = filter_redundant_parent_hits(bm25_docs)
 
     # BM25 检索不接受 filter 参数，结果返回后手动按 metadata_filter 过滤，
     # 否则不同知识库的残留文档会混入、挤占 RRF 位置
