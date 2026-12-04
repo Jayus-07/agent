@@ -1158,6 +1158,7 @@ PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `mai
 - 更正前次权限判断：低权限 SSH 账号无法读取配置或访问 Docker，但本次通过现有 root 运维入口完成了只读核对；管理员权限可用，未创建新账号或密钥。
 - 只检查配置项名称和是否有值，没有读取或记录任何凭据值。生产 `/opt/agent/.env.production` 缺少 `COMPOSE_PROFILES`、`MCP_PROTOCOL_AUTH_MODE`、`TOOL_APPROVAL_MODE`、`MCP_ALLOWED_HOSTS`、OAuth issuer/introspection/client ID/client secret、通用及 knowledge/data/results 资源 URL 和 `MCP_EGRESS_ALLOWLIST`；`MCP_OAUTH_*` 配置项数量为 0。
 - 生产配置中的 `JWT_ISSUER` 是项目内部值 `agent-platform`；源码确认 Java auth-service 已退役，平台现由本地模块签发 HS512 JWT。生产数据库 `agent_memory` 的 `auth.sso_provider_configs` 有 0 条记录；该表只支持飞书、企业微信、钉钉扫码登录。当前应用没有已配置、可直接复用的外部 IdP/OAuth 客户端；这不证明公司外部没有获批 IdP，只说明本次核查可访问的生产配置、数据库和 GitHub 仓库/环境里没有找到其连接资料。不得把项目 JWT 密钥当成 IdP 或 OAuth 客户端凭据。
+- 本机主工作树及验收工作树的 `.env` 和本机 `.env.bak` 也没有 MCP OAuth/SSO 客户端配置；只发现项目 JWT/Gateway 参数和本地飞书告警 webhook。模板里的 MCP OAuth issuer/introspection/client ID/client secret 均为空占位。未读取任何密钥值。
 - GitHub `production` 环境及仓库级配置中未发现 OAuth 配置变量或客户端密钥。需要从组织现有 IdP/密钥管理渠道取得 issuer、introspection 地址、client ID/secret、受众和生产资源地址；不得猜值或把密钥发到聊天。
 - 部署工作流 `47323261642` 的镜像摘要校验通过，`Deploy selected images` 仍等待 `production` 环境审批且没有执行步骤。本次没有批准工作流，也没有修改生产配置或重启服务。
 - 生产主机只读资源核对：总内存约 7.8 GiB、可用约 3.8 GiB；`/data` 可用约 5.5 GiB、使用率 91%。运行 20 个容器，仅有单体 `agent-mcp-service-1`，没有 knowledge/data/results 分域服务，Gate 13 未通过。以上是当前点位和拓扑证据，不是峰值容量验收。

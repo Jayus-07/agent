@@ -141,6 +141,8 @@ MCP 能力中心出站白名单 `MCP_EGRESS_ALLOWLIST` 在 staging/production �
 
 预发/生产的 `MCP_PROTOCOL_AUTH_MODE` 必须设为 `oauth`。MCP 服务作为 OAuth 2.1 资源服务器，使用外部身份提供方的 RFC 7662 introspection 校验令牌；需配置 `MCP_OAUTH_ISSUER_URL`、`MCP_OAUTH_INTROSPECTION_URL`、`MCP_OAUTH_CLIENT_ID`、`MCP_OAUTH_CLIENT_SECRET`、公开资源地址，并确认令牌受众、用户/租户/角色/权限 claim 与配置匹配。兼容 `all` 入口使用通用 `MCP_OAUTH_REQUIRED_SCOPES`（默认 `mcp:tools`，授予完整工具面）；分域服务分别使用 `MCP_OAUTH_REQUIRED_SCOPES_KNOWLEDGE/DATA/RESULTS`（默认 `mcp:knowledge`、`mcp:data`、`mcp:results`），不能给一个域发放其他域 scope。令牌必须短期有效且带 `exp`。缺少配置、身份服务故障、受众不符、租户为空或 scope 不足都会拒绝访问；服务不签发 OAuth 令牌，也不会把密钥/令牌写入模型上下文。
 
+`MCP_OAUTH_CLIENT_SECRET` 必须由公司已批准的 IdP 管理端为 MCP 客户端创建或轮换，并在 IdP 侧生效；只在项目环境文件里生成随机字符串不会注册 IdP 客户端，令牌 introspection 会失败。使用获批的密钥管理渠道把值写入生产环境配置，不得提交到 Git、写进任务文档、日志或聊天。文档仅记录 IdP 名称、client ID、密钥存储引用、负责人和轮换日期，不记录密钥值。不得用项目 `JWT_SECRET`、扫码登录凭据或告警 webhook 代替。
+
 ### MCP 按业务域部署
 
 当前真实工具按能力拆为知识检索（RAG）、业务数据查询（SQL）和结果分页（results），未为满足数量建议复制或虚构工具。生产和生产验收固定使用 Compose profile `mcp-domains`；单体兼容入口仅保留给本地联调及迁移回退，不算生产拓扑验收通过。公开端点及资源身份如下：
