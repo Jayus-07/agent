@@ -1130,10 +1130,11 @@ class ChunkLevelRetriever(BaseRetriever):
 
         # 拉取文档全文
         try:
-            # 租户过滤由外层 _stage2_neighbor_fallback 的 _keep_docs_in_tenant 统一执行
-            # （缺 tenant_id 键的历史文档按 default 归属，不能在 where 里硬等值过滤）。
+            # 租户谓词下推（#60）：doc_id $in 直取不携带租户条件时，跨租户
+            # 同键行会被整篇拉回并进入 LLM 上下文；与检索 where 同语义。
             results = self.doc_db.get(where={
                 "doc_id": {"$in": doc_ids[:5]},
+                "tenant_id": effective_tenant_id_from_filter(metadata_filter),
             })
             full_docs = []
             for i, content in enumerate(results.get("documents", [])):
