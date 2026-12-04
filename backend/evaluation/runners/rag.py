@@ -280,6 +280,13 @@ class EvalScope:
         """参与 metadata filter 的语料版本（未启用过滤时恒 None）。"""
         return self.version_id if self.enforce_filter else None
 
+    @property
+    def filter_fixture_set(self) -> str | None:
+        """参与 metadata filter 的语料集合（企业整库按 kb_id 过滤时为 None）。"""
+        if self.fixture_set == "enterprise_v1":
+            return None
+        return self.fixture_set
+
     def as_dict(self) -> dict[str, object]:
         payload = {
             "kb_id": self.kb_id,
@@ -300,6 +307,14 @@ def build_eval_scope(
     version_id: str | None = None,
 ) -> EvalScope:
     """校验评测范围，拒绝未知集合和旧 KB 的静默回退。"""
+    if kb_id == "rag_100_docs" and fixture_set == "enterprise_v1":
+        return EvalScope(
+            kb_id=kb_id,
+            fixture_set=fixture_set,
+            multiquery=bool(multiquery),
+            version_id=version_id or None,
+            enforce_filter=False,
+        )
     if kb_id != "rag_eval_kb":
         raise ValueError(f"评测必须使用统一 KB rag_eval_kb，实际为: {kb_id}")
     if fixture_set not in {"baseline", "expanded_100", "scale_20k"}:
@@ -611,7 +626,7 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                 if ablation_mode != "full":
                     retriever = build_ablation_retriever(
                         pipeline, ablation_mode, kb_id, department,
-                        scope.fixture_set, scope.filter_version_id,
+                        scope.filter_fixture_set, scope.filter_version_id,
                     )
                 else:
                     # --multiquery：评测链套上生产链的 MultiQuery 层（口径对齐）
@@ -639,7 +654,7 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                 if kb_id and kb_id != "*" and kb_id != "default":
                     from backend.rag.context import RagRequestState, set_context
                     mf = build_scope_metadata_filter(
-                        kb_id, department, scope.fixture_set, scope.filter_version_id,
+                        kb_id, department, scope.filter_fixture_set, scope.filter_version_id,
                     )
                     ctx = RagRequestState(
                         metadata_filter=mf,
@@ -660,7 +675,7 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
 
                 # === Stage 1: Doc 级检索 ===
                 doc_filter = build_scope_metadata_filter(
-                    kb_id, department, scope.fixture_set, scope.filter_version_id,
+                    kb_id, department, scope.filter_fixture_set, scope.filter_version_id,
                 )
                 doc_results = (
                     pipeline.doc_db.similarity_search(question, k=stage1_probe_k, filter=doc_filter)

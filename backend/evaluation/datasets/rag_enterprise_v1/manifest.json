@@ -1,0 +1,30 @@
+{
+  "schema_version": "evaluation.dataset.rag_enterprise.v1",
+  "name": "rag_enterprise_v1",
+  "version": "1.0.0",
+  "module": "rag",
+  "kb_id": "rag_100_docs",
+  "fixture_set": "enterprise_v1",
+  "cases_file": "cases.jsonl",
+  "cases_count": 129,
+  "content_hash": "7a796811696ec176",
+  "distinct_docs": 72,
+  "query_type_distribution": {
+    "faq": 5,
+    "exact_id": 24,
+    "multi_condition": 56,
+    "table_value": 27,
+    "cross_doc": 4,
+    "low_confidence": 2,
+    "no_evidence": 11
+  },
+  "difficulty_distribution": {
+    "easy": 69,
+    "medium": 25,
+    "hard": 35
+  },
+  "source_distribution": {
+    "curated": 111,
+    "production_log": 18
+  }
+}
