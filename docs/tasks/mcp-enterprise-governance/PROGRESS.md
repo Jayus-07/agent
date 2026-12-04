@@ -64,7 +64,7 @@
 
 ## 当前阶段与下一步
 
-PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `main`（merge commit `a91b3d6`）；该提交的 PR CI 与生产镜像发布/摘要校验通过。截至 2026-12-04，`origin/main` 已到 `157e24d`，比本工作树基线领先 2 个提交，且这些提交未触及本任务 4 个文件。验收文档与离线基准修复已提交到 `codex/mcp-enterprise-acceptance-status` 的 PR #613（head `63218ce`），PR 待审；生产与真实 Provider 验收未完成。
+PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `main`（merge commit `a91b3d6`）；该提交的 PR CI 与生产镜像发布/摘要校验通过。2026-12-04，`main` 为 `157e24d`，PR #613 分支已同步到该基线。验收文档与离线基准修复在 `codex/mcp-enterprise-acceptance-status` 的 PR #613 中，必需 CI 已通过，PR 待审；生产与真实 Provider 验收未完成。
 
 - Router 实际路由评测为 29/29 条工具路由 Top-3 命中；另有 18/47 正向样本走澄清或固定流程，不能据此推断线上端到端成功率。真实 Provider Selector 准确率和工具执行成功率仍未实测。
 - 2026-12-04 本地 MCP 上下文离线基准曾因引用已改名的 Planner 函数失败；修正调用并新增回归测试后，`py_compile`、`ruff check` 和定向测试 4 项通过，基准完整运行。当前授权目录 16 个工具，未超过 20 项搜索阈值，Schema 估算节省 0%；合成 24/32/100 项目录估算节省 85.67%/86.98%/88.42%。合成 1000 行结果首屏 20 项，初始响应估算节省 97.89%，50 页可完整还原 1000 项。报告计数器为 calibrated estimated；基准未调用 Router 或 Provider，不能替代线上真实用量验收。报告保存在 `D:\tmp\mcp_context_eval_20261204_after-fix.json`。
