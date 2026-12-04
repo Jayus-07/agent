@@ -191,6 +191,37 @@ async def test_parallel_summary_scans_claim_only_once(monkeypatch):
     assert len(db.claim_statements) == 2
 
 
+@pytest.mark.asyncio
+async def test_pending_summary_retry_is_scheduled_without_waiting(monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wait_for_release():
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(
+        reaper, "_pending_summary_scan_task", None,
+    )
+    monkeypatch.setattr(
+        reaper, "_summary_tasks", set(),
+    )
+    monkeypatch.setattr(
+        reaper, "process_pending_timeout_ticket_summaries", wait_for_release,
+    )
+
+    reaper.start_pending_timeout_ticket_summaries()
+    first_task = reaper._pending_summary_scan_task
+    reaper.start_pending_timeout_ticket_summaries()
+
+    assert reaper._pending_summary_scan_task is first_task
+    assert first_task is not None
+    await asyncio.wait_for(started.wait(), timeout=1)
+    assert not first_task.done()
+    release.set()
+    await first_task
+
+
 def test_retry_backoff_is_bounded():
     assert reaper._summary_retry_delay(1) == timedelta(seconds=30)
     assert reaper._summary_retry_delay(100) == timedelta(seconds=900)

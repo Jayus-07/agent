@@ -113,16 +113,8 @@ def scan_handoff_timeouts() -> dict[str, Any]:
                     closed_items=closed,
                 )
             reaper.start_committed_timeout_summaries(db)
-            # 续跑上轮因模型超时或维护 worker 重启而留下的摘要任务。
-            # 工单关单与任务登记已经提交，摘要失败不会影响终态和工单。
-            try:
-                await reaper.process_pending_timeout_ticket_summaries()
-            except Exception as exc:
-                logger.warning(
-                    "[CSMaintenance] timeout summary scan failed: %s",
-                    type(exc).__name__,
-                    exc_info=True,
-                )
+            # 只排入后台，不等待模型调用；扫描返回后仍要广播已提交的 SLA 告警。
+            reaper.start_pending_timeout_ticket_summaries()
         return alerts, closed
 
     operation = _scan()

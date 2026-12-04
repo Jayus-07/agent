@@ -85,6 +85,7 @@ _SUMMARY_LEASE_SECONDS = 300
 _SUMMARY_RETRY_BASE_SECONDS = 30
 _SUMMARY_RETRY_MAX_SECONDS = 900
 _summary_tasks: set[asyncio.Task] = set()
+_pending_summary_scan_task: asyncio.Task | None = None
 
 
 _COMPRESS_PROMPT = (
@@ -328,6 +329,36 @@ async def process_pending_timeout_ticket_summaries(
         return 0
     await asyncio.gather(*(_run_claimed_timeout_summary(job) for job in jobs))
     return len(jobs)
+
+
+async def _resume_pending_timeout_ticket_summaries() -> None:
+    """在后台续跑持久摘要任务，不阻塞维护扫描和 SLA 告警广播。"""
+    try:
+        await process_pending_timeout_ticket_summaries()
+    except Exception:
+        logger.warning(
+            "[Reaper] 续跑超时工单摘要失败，将在后续扫描重试",
+            exc_info=True,
+        )
+
+
+def start_pending_timeout_ticket_summaries() -> None:
+    """非阻塞地启动一次续跑；任务仍处理中时合并重复调度。"""
+    global _pending_summary_scan_task
+
+    if (
+        _pending_summary_scan_task is not None
+        and not _pending_summary_scan_task.done()
+    ):
+        return
+    if len(_summary_tasks) >= _MAX_SUMMARY_TASKS:
+        logger.info("[Reaper] 摘要并发已满，持久任务留待下轮维护扫描")
+        return
+
+    task = asyncio.create_task(_resume_pending_timeout_ticket_summaries())
+    _pending_summary_scan_task = task
+    _summary_tasks.add(task)
+    task.add_done_callback(_summary_tasks.discard)
 
 
 def start_committed_timeout_summaries(session: AsyncSession) -> None:
