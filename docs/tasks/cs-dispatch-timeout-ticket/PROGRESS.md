@@ -33,3 +33,13 @@
 - 客服前端 Vitest 依赖未安装，未额外联网安装；现有 `conversations-admin.test.tsx` 已覆盖排队会话的重派弹窗和服务端 409 文案，且 `rag_smoke.yml` 已包含 `test_cs_admin_api.py`。
 - 按用户授权尝试用本工作树更新本机共享 `agent` 栈：工作树 `.env` 缺失，按仓库规则从主仓库复制了本机忽略文件；可用内存降至约 0.45 GB 时，app 镜像已导出、其他后端镜像仍在导出，故在 Compose `up` 前停止构建。`agent-app-1`、dispatcher、maintenance worker 仍为原容器且健康；本机容器未验证为新代码版本。
 - 下一步：将上述最小修复提交并走 PR；CI 与生产门禁通过后部署新 SHA，再用新的专用会话在 30 秒内实测主管选定坐席邀请、坐席收到并接单、无效目标拒绝；之后继续余下客服、客户端、资料上传与告警验收。
+
+## 2026-12-05 续跑检查
+
+- 最新 `origin/main` 为 `55afeda27cbece2ab77158d1f0e7f59fee676193`。PR #619 修复已评分质检任务详情显示为零分，PR 已合并；合并提交即当前 HEAD。回归用例先在旧实现复现四维均为 0，再在修复后通过。`frontend-cs/src/app/cs/qa/page.test.tsx` 定向 Vitest 7 项通过，`tsc --noEmit` 通过；PR `frontend-cs-functional`、`frontend-cs-security`、RAG Smoke、actionlint、secret-scan 均通过，Codex Review 无发现。付费 RAG Smoke Evaluation 按路径过滤跳过。仓库没有 ESLint 配置，`next lint` 会进入交互初始化，本轮未生成配置。
+- PR #619 镜像发布工作流 `47420522171` 成功；部署工作流 `47420881284` 的镜像校验成功，`Deploy selected images` 仍等待 `production` 环境审批。未开始部署。用 SSH 只读核对容器 OCI revision，生产 app、dispatcher、坐席前端和 RAG 均为 `1aa3693a170464599150d9a9267cf89fbb0a8705` 且健康，尚未包含 `55afeda`。
+- 只检查 `/opt/agent/.env.production` 键是否存在、未输出值：`COMPOSE_PROFILES`、`MCP_PROTOCOL_AUTH_MODE`、`TOOL_APPROVAL_MODE`、OAuth issuer/introspection/client ID/client secret、knowledge/data/results resource URL、`MCP_EGRESS_ALLOWLIST` 均缺失。该状态会使部署预检拒绝发布，因此保留环境门禁，不批准该次部署，也没有修改服务器配置。需沿用公司已批准 IdP 补齐配置后，才能继续生产部署与新版实机复验。
+- 生产 Prometheus 的 `RagServiceUnavailable`、`RagServiceProcessRestarted`、`RagServiceOomKill`、`RagServiceMemoryPeakNearLimit` 规则均 `health=ok` 且 inactive；`agent-platform-app`、`rag-service` targets 为 `up`。RAG 当前约 340 MiB / 1.25 GiB，OOM=false、重启数 0。Prometheus 发现一个 Alertmanager target，但 `/api/v2/status` 不可达，外部告警送达仍未验。
+- 生产 `customer_service.response_composer` 当前只有 v1 published；`CS_RESPONSE_COMPOSER_ENABLED=true`，超时 6000 ms。尚未核对当前专用会话是否实际命中该 Prompt、是否按预期自由组织回复；尚未创建或发布 Prompt 新版本。
+- 既有 12 月 1 日证据记录 FAQ 已通过 editor 账号上传并由检索 API 正向命中；客户端客服窗口的命中引用视觉展示仍未截图核对。此前撤回的三份 RAG 文件及服务器资料包保持原状，本轮未上传或改动。
+- 待完成：补齐公司 IdP/分域配置并按正式门禁部署最新 main；部署后用专用会话复验 #603/#605 派单、#616 超时工单、#617 转派、#618 退款文案和 #619 质检详情。普通坐席工单入口、沙箱退款驳回此前有生产通过记录，部署后仍需在最新版本抽验。订单回复 Prompt 的自由组织、可采用 AI 建议、客户端知识命中引用展示、真实手机软键盘和 RAG 外部告警渠道仍未验。最后按新证据核销 `DEFECTS.md` 与结项报告。
