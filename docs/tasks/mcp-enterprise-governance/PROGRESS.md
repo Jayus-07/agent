@@ -64,16 +64,16 @@
 
 ## 当前阶段与下一步
 
-PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `main`（merge commit `a91b3d6`）；该提交的 PR CI 与生产镜像发布/摘要校验通过。2026-12-04，`main` 为 `157e24d`，PR #613 分支已同步到该基线。验收文档与离线基准修复在 `codex/mcp-enterprise-acceptance-status` 的 PR #613 中，必需 CI 已通过，PR 待审；生产与真实 Provider 验收未完成。
+PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `main`（merge commit `a91b3d6`）；离线基准函数修复、回归测试和任务记录经 PR #613 合并为 `d0bb0d6`。PR #613 的 `scan`、`Evaluation V2 Contract`、`RAG PR Smoke` 和 `actionlint` 检查通过，付费真实 API 评测按规则跳过。当前 `main` 为 `d0bb0d6`，后续验收工作在 `codex/mcp-enterprise-prod-acceptance` 继续；生产与真实 Provider 验收未完成。
 
 - Router 实际路由评测为 29/29 条工具路由 Top-3 命中；另有 18/47 正向样本走澄清或固定流程，不能据此推断线上端到端成功率。真实 Provider Selector 准确率和工具执行成功率仍未实测。
 - 2026-12-04 本地 MCP 上下文离线基准曾因引用已改名的 Planner 函数失败；修正调用并新增回归测试后，`py_compile`、`ruff check` 和定向测试 4 项通过，基准完整运行。当前授权目录 16 个工具，未超过 20 项搜索阈值，Schema 估算节省 0%；合成 24/32/100 项目录估算节省 85.67%/86.98%/88.42%。合成 1000 行结果首屏 20 项，初始响应估算节省 97.89%，50 页可完整还原 1000 项。报告计数器为 calibrated estimated；基准未调用 Router 或 Provider，不能替代线上真实用量验收。报告保存在 `D:\tmp\mcp_context_eval_20261204_after-fix.json`。
 - 生产部署工作流 `47169802965` 已结束为 `cancelled`；镜像摘要预检成功，`Deploy selected images` 被取消且没有执行步骤，未部署。2026-12-03 生产配置只读记录显示 OAuth/审批/分域/精确出站白名单参数缺失。2026-12-04 `agent-hk-admin` SSH 已可连接，APISIX 健康检查返回 200，但通用及 knowledge/data/results 四个 OAuth 元数据地址都返回 404；串行发送只读 MCP `initialize` 请求时，knowledge、data、results 三个入口也都返回 404。服务器可用内存约 3.9 GiB、`/data` 剩余约 5.2 GiB；管理员账号无 Docker Socket 权限，不能读取 `/opt/agent/.env.production`，`sudo -n` 需要密码，故未能改配置或复核服务拓扑，也未修改生产。生产仍只有单体 MCP 的上次检查记录，Gate 13、真实用户/租户授权与 OBO、限流、容量和回滚均未验收。
-- 最新生产工作流 `47291026274` 针对 `main` `157e24d`，镜像摘要校验成功；截至本次检查，`Deploy selected images` 仍在等待 `production` 环境审批且没有执行步骤，未开始部署。该审批不能由本任务代替。
+- PR #613 合并后的镜像发布工作流 `47322944255` 已成功生成并发布四个镜像及 digest manifest。生产部署工作流 `47323261642` 针对 `main` `d0bb0d6`，镜像摘要校验已通过；`Deploy selected images` 仍在等待 `production` 环境审批，尚无步骤、未开始部署。此前工作流 `47291026274` 已取消。镜像校验通过不代表生产配置预检或部署通过；未修改生产。
 - 本机真实 Provider 评测未运行，因为它会发起真实模型请求，并把用量写入共享 PostgreSQL `localhost:5433/agent_memory`；CI 按仓库规则跳过付费 API 评测。实测需安排有隔离用量账本和费用边界的环境。
 - 2026-12-04 再次尝试正式 Codex Security diff scan：目标主工作树 setup 明确识别为非裸 Git worktree，且 `reviewChangesSupported=true`，精确范围 `4f77031..a91b3d6` 有效；但启动仍返回 `Review changes requires a non-bare Git worktree with a resolvable HEAD.`，没有 scan ID 或报告，正式差异扫描仍未完成。CI `scan` 不能替代正式扫描。当前账号 Daybreak 权限未获授权，受保护结果可能不可见。
 
-下一步按顺序推进：身份沿用公司现有已获批 IdP，不新建或另行选型 IdP；由目标环境负责人把该 IdP 的 issuer/introspection 地址、client 凭据和三个域资源 URL 配入生产密钥配置，并补齐审批模式、分域 profile 与精确出站主机。生产预检通过后，再按受保护发布流程审批部署。部署后验收 knowledge/data/results 三域、Gate 13、真实 IdP 用户/租户授权与 OBO、跨域租户限流、审计/Trace、4C8G 容量及回滚。另在隔离用量账本中完成真实 Provider Selector 与 Token 节省测量，并在扫描服务提供受支持入口后完成正式 diff scan。
+下一步按顺序推进：身份沿用公司现有已获批 IdP，不新建或另行选型 IdP；有权限的目标环境负责人需在部署工作流默认读取的 `/opt/agent/.env.production` 中配置 `COMPOSE_PROFILES=mcp-domains`、`MCP_PROTOCOL_AUTH_MODE=oauth`、`TOOL_APPROVAL_MODE=required`、有效 HTTPS issuer/introspection、OAuth client ID/secret、knowledge/data/results 三个 HTTPS resource URL、匹配 IdP 的 audience/scope，以及精确的 `MCP_EGRESS_ALLOWLIST`。不要把 client secret 发到聊天。配置完成后再批准生产部署工作流。部署后验收 knowledge/data/results 三域、Gate 13、真实 IdP 用户/租户授权与 OBO、跨域租户限流、审计/Trace、4C8G 容量及回滚。真实 Provider Selector 与 Token 节省测量需在隔离用量账本和明确费用边界下执行；正式 Codex Security diff scan 仍需等扫描器提供可用入口。
 
 ## 历史续工记录（截至 2026-12-03）
 

@@ -3,9 +3,9 @@
 状态：进行中 \
 启动日期：2026-11-30 \
 起始基线：main `d947438adb6d10062e1645131b64261443457154` \
-改造基线：`main` `a91b3d6`（PR #610）；PR #613 分支已同步到 `main` `157e24d`（2026-12-04）。
+改造基线：`main` `a91b3d6`（PR #610，核心 MCP 改造）；离线基准修复经 PR #613 合并为 `d0bb0d6`（2026-12-04）。
 工作树：`C:\Users\wh\.codex\worktrees\mcp-enterprise-hardening\agent` \
-当前验收记录分支：`codex/mcp-enterprise-acceptance-status`（PR #613，待审）
+当前后续验收分支：`codex/mcp-enterprise-prod-acceptance`（基于 `main` `d0bb0d6`）
 
 ## 目标
 
