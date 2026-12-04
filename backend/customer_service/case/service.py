@@ -85,13 +85,20 @@ def _refund_request_view(case: Any) -> dict | None:
     order_no = str(request.get("order_no") or "")
     if review:
         status = str(review.get("decision") or "")
-        status_display = (
-            "沙箱审核通过，钱包余额不变"
-            if status == "approved" else "审核未通过"
-        )
+        status_display = {
+            "approved": "沙箱审核通过，钱包余额不变",
+            "rejected": "审核未通过",
+        }.get(status, "审核结果待核实")
     else:
         status = state_to_status.get(case.status, "unknown")
-        status_display = "等待人工审核"
+        # 案件终态不等于退款审核待处理；无审核记录时只如实提示状态。
+        status_display = {
+            "pending_review": "等待人工审核",
+            "needs_user": "等待用户补充信息",
+            "processing": "审核处理中",
+            "resolved": "申请已结束，审核结果待核实",
+            "closed": "申请已关闭",
+        }.get(status, "状态待核实")
     return {
         "request_id": str(case.case_id),
         "request_no": f"RA-{str(case.case_id).replace('-', '')[:12].upper()}",
