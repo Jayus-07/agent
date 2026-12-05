@@ -1,6 +1,8 @@
 """STOP CS-A P0-6 回归：handoff lifecycle 唯一入口 + 状态机恢复边 + 幽灵态。"""
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from backend.customer_service.errors import BusinessRuleError
@@ -145,6 +147,49 @@ class TestTransitionHandoff:
 
 
 class TestEnterWaitingSyncBridge:
+
+    def test_returns_canonical_persisted_ticket_id(self, monkeypatch):
+        """复用既有 handoff 时，专家收到数据库里的工单 ID。"""
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+
+        from backend.customer_service.handoff import lifecycle
+
+        class _SessionContext:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+            def begin(self):
+                return self
+
+        async def _enter(_session, **_kwargs):
+            return SimpleNamespace(
+                handoff_id="persisted-handoff",
+                ticket_id="HANDOFF-PERSISTED",
+                handoff_state=HandoffState.WAITING_HUMAN.value,
+                updated_at=datetime(2026, 12, 6, tzinfo=timezone.utc),
+            )
+
+        monkeypatch.setattr(
+            "backend.memory.database.AsyncSessionLocal", _SessionContext,
+        )
+        monkeypatch.setattr(lifecycle, "enter_waiting_handoff", _enter)
+        monkeypatch.setattr(
+            "backend.customer_service._db_loop.run_sync",
+            lambda operation: asyncio.run(operation),
+        )
+
+        result = lifecycle.enter_waiting_handoff_sync(
+            tenant_id="t1", conversation_id="c1", user_id="u1",
+            trigger_type="explicit_request", trigger_reason="r",
+            ticket_id="HANDOFF-GENERATED",
+        )
+
+        assert result["ticket_id"] == "HANDOFF-PERSISTED"
+
 
     def test_non_strict_db_failure_returns_fallback(self, monkeypatch):
         """非严格模式（单测）：DB 失败返回内存快照，不阻断专家流程。"""

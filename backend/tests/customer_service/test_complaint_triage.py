@@ -27,8 +27,8 @@ def _mock_service(detection_severity: str, is_complaint: bool = True,
     return svc
 
 
-def _base_patches(svc):
-    fake_store = MagicMock()
+def _base_patches(svc, fake_store=None):
+    fake_store = fake_store or MagicMock()
     return [
         patch("backend.observability.metrics.record_cs_handoff"),
         patch("backend.customer_service.handoff_store.get_handoff_store"),
@@ -83,6 +83,31 @@ def test_triage_matrix(severity, arbitration, expect_escalate):
     else:
         assert "handoff_state" not in result["data"]
         assert result["data"]["complaint_classified"] == "collect"
+
+
+def test_escalated_complaint_ticket_uses_state_tenant():
+    svc = _mock_service("high")
+    fake_store = MagicMock()
+    patches = _base_patches(svc, fake_store=fake_store)
+    for p in patches:
+        p.start()
+    try:
+        with patch(
+            "backend.customer_service.handoff.lifecycle.enter_waiting_handoff_sync",
+            lambda **k: {"handoff_id": "h1", "handoff_state": "waiting_human",
+                         "updated_at": "2026-10-08T00:00:00+00:00"},
+        ):
+            result = _run("商品有严重破损，我要投诉", {"tenant_id": "tenant-x"})
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert result["data"]["escalated"] is True
+    fake_store.create_sync.assert_called_once()
+    fields = fake_store.create_sync.call_args.kwargs
+    assert fields["tenant_id"] == "tenant-x"
+    assert fields["type"] == "complaint"
+    assert fields["ticket_id"] == result["data"]["ticket_id"]
 
 
 def test_non_complaint_reassures_without_ticket():
