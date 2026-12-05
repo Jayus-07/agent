@@ -6,25 +6,31 @@ import remarkGfm from 'remark-gfm'
 
 function normalizeCustomerAnswer(content: string): string {
   const referenceHeader = /^[\t ]*(?:#{1,6}[\t ]*)?参考(?:文献|来源)[\t ]*[:：]?[\t ]*$/im
-  const headerMatch = referenceHeader.exec(content)
+  const cautionText = '（以上信息仅供参考，如有疑问建议联系人工客服确认。）'
+  const cautionMatch = new RegExp(`${cautionText}\\s*$`).exec(content)
+  const cautionSuffix = cautionMatch ? cautionText : ''
+  const sourceContent = cautionMatch?.index !== undefined
+    ? content.slice(0, cautionMatch.index)
+    : content
+  const headerMatch = referenceHeader.exec(sourceContent)
   let sourceNames: string[] = []
-  let answer = content
+  let answer = sourceContent
 
   if (headerMatch?.index !== undefined) {
-    const referenceSection = content.slice(headerMatch.index)
+    const referenceSection = sourceContent.slice(headerMatch.index)
     sourceNames = Array.from(
       referenceSection.matchAll(/^[\t ]*\d+\.[\t ]+\*\*([^*]+)\*\*/gm),
       (match) => match[1]?.trim() ?? '',
     ).filter((name) => name && !/^(?:[0-9a-f]{10,64}|[0-9a-f-]{32,36})$/i.test(name))
-    answer = content.slice(0, headerMatch.index)
+    answer = sourceContent.slice(0, headerMatch.index)
   }
 
   answer = answer
     .replace(/\[E\d+\]/gi, '')
     .replace(/\[已过滤\]/g, '相关信息暂无法提供')
-    .replace(/(?<=[。！？])\s*(?=\d{1,2}[.、])/g, '\n')
+    .replace(/(?<=[。！？])\s*(?=\d{1,2}[.、](?!\d))/g, '\n')
     .replace(/(?<=[。！？])\s*(?=[\u4e00-\u9fff]{2,10}[：:])/g, '\n\n')
-    .replace(/(^|\n)(\s*\d{1,2})[.、](?=\S)/g, '$1$2. ')
+    .replace(/(^|\n)(\s*\d{1,2})[.、](?!\d)(?=\S)/g, '$1$2. ')
     .replace(/(^|\n)([\u4e00-\u9fff]{2,10}[：:])/g, '$1**$2**')
     .replace(/(?:\n[\t ]*---[\t ]*)+$/g, '')
     .replace(/\n{3,}/g, '\n\n')
@@ -34,6 +40,8 @@ function normalizeCustomerAnswer(content: string): string {
     const references = Array.from(new Set(sourceNames)).slice(0, 5)
     answer = `${answer}\n\n**参考资料**\n\n${references.map((name) => `- ${name}`).join('\n')}`
   }
+
+  if (cautionSuffix) answer = `${answer.trimEnd()}\n\n${cautionSuffix}`
 
   return answer
 }

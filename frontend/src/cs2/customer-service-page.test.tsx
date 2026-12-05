@@ -251,9 +251,11 @@ describe('CustomerServicePage（/customer-service，P8 切换）', () => {
             message_id: 'format-answer',
             sender_type: 'assistant',
             content: (
-              '### 办理步骤\n\n1. **核对订单信息**。[E3]2. 联系人工客服\n\n---\n\n'
+              '### 办理步骤\n\n1. **核对订单信息**。[E3]2. 联系人工客服。\n'
+              + '1.5%的手续费。费用如下。3.5元起收\n\n---\n\n'
               + '### 参考文献\n\n1. **客服政策_v1.1.md** (制度规范) — 相关度: 0.93 [已过滤]\n\n'
               + '---\n参考来源:\n1. ce62969443'
+              + '（以上信息仅供参考，如有疑问建议联系人工客服确认。）'
             ),
             content_type: 'text',
             attachments: null,
@@ -271,11 +273,16 @@ describe('CustomerServicePage（/customer-service，P8 切换）', () => {
     expect(answer?.querySelectorAll('ol li')).toHaveLength(2)
     expect(answer?.querySelector('strong')?.textContent).toBe('核对订单信息')
     expect(answer?.querySelector('ul')?.textContent).toContain('客服政策_v1.1.md')
+    expect(answer?.textContent).toContain('3.5元起收')
+    expect(answer?.textContent).not.toContain('3. 5元')
+    expect(answer?.textContent).toContain('1.5%的手续费')
+    expect(answer?.textContent).not.toContain('1. 5%的手续费')
     expect(answer?.textContent).not.toContain('**')
     expect(answer?.textContent).not.toContain('[E3]')
     expect(answer?.textContent).not.toContain('相关度')
     expect(answer?.textContent).not.toContain('[已过滤]')
     expect(answer?.textContent).not.toContain('ce62969443')
+    expect(answer?.textContent).toContain('以上信息仅供参考，如有疑问建议联系人工客服确认')
   })
 
   it('移动端长会话收起较早消息，并把被收起的订单卡固定在当前业务卡片区', async () => {

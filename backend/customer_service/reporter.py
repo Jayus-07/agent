@@ -159,6 +159,13 @@ def _pending_confirmation_reply(
 
 def _clean_knowledge_answer(answer: str) -> tuple[str, list[str]]:
     """去掉 RAG 机器尾注，保留回答正文和可读的资料文件名。"""
+    from backend.customer_service.knowledge.answer_decision import CAUTIOUS_SUFFIX
+
+    caution_suffix = ""
+    if answer.endswith(CAUTIOUS_SUFFIX):
+        caution_suffix = CAUTIOUS_SUFFIX
+        answer = answer[:-len(CAUTIOUS_SUFFIX)]
+
     reference_header = re.compile(
         r"(?im)^\s*(?:#{1,6}\s*)?参考(?:文献|来源)\s*[:：]?\s*$",
     )
@@ -178,9 +185,9 @@ def _clean_knowledge_answer(answer: str) -> tuple[str, list[str]]:
 
     # RAG 引用编号没有配套的前端卡片，移除编号后把相邻编号项拆成列表。
     answer = re.sub(r"\[E\d+\]", "", answer, flags=re.IGNORECASE)
-    answer = re.sub(r"(?<=[。！？])\s*(?=\d{1,2}[.、])", "\n", answer)
+    answer = re.sub(r"(?<=[。！？])\s*(?=\d{1,2}[.、](?!\d))", "\n", answer)
     answer = re.sub(r"(?<=[。！？])\s*(?=[\u4e00-\u9fff]{2,10}[：:])", "\n\n", answer)
-    answer = re.sub(r"(?m)^(\s*\d{1,2})[.、](?=\S)", r"\1. ", answer)
+    answer = re.sub(r"(?m)^(\s*\d{1,2})[.、](?!\d)(?=\S)", r"\1. ", answer)
     answer = re.sub(
         r"(?m)^([\u4e00-\u9fff]{2,10}[：:])",
         r"**\1**",
@@ -188,6 +195,7 @@ def _clean_knowledge_answer(answer: str) -> tuple[str, list[str]]:
     )
     answer = re.sub(r"(?:\n\s*---\s*)+$", "", answer)
     answer = re.sub(r"\n{3,}", "\n\n", answer).strip()
+    answer = f"{answer}{caution_suffix}"
     return answer, fallback_sources
 
 
