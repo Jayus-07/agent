@@ -437,7 +437,6 @@ async def _build_timeout_ticket(
             select(CSTicket)
             .where(
                 CSTicket.tenant_id == tenant_id,
-                CSTicket.type == "handoff",
                 ticket_match,
             )
             .order_by(CSTicket.created_at.asc(), CSTicket.id.asc())
@@ -477,7 +476,8 @@ async def _build_timeout_ticket(
         # 只有未被坐席编辑的初始 AI 工单才替换成超时摘要并排队续写；
         # 已有人工作业的工单只补齐关联，不覆盖坐席内容。
         should_enrich = bool(
-            existing_ticket.status == "open"
+            existing_ticket.type == "handoff"
+            and existing_ticket.status == "open"
             and existing_ticket.source == "ai"
             and existing_ticket.title == initial_title
             and existing_ticket.description == initial_description

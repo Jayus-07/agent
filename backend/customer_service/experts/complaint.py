@@ -46,6 +46,7 @@ def execute_complaint(
     user_id = state.get("user_id", "anonymous")
     session_id = state.get("session_id", "default")
     conversation_id = state.get("conversation_id", "")
+    _tenant_id = str(state.get("tenant_id", "") or "")
     cs_context = state.get("cs_context", {}) or {}
 
     # 防重入：本会话已建过投诉工单则幂等返回，不再重复建单/触发转接
@@ -188,6 +189,7 @@ def execute_complaint(
 
             get_ticket_store().create_sync(
                 ticket_id=ticket.ticket_id,
+                tenant_id=_tenant_id or "default",
                 conversation_id=conversation_id or session_id,
                 user_id=user_id,
                 type="complaint",
@@ -239,6 +241,7 @@ def execute_complaint(
 
         get_ticket_store().create_sync(
             ticket_id=ticket.ticket_id,
+            tenant_id=_tenant_id or "default",
             conversation_id=conversation_id or session_id,
             user_id=user_id,
             type="complaint",
@@ -307,7 +310,6 @@ def execute_complaint(
         enter_waiting_handoff_sync,
     )
 
-    _tenant_id = str(state.get("tenant_id", "") or "")
     handoff_row = enter_waiting_handoff_sync(
         tenant_id=_tenant_id or "default",
         conversation_id=conversation_id or session_id,

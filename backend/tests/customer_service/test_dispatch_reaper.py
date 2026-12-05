@@ -517,6 +517,58 @@ async def test_total_deadline_reuses_initial_handoff_ticket(
     assert initial_ticket.ticket_id in _notice_of(scenario.session).content
 
 
+async def test_total_deadline_reuses_complaint_ticket_without_overwriting(
+    scenario: Scenario,
+) -> None:
+    """投诉升级已有关联工单时复用原号和内容，不插入同号 handoff 行。"""
+    from backend.customer_service.models.ticket import CSTicket
+
+    scenario.handoff.ticket_id = "COMPLAINT-EXISTING"
+    scenario.overdue_candidates = [(TENANT, "hd-1", "conv-1")]
+    complaint_ticket = CSTicket(
+        ticket_id="COMPLAINT-EXISTING",
+        tenant_id=TENANT,
+        type="complaint",
+        status="open",
+        source="ai",
+        conversation_id="conv-1",
+        user_id="user-1",
+        handoff_id=None,
+        priority="high",
+        title="投诉工单（high）：商品破损",
+        description="用户反馈收到的商品破损。",
+        severity="high",
+    )
+
+    class ExistingTicket(_EmptyResult):
+        def scalar_one_or_none(self):
+            return complaint_ticket
+
+    scenario.session.execute = AsyncMock(
+        side_effect=[
+            _EmptyResult(), ExistingTicket(), _EmptyResult(), _EmptyResult(),
+        ],
+    )
+
+    result = await reaper.reap_overdue_waiting(
+        scenario.session, now=NOW, limit=50,
+    )
+
+    added_tickets = [
+        row for row in scenario.session.added if isinstance(row, CSTicket)
+    ]
+    assert result.closed == 1
+    assert added_tickets == []
+    assert complaint_ticket.type == "complaint"
+    assert complaint_ticket.handoff_id == "hd-1"
+    assert complaint_ticket.status == "open"
+    assert complaint_ticket.priority == "high"
+    assert complaint_ticket.title == "投诉工单（high）：商品破损"
+    assert complaint_ticket.description == "用户反馈收到的商品破损。"
+    assert complaint_ticket.ticket_id in (scenario.handoff.closed_reason or "")
+    assert complaint_ticket.ticket_id in _notice_of(scenario.session).content
+
+
 async def test_timeout_reuse_does_not_overwrite_agent_edited_ticket(
     scenario: Scenario,
 ) -> None:
