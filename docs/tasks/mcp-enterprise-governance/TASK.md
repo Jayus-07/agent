@@ -3,9 +3,9 @@
 状态：进行中 \
 启动日期：2026-11-30 \
 起始基线：main `d947438adb6d10062e1645131b64261443457154` \
-改造基线：`main` `a91b3d6`（PR #610，核心 MCP 改造）；离线基准修复经 PR #613 合并为 `d0bb0d6`（2026-12-04）。
+改造基线：PR #610（核心 MCP 改造）、PR #613（离线基准修复）和 PR #614（生产验收记录）均已合并；当前 `main` 为 `caf452d`（2026-12-04）。
 工作树：`C:\Users\wh\.codex\worktrees\mcp-enterprise-hardening\agent` \
-当前后续验收分支：`codex/mcp-enterprise-prod-acceptance`（基于 `main` `d0bb0d6`）
+当前续工分支：`codex/mcp-prod-idp-source-check`（基于最新 `main` `caf452d`，用于记录生产配置核对进展）。
 
 ## 目标
 

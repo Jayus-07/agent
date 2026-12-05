@@ -4,10 +4,10 @@
 
 - 状态：进行中
 - 范围收敛：项目现行 ADR-0011 规定平台 MCP 只提供 Streamable HTTP、不开放 stdio；因此未把图片中“若使用 stdio 则日志必须走 stderr”的条件规则扩展成额外客户端桥。该规则已在 ADR-0016 和安全数据处理规范中保留为未来新增 stdio 时的强制要求。
-- 日期：2026-12-03（最新复核）
+- 日期：2026-12-04（最新复核）
 - 工作树：`C:\Users\wh\.codex\worktrees\mcp-enterprise-hardening\agent`
-- 分支：`feat/mcp-enterprise-governance-full`
-- 起始基线：`d947438adb6d10062e1645131b64261443457154`；当前任务 HEAD 与 `origin/main` 已同步到 `090baf867097`。
+- 分支：`codex/mcp-prod-idp-source-check`
+- 起始基线：`d947438adb6d10062e1645131b64261443457154`；当前续工分支基于已合并 PR #614 的 `origin/main` `caf452d`。
 - 主工作树状态：`D:\Program Files\workplace\agent` 上有 27 项未跟踪内容；本任务未移动、清理或修改这些内容。
 - Docker：最近一次只读复核时共享 `agent` 项目仍为 13 个运行容器，Windows 可用内存约 2.92 GiB；本轮未启动、停止、重建容器。`agent-app-1` 由客服派单工作树管理，未触碰。`agent-mcp-service-1` 先前由本任务工作树源码构建，镜像 `sha256:08f5ef2f09893d41048b29d7d2fbac4312302b2d52b20b8dc59c2ec264e7d877` 曾健康且 `tools/list` 返回 11 个工具；这是当时 MCP 服务的本地证据，不代表当前 app 镜像包含最新 Planner 改动，也不代表发布或生产验收。
 - Worktree 生命周期审计（2026-12-03，续工复核）退出码 0：任务工作树有 121 个已修改文件、47 个未跟踪文件和 165 个忽略项，均保留；主工作树 tracked 修改为 0、原有 27 项未跟踪内容仍保留；其他在用 Worktree 未清理。当前任务未提交、未合并。
@@ -1152,3 +1152,15 @@ PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `mai
 - 本机真实 Provider Selector 评测未运行：评测会发起真实模型请求，并把调用用量写入本机共享 PostgreSQL `localhost:5433/agent_memory` 的用量账本（当前 `OBS_ANALYTICS_ENABLED=true`）；为避免共享账本污染和未核定的真实调用费用，没有在本机执行。PR CI 按仓库规则跳过付费真实 API 评测，因此真实 Provider 的选择效果、报告 token 与上下文节省比例仍为 `UNVERIFIED`。
 - 正式 Codex Security 差异扫描仍为 `UNVERIFIED`：针对提交范围 `4f77031..a91b3d6`，扫描设置检查已确认工作树、HEAD 和基线有效，但正式启动仍返回 `Review changes requires a non-bare Git worktree with a resolvable HEAD.`，没有生成 scan ID 或报告。当前账号 Daybreak 权限未开通，提示受保护扫描结果可能无法显示；它不替代或否定启动错误。CI 的 `scan` 检查不替代该正式差异扫描。
 - 下一步由有权限的目标环境负责人沿用公司现有已获批 IdP，把 OAuth/OIDC 地址、client 凭据和三个域资源 URL 写入服务器安全配置（不新建或采购 IdP），并补齐审批、分域和精确出站主机配置；之后通过现有 `.github/workflows/deploy-production.yml` 的 `agent-production-deploy` self-hosted Runner 执行预检，获 `production` 环境批准后再部署。部署后核对磁盘/峰值预算，完成分域部署后的 Gate 13、真实用户/租户授权与回滚验收。真实 Provider 用量评测也需转到有隔离账本和费用边界的环境执行。以上前置未满足前，生产部署及完整验收保持 `BLOCKED` / `UNVERIFIED`，不得报告为通过。
+
+### 管理员入口确认及生产 IdP 配置源复核（2026-12-04）
+
+- 更正前次权限判断：低权限 SSH 账号无法读取配置或访问 Docker，但本次通过现有 root 运维入口完成了只读核对；管理员权限可用，未创建新账号或密钥。
+- 只检查配置项名称和是否有值，没有读取或记录任何凭据值。生产 `/opt/agent/.env.production` 缺少 `COMPOSE_PROFILES`、`MCP_PROTOCOL_AUTH_MODE`、`TOOL_APPROVAL_MODE`、`MCP_ALLOWED_HOSTS`、OAuth issuer/introspection/client ID/client secret、通用及 knowledge/data/results 资源 URL 和 `MCP_EGRESS_ALLOWLIST`；`MCP_OAUTH_*` 配置项数量为 0。
+- 生产配置中的 `JWT_ISSUER` 是项目内部值 `agent-platform`；源码确认 Java auth-service 已退役，平台现由本地模块签发 HS512 JWT。生产数据库 `agent_memory` 的 `auth.sso_provider_configs` 有 0 条记录；该表只支持飞书、企业微信、钉钉扫码登录。当前应用没有已配置、可直接复用的外部 IdP/OAuth 客户端；这不证明公司外部没有获批 IdP，只说明本次核查可访问的生产配置、数据库和 GitHub 仓库/环境里没有找到其连接资料。不得把项目 JWT 密钥当成 IdP 或 OAuth 客户端凭据。
+- 本机主工作树及验收工作树的 `.env` 和本机 `.env.bak` 也没有 MCP OAuth/SSO 客户端配置；只发现项目 JWT/Gateway 参数和本地飞书告警 webhook。模板里的 MCP OAuth issuer/introspection/client ID/client secret 均为空占位。未读取任何密钥值。
+- GitHub `production` 环境及仓库级配置中未发现 OAuth 配置变量或客户端密钥。需要从组织现有 IdP/密钥管理渠道取得 issuer、introspection 地址、client ID/secret、受众和生产资源地址；不得猜值或把密钥发到聊天。
+- 部署工作流 `47323261642` 的镜像摘要校验通过，`Deploy selected images` 仍等待 `production` 环境审批且没有执行步骤。本次没有批准工作流，也没有修改生产配置或重启服务。
+- 生产主机只读资源核对：总内存约 7.8 GiB、可用约 3.8 GiB；`/data` 可用约 5.5 GiB、使用率 91%。运行 20 个容器，仅有单体 `agent-mcp-service-1`，没有 knowledge/data/results 分域服务，Gate 13 未通过。以上是当前点位和拓扑证据，不是峰值容量验收。
+- 本次没有触发部署工作流的正式预检；宿主 `/opt/agent` 部署目录没有仓库预检脚本，宿主 Python 也缺少 `python-dotenv`。已完成的脱敏字段核对足以确认 MCP 必需配置缺失；正式预检仍须由部署 Runner 在配置补齐后执行。不得为此在生产主机安装依赖或绕过工作流门禁。
+- 下一步：通过获批 IdP 的安全配置渠道补齐配置，不在生产配置缺项时批准工作流。配置完成后由受保护的 `production` 审批启动 Runner；Runner 先跑正式预检，只有预检通过才部署，否则停止并报告。部署后完成三个 MCP 域健康、Gate 13、专用用户/租户授权、限流/审计/Trace、4C8G 峰值与回滚验收。真实 Provider 付费评测仍须在隔离账本和费用边界下另行执行。
