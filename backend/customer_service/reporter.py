@@ -9,6 +9,7 @@ CS Graph 内部的最终回复生成器。
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from backend.shared.logger import logger
@@ -82,6 +83,15 @@ def _assemble_answer(
     response_draft = expert_result.get("response_draft")
     if response_draft:
         evidence = expert_result.get("evidence")
+        if expert_result.get("expert") == "knowledge":
+            response_draft, embedded_sources = _clean_knowledge_answer(
+                str(response_draft),
+            )
+            return _format_with_evidence(
+                response_draft,
+                evidence or [],
+                fallback_sources=embedded_sources,
+            )
         if evidence:
             return _format_with_evidence(response_draft, evidence)
         return response_draft
@@ -147,15 +157,83 @@ def _pending_confirmation_reply(
     return "请确认是否继续执行此操作？回复「确认」继续，或「取消」放弃。"
 
 
-def _format_with_evidence(draft: str, evidence: list[dict]) -> str:
-    """知识问答场景: 在回复草稿后附加引用来源"""
-    if not evidence:
-        return draft
+def _clean_knowledge_answer(answer: str) -> tuple[str, list[str]]:
+    """去掉 RAG 机器尾注，保留回答正文和可读的资料文件名。"""
+    reference_header = re.compile(
+        r"(?im)^\s*(?:#{1,6}\s*)?参考(?:文献|来源)\s*[:：]?\s*$",
+    )
+    match = reference_header.search(answer)
+    fallback_sources: list[str] = []
+    if match:
+        reference_text = answer[match.start():]
+        fallback_sources = [
+            name.strip()
+            for name in re.findall(
+                r"(?m)^\s*\d+\.\s+\*\*([^*]+)\*\*",
+                reference_text,
+            )
+            if name.strip()
+        ]
+        answer = answer[:match.start()]
 
-    lines = [draft, "", "---", "参考来源:"]
-    for i, ev in enumerate(evidence, 1):
-        source = ev.get("source", ev.get("doc_id", "未知来源"))
-        lines.append(f"{i}. {source}")
+    # RAG 引用编号没有配套的前端卡片，移除编号后把相邻编号项拆成列表。
+    answer = re.sub(r"\[E\d+\]", "", answer, flags=re.IGNORECASE)
+    answer = re.sub(r"(?<=[。！？])\s*(?=\d{1,2}[.、])", "\n", answer)
+    answer = re.sub(r"(?<=[。！？])\s*(?=[\u4e00-\u9fff]{2,10}[：:])", "\n\n", answer)
+    answer = re.sub(r"(?m)^(\s*\d{1,2})[.、](?=\S)", r"\1. ", answer)
+    answer = re.sub(
+        r"(?m)^([\u4e00-\u9fff]{2,10}[：:])",
+        r"**\1**",
+        answer,
+    )
+    answer = re.sub(r"(?:\n\s*---\s*)+$", "", answer)
+    answer = re.sub(r"\n{3,}", "\n\n", answer).strip()
+    return answer, fallback_sources
+
+
+def _visible_source_name(value: Any) -> str:
+    """只返回可读文件名，绝不把内部文档 ID 当作来源展示。"""
+    if not isinstance(value, str):
+        return ""
+    name = value.strip().replace("\\", "/").rsplit("/", 1)[-1]
+    if not name or re.fullmatch(
+        r"(?i)(?:[0-9a-f]{10,64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})",
+        name,
+    ):
+        return ""
+    if name.lower() in {"unknown", "unknown source", "未知来源"}:
+        return ""
+    return name
+
+
+def _format_with_evidence(
+    draft: str,
+    evidence: list[dict],
+    *,
+    fallback_sources: list[str] | None = None,
+) -> str:
+    """知识问答场景只附加简洁的可读资料名，不显示分数或内部 ID。"""
+    sources: list[str] = []
+    for item in evidence:
+        if not isinstance(item, dict):
+            continue
+        label = _visible_source_name(
+            item.get("source_file") or item.get("filename") or item.get("source"),
+        )
+        if label and label not in sources:
+            sources.append(label)
+
+    # 有些旧 RAG 结果只有引用尾注中的文件名；使用其标题兜底，不带尾注元数据。
+    if not sources:
+        for value in fallback_sources or []:
+            label = _visible_source_name(value)
+            if label and label not in sources:
+                sources.append(label)
+
+    if not sources:
+        return draft
+    lines = [draft, "", "**参考资料**", ""]
+    lines.extend(f"- {source}" for source in sources[:5])
     return "\n".join(lines)
 
 
