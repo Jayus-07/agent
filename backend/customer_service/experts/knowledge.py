@@ -78,11 +78,13 @@ def execute_knowledge(
     )
     for doc in evidence_sources:
         if isinstance(doc, dict):
+            source_name = (
+                doc.get("source_file")
+                or doc.get("filename")
+                or doc.get("source")
+            )
             item = {
-                "source": doc.get(
-                    "source",
-                    doc.get("source_file", doc.get("doc_id", "unknown")),
-                ),
+                "source": source_name,
                 "doc_id": doc.get("doc_id", ""),
                 "score": doc.get("score", 0.0),
             }

@@ -42,7 +42,10 @@ class TestPdfTextLayerPrecheck:
         text_pdf = tmp_path / "text.pdf"
         doc = fitz.open()
         page = doc.new_page()
-        page.insert_text((72, 72), "售后退货制度：用户提交申请后 48 小时内处理。")
+        page.insert_text(
+            (72, 72),
+            "售后退货制度：用户提交申请后 48 小时内处理，请留意客服发送的进度通知。",
+        )
         doc.save(str(text_pdf))
         doc.close()
 
@@ -73,7 +76,10 @@ class TestPdfTextLayerPrecheck:
         for _ in range(3):
             doc.new_page()
         page = doc.new_page()  # 第 4 页才有文本
-        page.insert_text((72, 72), "迟到出现的文本内容，足够长以通过阈值判定。")
+        page.insert_text(
+            (72, 72),
+            "迟到出现的文本内容：该句用于验证资源预算，确保文本量达到检测要求。",
+        )
         doc.save(str(p))
         doc.close()
         assert _pdf_has_text_layer(str(p), max_pages=3) is False

@@ -205,7 +205,11 @@ class TestKnowledgeExpert:
     def test_execute_knowledge_forwards_request_sources(self, mock_get_svc, mock_record):
         fake_result = FakeKnowledgeResult(
             answer="FAQ 答案",
-            sources=[{"source_file": "cs_faq.md", "doc_id": "faq-1"}],
+            sources=[{
+                "source": "ce62969443",
+                "source_file": "cs_faq.md",
+                "doc_id": "ce62969443",
+            }],
         )
         mock_svc = MagicMock()
         mock_svc.answer.return_value = fake_result
@@ -220,7 +224,7 @@ class TestKnowledgeExpert:
         )
 
         assert result["evidence"] == [
-            {"source": "cs_faq.md", "doc_id": "faq-1", "score": 0.0}
+            {"source": "cs_faq.md", "doc_id": "ce62969443", "score": 0.0}
         ]
 
 

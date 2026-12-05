@@ -28,6 +28,7 @@ import {
   type MyMessageRow,
 } from './cs2Api'
 import { newConversationDraft, type Cs2ConversationDraft, type Cs2Message } from './types'
+import CustomerAnswerMarkdown from './CustomerAnswerMarkdown'
 import ConfirmCard from './ConfirmCard'
 import FoldCards from './FoldCards'
 import OrderPickerSheet from './OrderPickerSheet'
@@ -1148,8 +1149,10 @@ function MessageBubble({ message, pinned = false }: { message: Cs2Message; pinne
           </div>
         </div>
       ) : (
-        <div className={`whitespace-pre-wrap text-[13px] leading-relaxed ${bubble}`}>
-          {message.content}
+        <div className={`${message.role === 'assistant' ? '' : 'whitespace-pre-wrap'} text-[13px] leading-relaxed ${bubble}`}>
+          {message.role === 'assistant'
+            ? <CustomerAnswerMarkdown content={message.content} />
+            : message.content}
         </div>
       )}
       {message.csNodes && message.csNodes.length > 0 && (
