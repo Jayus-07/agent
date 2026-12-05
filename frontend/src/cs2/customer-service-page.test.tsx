@@ -238,6 +238,53 @@ describe('CustomerServicePage（/customer-service，P8 切换）', () => {
     expect(c.textContent).toContain('好的，请说明订单号')
   })
 
+  it('客服助手回答将 Markdown 标题、列表和强调排成可读内容', async () => {
+    cs2Api.fetchMyConversations.mockResolvedValueOnce([
+      {
+        conversation_id: 'conv-format',
+        summary: '回答排版验收',
+        conversation_status: 'active',
+        handling_mode: 'ai',
+        created_at: '2026-12-05T10:00:00Z',
+        messages: [
+          {
+            message_id: 'format-answer',
+            sender_type: 'assistant',
+            content: (
+              '### 办理步骤\n\n1. **核对订单信息**。[E3]2. 联系人工客服。\n'
+              + '1.5%的手续费。费用如下。3.5元起收\n\n---\n\n'
+              + '### 参考文献\n\n1. **客服政策_v1.1.md** (制度规范) — 相关度: 0.93 [已过滤]\n\n'
+              + '---\n参考来源:\n1. ce62969443'
+              + '（以上信息仅供参考，如有疑问建议联系人工客服确认。）'
+            ),
+            content_type: 'text',
+            attachments: null,
+            created_at: '2026-12-05T10:00:05Z',
+          },
+        ],
+      },
+    ])
+
+    const c = await mount()
+    await openConversation(c, '回答排版验收')
+
+    const answer = c.querySelector('.cs-answer-markdown')
+    expect(answer?.querySelector('h3')?.textContent).toBe('办理步骤')
+    expect(answer?.querySelectorAll('ol li')).toHaveLength(2)
+    expect(answer?.querySelector('strong')?.textContent).toBe('核对订单信息')
+    expect(answer?.querySelector('ul')?.textContent).toContain('客服政策_v1.1.md')
+    expect(answer?.textContent).toContain('3.5元起收')
+    expect(answer?.textContent).not.toContain('3. 5元')
+    expect(answer?.textContent).toContain('1.5%的手续费')
+    expect(answer?.textContent).not.toContain('1. 5%的手续费')
+    expect(answer?.textContent).not.toContain('**')
+    expect(answer?.textContent).not.toContain('[E3]')
+    expect(answer?.textContent).not.toContain('相关度')
+    expect(answer?.textContent).not.toContain('[已过滤]')
+    expect(answer?.textContent).not.toContain('ce62969443')
+    expect(answer?.textContent).toContain('以上信息仅供参考，如有疑问建议联系人工客服确认')
+  })
+
   it('移动端长会话收起较早消息，并把被收起的订单卡固定在当前业务卡片区', async () => {
     const messages = [
       {
