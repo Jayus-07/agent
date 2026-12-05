@@ -410,7 +410,6 @@ async def _build_timeout_ticket(
     if ticket_priority not in ("low", "medium", "high", "critical"):
         ticket_priority = "medium"
 
-    ticket_id = f"GD-{now:%Y%m%d}-{secrets.token_hex(2).upper()}"
     # 超时配置统一（2026-11-23 定案）：文案读 handoff 行的实际 deadline
     # 差值（单一事实源），不再读本容器 env——deadline 由 app 写入，此前
     # dispatcher env=120 与实际 30s 漂移，工单文案误导用户与坐席。
@@ -425,25 +424,79 @@ async def _build_timeout_ticket(
     title = f"人工超时留言：{fallback[:60]}"
     footer = f"（会话 {handoff.conversation_id}，等待人工 {waited_seconds}s 无人接入）"
     description = f"[超时降级] {fallback}\n{footer}"
-    session.add(CSTicket(
-        ticket_id=ticket_id,
-        tenant_id=tenant_id,
-        type="handoff",
-        status="open",
-        source="ai",
-        conversation_id=str(handoff.conversation_id),
-        user_id=str(handoff.user_id or ""),
-        handoff_id=str(handoff.handoff_id),
-        priority=ticket_priority,
-        title=title,
-        description=description,
-    ))
+    handoff_key = str(handoff.handoff_id)
+    initial_ticket_id = str(handoff.ticket_id or "").strip()
+    ticket_match = CSTicket.handoff_id == handoff_key
+    if initial_ticket_id:
+        ticket_match = or_(
+            ticket_match,
+            CSTicket.ticket_id == initial_ticket_id,
+        )
+    existing_ticket = (
+        await session.execute(
+            select(CSTicket)
+            .where(
+                CSTicket.tenant_id == tenant_id,
+                CSTicket.type == "handoff",
+                ticket_match,
+            )
+            .order_by(CSTicket.created_at.asc(), CSTicket.id.asc())
+            .limit(1)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+
+    should_enrich = existing_ticket is None
+    if existing_ticket is None:
+        # handoff 行先提交、初始工单后写入。若回收器刚好抢在镜像工单
+        # 写入前运行，必须占用行里预留的 ticket_id，避免生成第二个 ID。
+        ticket_id = initial_ticket_id or (
+            f"GD-{now:%Y%m%d}-{secrets.token_hex(2).upper()}"
+        )
+        existing_ticket = CSTicket(
+            ticket_id=ticket_id,
+            tenant_id=tenant_id,
+            type="handoff",
+            status="open",
+            source="ai",
+            conversation_id=str(handoff.conversation_id),
+            user_id=str(handoff.user_id or ""),
+            handoff_id=handoff_key,
+            priority=ticket_priority,
+            title=title,
+            description=description,
+        )
+        session.add(existing_ticket)
+    else:
+        ticket_id = str(existing_ticket.ticket_id)
+        initial_title = f"人工转接：{handoff.trigger_type}"
+        initial_description = (
+            str(handoff.trigger_reason)[:2000]
+            if handoff.trigger_reason else None
+        )
+        # 只有未被坐席编辑的初始 AI 工单才替换成超时摘要并排队续写；
+        # 已有人工作业的工单只补齐关联，不覆盖坐席内容。
+        should_enrich = bool(
+            existing_ticket.status == "open"
+            and existing_ticket.source == "ai"
+            and existing_ticket.title == initial_title
+            and existing_ticket.description == initial_description
+        )
+        existing_ticket.handoff_id = handoff_key
+        existing_ticket.conversation_id = str(handoff.conversation_id)
+        if handoff.user_id:
+            existing_ticket.user_id = str(handoff.user_id)
+        if should_enrich:
+            existing_ticket.priority = ticket_priority
+            existing_ticket.title = title
+            existing_ticket.description = description
+
     await session.flush()
     message_ids = [
         int(row.id) for row in reversed(rows)
         if row.content and getattr(row, "id", None) is not None
     ]
-    if user_texts and message_ids:
+    if should_enrich and user_texts and message_ids:
         fallback_hash = _timeout_ticket_fallback_hash(title, description)
         job = TimeoutSummary(
             ticket_id=ticket_id,

@@ -266,8 +266,8 @@ def enter_waiting_handoff_sync(
     """HandoffExpert/ComplaintExpert 的 sync 桥（graph 线程 → _db_loop）。
 
     替代旧 ``HandoffStore.save`` 两跳写：单事务建行 + 会话投影同写，
-    返回 ``{"handoff_id", "handoff_state", "updated_at"}`` 供专家组装
-    审计与实时事件。写失败在严格模式抛 StoreWriteError（与旧 Store 同
+    返回数据库中实际关联的 ``ticket_id``，确保竞争时仍复用行内工单号，
+    供专家组装审计与实时事件。写失败在严格模式抛 StoreWriteError（与旧 Store 同
     语义，工单不持久化就必须失败）。
     """
     from backend.customer_service._db_loop import run_sync
@@ -287,6 +287,7 @@ def enter_waiting_handoff_sync(
             )
             return {
                 "handoff_id": handoff.handoff_id,
+                "ticket_id": handoff.ticket_id,
                 "handoff_state": handoff.handoff_state,
                 "updated_at": (
                     handoff.updated_at.isoformat() if handoff.updated_at else ""
@@ -321,6 +322,7 @@ def enter_waiting_handoff_sync(
         # 返回内存态快照让专家流程继续（不阻断安抚回复）
         return {
             "handoff_id": "",
+            "ticket_id": ticket_id,
             "handoff_state": HandoffState.WAITING_HUMAN.value,
             "updated_at": datetime.now(_tz.utc).isoformat(),
         }

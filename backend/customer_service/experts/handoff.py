@@ -145,6 +145,7 @@ def execute_handoff(
         trigger_reason=trigger_reason,
         ticket_id=ticket_id,
     )
+    ticket_id = str(handoff_row.get("ticket_id") or ticket_id)
     handoff_data = {
         "handoff_state": handoff_row["handoff_state"],
         "trigger_type": trigger_type,
@@ -161,8 +162,10 @@ def execute_handoff(
 
         get_ticket_store().create_sync(
             ticket_id=ticket_id,
-            conversation_id=session_id,
+            tenant_id=tenant_id or "default",
+            conversation_id=conversation_id or session_id,
             user_id=user_id,
+            handoff_id=handoff_row.get("handoff_id") or None,
             type="handoff",
             status="open",
             source="ai",

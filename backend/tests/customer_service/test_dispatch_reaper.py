@@ -172,6 +172,9 @@ class _EmptyResult:
     def scalar(self):
         return 0
 
+    def scalar_one_or_none(self):
+        return None
+
 
 class FakeSession:
     """reaper 不开事务（事务边界由 worker 持有），但 outbox 需要 add 面。"""
@@ -424,6 +427,150 @@ async def test_total_deadline_creates_ticket_and_notice(scenario: Scenario) -> N
     assert any(
         (e.payload or {}).get("ticket_id") == ticket.ticket_id for e in events
     ), "outbox 事件必须带 ticket_id"
+
+
+async def test_timeout_uses_handoff_ticket_id_if_mirror_is_not_written(
+    scenario: Scenario,
+) -> None:
+    """回收器抢在首次工单镜像写入前运行时，也沿用 handoff 预留 ID。"""
+    scenario.handoff.ticket_id = "HANDOFF-RACE"
+    scenario.overdue_candidates = [(TENANT, "hd-1", "conv-1")]
+
+    result = await reaper.reap_overdue_waiting(
+        scenario.session, now=NOW, limit=50,
+    )
+
+    ticket = _ticket_of(scenario.session)
+    assert result.closed == 1
+    assert ticket is not None
+    assert ticket.ticket_id == "HANDOFF-RACE"
+    assert ticket.handoff_id == "hd-1"
+    assert ticket.ticket_id in (scenario.handoff.closed_reason or "")
+
+
+async def test_total_deadline_reuses_initial_handoff_ticket(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """已存在的 AI 转人工工单应原位升级，不能再造第二张超时工单。"""
+    from backend.customer_service.models.ticket import (
+        CSTicket,
+        CSTimeoutTicketSummaryJob,
+    )
+
+    scenario.handoff.ticket_id = "HANDOFF-EXISTING"
+    scenario.handoff.trigger_reason = "用户请求人工服务"
+    scenario.overdue_candidates = [(TENANT, "hd-1", "conv-1")]
+    initial_ticket = CSTicket(
+        ticket_id="HANDOFF-EXISTING",
+        tenant_id=TENANT,
+        type="handoff",
+        status="open",
+        source="ai",
+        conversation_id="conv-1",
+        user_id="user-1",
+        handoff_id=None,
+        priority="medium",
+        title="人工转接：explicit_request",
+        description="用户请求人工服务",
+    )
+
+    class UserMessages(_EmptyResult):
+        def all(self):
+            return [SimpleNamespace(id=101, content="订单迟迟没发货")]
+
+    class ExistingTicket(_EmptyResult):
+        def scalar_one_or_none(self):
+            return initial_ticket
+
+    scenario.session.execute = AsyncMock(
+        side_effect=[
+            UserMessages(), ExistingTicket(), _EmptyResult(), _EmptyResult(),
+        ],
+    )
+    monkeypatch.setattr(
+        reaper,
+        "_enrich_timeout_ticket",
+        AsyncMock(),
+    )
+
+    result = await reaper.reap_overdue_waiting(
+        scenario.session, now=NOW, limit=50,
+    )
+
+    added_tickets = [
+        row for row in scenario.session.added if isinstance(row, CSTicket)
+    ]
+    jobs = [
+        row for row in scenario.session.added
+        if isinstance(row, CSTimeoutTicketSummaryJob)
+    ]
+    assert result.closed == 1
+    assert added_tickets == [], "超时处理必须复用首次转人工工单"
+    assert initial_ticket.ticket_id == "HANDOFF-EXISTING"
+    assert initial_ticket.handoff_id == "hd-1"
+    assert initial_ticket.title == "人工超时留言：订单迟迟没发货"
+    assert "订单迟迟没发货" in (initial_ticket.description or "")
+    assert len(jobs) == 1
+    assert jobs[0].ticket_id == initial_ticket.ticket_id
+    assert initial_ticket.ticket_id in (scenario.handoff.closed_reason or "")
+    assert initial_ticket.ticket_id in _notice_of(scenario.session).content
+
+
+async def test_timeout_reuse_does_not_overwrite_agent_edited_ticket(
+    scenario: Scenario,
+) -> None:
+    """已被坐席编辑的工单只补关联，不覆盖人工记录或排队摘要覆盖。"""
+    from backend.customer_service.models.ticket import (
+        CSTicket,
+        CSTimeoutTicketSummaryJob,
+    )
+
+    scenario.handoff.ticket_id = "HANDOFF-EDITED"
+    scenario.overdue_candidates = [(TENANT, "hd-1", "conv-1")]
+    edited_ticket = CSTicket(
+        ticket_id="HANDOFF-EDITED",
+        tenant_id=TENANT,
+        type="handoff",
+        status="processing",
+        source="agent",
+        conversation_id="conv-1",
+        user_id="user-1",
+        handoff_id=None,
+        priority="high",
+        title="坐席已核实订单信息",
+        description="等待用户补充订单号。",
+    )
+
+    class ExistingTicket(_EmptyResult):
+        def scalar_one_or_none(self):
+            return edited_ticket
+
+    scenario.session.execute = AsyncMock(
+        side_effect=[
+            _EmptyResult(), ExistingTicket(), _EmptyResult(), _EmptyResult(),
+        ],
+    )
+
+    result = await reaper.reap_overdue_waiting(
+        scenario.session, now=NOW, limit=50,
+    )
+
+    added_tickets = [
+        row for row in scenario.session.added if isinstance(row, CSTicket)
+    ]
+    jobs = [
+        row for row in scenario.session.added
+        if isinstance(row, CSTimeoutTicketSummaryJob)
+    ]
+    assert result.closed == 1
+    assert added_tickets == []
+    assert edited_ticket.handoff_id == "hd-1"
+    assert edited_ticket.status == "processing"
+    assert edited_ticket.priority == "high"
+    assert edited_ticket.title == "坐席已核实订单信息"
+    assert edited_ticket.description == "等待用户补充订单号。"
+    assert jobs == []
 
 
 async def test_repeated_timeout_scan_creates_only_one_ticket(
