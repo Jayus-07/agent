@@ -285,6 +285,44 @@ describe('CustomerServicePage（/customer-service，P8 切换）', () => {
     expect(answer?.textContent).toContain('以上信息仅供参考，如有疑问建议联系人工客服确认')
   })
 
+  it('客服助手引导语冒号后的第一条序号也渲染为列表', async () => {
+    cs2Api.fetchMyConversations.mockResolvedValueOnce([
+      {
+        conversation_id: 'conv-format-intro-list',
+        summary: '引导语后的列表格式验收',
+        conversation_status: 'active',
+        handling_mode: 'ai',
+        created_at: '2026-12-05T10:10:00Z',
+        messages: [
+          {
+            message_id: 'format-intro-list-answer',
+            sender_type: 'assistant',
+            content: (
+              '手续费说明：1.5%，最低费用3.5元。'
+              + '根据资料，**没有**固定等待时限承诺： 1.系统未登记固定响应时限。'
+              + '[E2]2.不要向客户承诺具体等待时间。[E1]'
+              + '3.以页面显示的排队状态为准。'
+            ),
+            content_type: 'text',
+            attachments: null,
+            created_at: '2026-12-05T10:10:05Z',
+          },
+        ],
+      },
+    ])
+
+    const c = await mount()
+    await openConversation(c, '引导语后的列表格式验收')
+
+    const answer = c.querySelector('.cs-answer-markdown')
+    expect(answer?.querySelectorAll('ol > li')).toHaveLength(3)
+    expect(answer?.querySelector('p strong')?.textContent).toBe('手续费说明：')
+    expect(answer?.textContent).toContain('手续费说明： 1.5%，最低费用3.5元。')
+    expect(answer?.textContent).not.toContain('**')
+    expect(answer?.querySelector('p')?.textContent).toContain('根据资料，')
+    expect(answer?.querySelector('ol')?.textContent).toContain('系统未登记固定响应时限。')
+  })
+
   it('移动端长会话收起较早消息，并把被收起的订单卡固定在当前业务卡片区', async () => {
     const messages = [
       {

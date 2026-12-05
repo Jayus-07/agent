@@ -185,12 +185,13 @@ def _clean_knowledge_answer(answer: str) -> tuple[str, list[str]]:
 
     # RAG 引用编号没有配套的前端卡片，移除编号后把相邻编号项拆成列表。
     answer = re.sub(r"\[E\d+\]", "", answer, flags=re.IGNORECASE)
+    answer = re.sub(r"(?<=[：:])\s*(?=\d{1,2}[.、](?!\d))", "\n", answer)
     answer = re.sub(r"(?<=[。！？])\s*(?=\d{1,2}[.、](?!\d))", "\n", answer)
     answer = re.sub(r"(?<=[。！？])\s*(?=[\u4e00-\u9fff]{2,10}[：:])", "\n\n", answer)
     answer = re.sub(r"(?m)^(\s*\d{1,2})[.、](?!\d)(?=\S)", r"\1. ", answer)
     answer = re.sub(
         r"(?m)^([\u4e00-\u9fff]{2,10}[：:])",
-        r"**\1**",
+        r"**\1** ",
         answer,
     )
     answer = re.sub(r"(?:\n\s*---\s*)+$", "", answer)
