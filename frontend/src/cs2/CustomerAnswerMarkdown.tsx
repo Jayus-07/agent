@@ -28,10 +28,11 @@ function normalizeCustomerAnswer(content: string): string {
   answer = answer
     .replace(/\[E\d+\]/gi, '')
     .replace(/\[已过滤\]/g, '相关信息暂无法提供')
+    .replace(/(?<=[：:])\s*(?=\d{1,2}[.、](?!\d))/g, '\n')
     .replace(/(?<=[。！？])\s*(?=\d{1,2}[.、](?!\d))/g, '\n')
     .replace(/(?<=[。！？])\s*(?=[\u4e00-\u9fff]{2,10}[：:])/g, '\n\n')
     .replace(/(^|\n)(\s*\d{1,2})[.、](?!\d)(?=\S)/g, '$1$2. ')
-    .replace(/(^|\n)([\u4e00-\u9fff]{2,10}[：:])/g, '$1**$2**')
+    .replace(/(^|\n)([\u4e00-\u9fff]{2,10}[：:])/g, '$1**$2** ')
     .replace(/(?:\n[\t ]*---[\t ]*)+$/g, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
