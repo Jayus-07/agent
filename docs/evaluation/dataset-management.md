@@ -2,7 +2,7 @@
 
 ## 操作流程与页面
 
-评测中心默认进入“评测集”，按“评测集 → 审核与候选 → 关联与运行 → 评测结果”安排主流程；线上反馈保留独立入口。知识库目录只管理知识资源，并提供带 kb_id 的“关联评测”链接。
+评测中心的数据集页默认显示六个核心模块总览；进入模块后分别管理项目题集、管理端题集和候选池。项目题集是仓库里的只读基线，管理端题集经人工核验、发布后才能运行，候选必须标明目标模块和评测对象。空题集只表示还没装入用例，不等于评测失败；可运行版本和待核验候选排在空题集之前。运行评测、历史和逐题结果保留原有入口，线上反馈保留独立入口。知识库目录只管理知识资源，并提供带 kb_id 的“关联评测”链接。
 
 - 导入：下载模板、选择 JSON / JSONL / CSV、校验全部题目，展示行号和字段错误，再提交审核。CSV/JSONL 填写清单；JSON 使用文件内清单。列映射和附加 Schema 放在高级选项。
 - 审核：以问题、参考答案、原文证据的可读形式展示全部条目；读取全文、填写说明后才能发布。未审核版本不能关联或执行。
@@ -65,7 +65,7 @@ CSV 默认标准表头 id,question,expected,tags,tier,query_type,splits,archived
 
 ## 异步执行与恢复
 
-复用 TaskService/tasks、QueueRouter、Agent Worker 壳、Admission、Lease/Heartbeat、Retry 和 Pending Recovery；rag_eval 走已有 report 队列，无第二套任务状态表。
+复用 TaskService/tasks、QueueRouter、Agent Worker 壳、Admission、Lease/Heartbeat、Retry 和 Pending Recovery；rag_eval 默认走独立 evaluation 队列（可由 CELERY_EVALUATION_QUEUE 配置），由 evaluation-worker 消费，与客服报表 report 队列隔离；仍复用同一任务状态表。
 
 API 请求携带 request_id；任务创建和全局幂等账本在同一 PG 事务提交。相同身份、请求标识和参数返回同一 task_id；不同参数冲突。Broker 故障显式失败，已创建的 PENDING 任务保留供统一恢复。逐题进度与终态写入带 execution_id fencing；重复投递由租约仲裁。恢复沿用稳定 run_id 和逐题 checkpoint，不把失败标为成功。进程在外部模型调用中断时，未完成题目仍可能重新调用模型，不承诺外部模型计费恰好一次。
 
@@ -87,7 +87,7 @@ API 请求携带 request_id；任务创建和全局幂等账本在同一 PG 事�
 
 Trace/反馈候选可在表单补齐原文证据和参考答案后，转换成统一业务题集的待审核版本。旧内置 Suite 审核入口仍保留，不将其历史批准状态等同于新题集自动发布。
 
-Ragas 合成复用登记的 `eval_gen` 云模型、统一请求预算和本地 Embedding，调用锁定版本 0.4.3 的 [`TestsetGenerator.generate_with_langchain_docs`](https://docs.ragas.io/en/v0.4.3/references/generate/) 与默认图转换。题型分布通过 Ragas 的 `query_distribution` 指定，详见 [Ragas 0.4.3 题型合成器参考](https://docs.ragas.io/en/v0.4.3/references/synthesizers/)。生成器只开放 Ragas 原生的单跳具体、多跳抽象、多跳具体三类；管理端预设 5 题为 3/1/1、10 题为 5/3/2、20 题为 10/5/5，也可调整各类题数。多知识库仍分别形成数据集；完整数据集题型计划会随拆出的每个任务提交，单任务仍为 1–5 题。
+Ragas 合成复用登记的 `eval_gen` 云模型、统一请求预算和本地 Embedding，调用锁定版本 0.4.3 的 [`TestsetGenerator.generate_with_langchain_docs`](https://docs.ragas.io/en/v0.4.3/references/generate/) 与默认图转换。题型分布通过 Ragas 的 `query_distribution` 指定，详见 [Ragas 0.4.3 题型合成器参考](https://docs.ragas.io/en/v0.4.3/references/synthesizers/)。生成器只开放 Ragas 原生的单跳具体、多跳抽象、多跳具体三类；管理端预设 5 题为 3/1/1、10 题为 5/3/2、20 题为 10/5/5，也可调整各类题数。多知识库分别形成数据集；同一知识库后续生成复用稳定题集标识，不同知识库不自动混在一起，每道题仍保留自己的快照、证据和生成任务来源。完整数据集题型计划会随拆出的每个任务提交，单任务仍为 1–5 题。
 
 业务题集导入与 RAG 静态用例校验共用题型契约，允许单跳/多跳、表格、流程、无答案、权限、歧义、版本冲突、对抗等已定义类型；多跳导入要求两段不同证据。Ragas 混合生成只生成它原生支持的三类题，其余类型需从已核验业务资料人工编写或接入专用生成策略，不会把单跳结果改标签冒充成这些类型。
 
@@ -118,3 +118,15 @@ python -m backend.evaluation rag --dataset managed:<binding_id> --no-ragas --str
 ### 运行目录
 
 API 与全部代码 Worker 共享同一个 eval_runs 挂载，保证后台任务可写、结果页可读。仅共享 app_data 而 API 单独绑定 eval_runs 会造成目录权限或报告不可见问题；本机覆盖层需要保持同一宿主路径。
+
+### SQL V2 执行边界
+
+SQL `offline` 只检查规则和契约，不会连接数据库。`sql_readonly` 只允许绑定固定的 `local-synthetic-sql-v1` 合成目标；服务端未显式配置数据库名、只读角色和连接凭据时必须在排队前拒绝，不能回退到业务库。`agent_readonly` 业务角色不能充当评测沙箱。
+
+### 客服与旅游真实验收方式
+
+客服 `cs_full_path_readonly` 只接受锁定 `cs_eval_kb`、fixture 和版本的三道固定查询/拒答题，经生产客服完整链路运行；动作题、订单写入题及其他题集在 API 和 Worker 两侧都会拒绝。此模式会调用模型，门禁按真实质量结果计算。
+
+旅游 `travel_live` 仅接受已发布的福州一日/两日隔离验收题，必须使用启用的真实地图 Provider；逐题结果没有腾讯/高德来源会判失败，不把种子数据或模拟结果算作真实通过。题目不调用预订供应商。
+
+客服和旅游的真实模式是受控验收小样本，不代表整个题集都通过。Planner、企业助手 E2E 和 Tool 当前不接受公开 V2 Run；对应业务能力仍由各自业务入口负责。

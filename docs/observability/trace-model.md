@@ -63,7 +63,7 @@ Trace 含 prompt/answer、用户问题、session/user 标识与用量信息，�
 
 ### 管理端列表与统计
 
-- `GET /api/observability/traces` 在服务端逐条执行同一资源/租户授权，再应用 `since`、`until`、`status` 等筛选和 `limit`/`offset` 分页；响应 `total` 只计授权且匹配的 Trace。
+- `GET /api/observability/traces` 在服务端逐条执行同一资源/租户授权，再应用 `since`、`until`、`status` 等筛选和 `limit`/`offset` 分页；响应 `total` 只计授权且匹配的 Trace。评测中心可传 `eval_domain`（rag/sql/cs/travel/planner/e2e/agent），服务端先按业务域过滤再分页，避免页面只筛当前 10 条后漏掉后续结果。
 - 列表响应中的 Workflow、模型和 KB 筛选维度从已授权的留存 Trace 集合独立生成，不随当前页或所选筛选条件变化；不得先从未授权数据生成筛选项。
 - `has_tool` 下钻在留存上限内批量读取完整 Trace 和 Span，避免逐条查询造成 N+1 数据库访问。
 - 列表和统计均复用唯一 TraceStore。当前 TraceStore 最多保留 5,000 条；统计响应返回 `records_considered`、`retention_limit` 与 `observed_at`，仅代表该留存范围内的授权结果，不代表全量历史。
