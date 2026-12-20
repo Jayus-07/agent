@@ -70,6 +70,219 @@ def list_datasets(tenant_id: str, *, limit: int = 50, offset: int = 0) -> list[d
         return [_dict(row) for row in cur.fetchall()]
 
 
+def delete_dataset(tenant_id: str, actor: str, *, dataset_id: str) -> dict[str, Any]:
+    """删除一套评测数据集及其全部从属内容。
+
+    - 从未被历史运行引用的：物理删除（版本/条目/方案/候选/孤儿用例）。
+    - 方案版本已被历史运行引用的：整体**归档隐藏**（status='archived'，方案同归档），
+      行数据保留以满足运行外键；运行历史完整保留。
+    两种方式都不删除任何评测运行记录（运行读自身快照）。
+    审核记录 eval_annotations 不可变（触发器禁改删），有审核历史的候选
+    保留为审计资产，仅物理删除从未被审核过的候选。
+    """
+    tenant_id = _tenant(tenant_id)
+    with _transaction(tenant_id) as (_conn, cur):
+        cur.execute(
+            """
+            SELECT dataset_id, dataset_key, name, domain
+            FROM evaluation_v2.eval_datasets
+            WHERE tenant_id = %s AND dataset_id = %s AND status = 'active'
+            FOR UPDATE
+            """,
+            (tenant_id, dataset_id),
+        )
+        dataset = cur.fetchone()
+        if not dataset:
+            raise RepositoryNotFoundError("评测数据集不存在或不可用")
+        dataset_key = str(dataset["dataset_key"])
+
+        cur.execute(
+            """
+            SELECT dataset_version_id FROM evaluation_v2.eval_dataset_versions
+            WHERE tenant_id = %s AND dataset_id = %s
+            """,
+            (tenant_id, dataset_id),
+        )
+        version_ids = [str(row["dataset_version_id"]) for row in cur.fetchall()]
+
+        # 方案版本钉住判定：被任何运行引用的版本不可物理删。
+        pinned_suite_version_ids: list[str] = []
+        suite_version_ids: list[str] = []
+        suite_ids: list[str] = []
+        if version_ids:
+            cur.execute(
+                """
+                SELECT sv.suite_version_id, sv.suite_id,
+                       EXISTS (
+                           SELECT 1 FROM evaluation_v2.eval_runs AS r
+                           WHERE r.tenant_id = sv.tenant_id
+                             AND r.suite_version_id = sv.suite_version_id
+                       ) AS run_pinned
+                FROM evaluation_v2.eval_suite_versions AS sv
+                WHERE sv.tenant_id = %s AND sv.dataset_version_id = ANY(%s::uuid[])
+                """,
+                (tenant_id, version_ids),
+            )
+            sv_rows = cur.fetchall()
+            suite_version_ids = [str(row["suite_version_id"]) for row in sv_rows]
+            pinned_suite_version_ids = [
+                str(row["suite_version_id"]) for row in sv_rows if row["run_pinned"]
+            ]
+            suite_ids = sorted({str(row["suite_id"]) for row in sv_rows})
+
+        # 候选清理（两路径共用）：只删从未被审核过的候选（审核记录不可变）。
+        cur.execute(
+            """
+            DELETE FROM evaluation_v2.eval_candidates AS c
+            WHERE c.tenant_id = %s
+              AND (
+                c.payload_json->'source_ref'->>'dataset_key' = %s
+                OR c.payload_json->'source_ref'->>'target_dataset_key' = %s
+                OR c.payload_json->'metadata'->>'dataset_key' = %s
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM evaluation_v2.eval_annotations AS a
+                WHERE a.tenant_id = c.tenant_id AND a.candidate_id = c.candidate_id
+              )
+            """,
+            (tenant_id, dataset_key, dataset_key, dataset_key),
+        )
+        deleted: dict[str, int] = {"suites": 0, "suite_versions": 0, "cases": 0}
+        deleted["candidates"] = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+        soft = bool(pinned_suite_version_ids)
+        if soft:
+            # 归档路径：数据集与方案隐藏，行数据保留满足运行外键。
+            cur.execute(
+                """
+                UPDATE evaluation_v2.eval_datasets
+                SET status = 'archived', updated_at = now()
+                WHERE tenant_id = %s AND dataset_id = %s
+                """,
+                (tenant_id, dataset_id),
+            )
+            if suite_ids:
+                cur.execute(
+                    """
+                    UPDATE evaluation_v2.eval_suites
+                    SET status = 'archived'
+                    WHERE tenant_id = %s AND suite_id = ANY(%s::uuid[]) AND status = 'active'
+                    """,
+                    (tenant_id, suite_ids),
+                )
+                deleted["suites"] = len(suite_ids)
+        else:
+            # 物理路径：级联清除全部从属内容。
+            if suite_version_ids:
+                cur.execute(
+                    "DELETE FROM evaluation_v2.eval_suite_versions WHERE tenant_id = %s AND suite_version_id = ANY(%s::uuid[])",
+                    (tenant_id, suite_version_ids),
+                )
+                deleted["suite_versions"] = len(suite_version_ids)
+                for suite_id in suite_ids:
+                    cur.execute(
+                        """
+                        SELECT 1 FROM evaluation_v2.eval_suite_versions
+                        WHERE tenant_id = %s AND suite_id = %s LIMIT 1
+                        """,
+                        (tenant_id, suite_id),
+                    )
+                    if cur.fetchone() is None:
+                        cur.execute(
+                            "DELETE FROM evaluation_v2.eval_suites WHERE tenant_id = %s AND suite_id = %s",
+                            (tenant_id, suite_id),
+                        )
+                        deleted["suites"] += 1
+
+            case_ids: list[str] = []
+            if version_ids:
+                cur.execute(
+                    """
+                    SELECT case_id FROM evaluation_v2.eval_dataset_items
+                    WHERE tenant_id = %s AND dataset_version_id = ANY(%s::uuid[])
+                    """,
+                    (tenant_id, version_ids),
+                )
+                case_ids = [str(row["case_id"]) for row in cur.fetchall()]
+                cur.execute(
+                    "DELETE FROM evaluation_v2.eval_dataset_items WHERE tenant_id = %s AND dataset_version_id = ANY(%s::uuid[])",
+                    (tenant_id, version_ids),
+                )
+                cur.execute(
+                    "DELETE FROM evaluation_v2.eval_dataset_versions WHERE tenant_id = %s AND dataset_id = %s",
+                    (tenant_id, dataset_id),
+                )
+
+            # 正式用例：仅删不再被任何资产引用的孤儿用例
+            # （其他数据集版本、候选引用、金标登记均视为引用）。
+            deleted["cases"] = 0
+            for case_id in case_ids:
+                cur.execute(
+                    """
+                    SELECT
+                        EXISTS (
+                            SELECT 1 FROM evaluation_v2.eval_dataset_items AS o
+                            WHERE o.tenant_id = %s AND o.case_id = %s
+                        ) AS item_ref,
+                        EXISTS (
+                            SELECT 1 FROM evaluation_v2.eval_candidates AS c
+                            WHERE c.tenant_id = %s
+                              AND (c.promoted_case_id = %s OR c.revision_target_case_id = %s)
+                        ) AS candidate_ref,
+                        EXISTS (
+                            SELECT 1 FROM evaluation_v2.eval_case_golden AS g
+                            WHERE g.tenant_id = %s AND g.case_id = %s
+                        ) AS golden_ref
+                    """,
+                    (tenant_id, case_id, tenant_id, case_id, case_id, tenant_id, case_id),
+                )
+                refs = cur.fetchone()
+                if refs and not (refs["item_ref"] or refs["candidate_ref"] or refs["golden_ref"]):
+                    cur.execute(
+                        "DELETE FROM evaluation_v2.eval_case_revisions WHERE tenant_id = %s AND case_id = %s",
+                        (tenant_id, case_id),
+                    )
+                    cur.execute(
+                        "DELETE FROM evaluation_v2.eval_cases WHERE tenant_id = %s AND case_id = %s",
+                        (tenant_id, case_id),
+                    )
+                    deleted["cases"] += 1
+
+        if soft:
+            _record_audit(
+                cur, tenant_id, actor, "dataset.deleted_soft", "dataset",
+                str(dataset_id),
+                details={
+                    "dataset_key": dataset_key,
+                    "name": str(dataset["name"]),
+                    "domain": str(dataset["domain"]),
+                    "pinned_suite_versions": len(pinned_suite_version_ids),
+                    "candidates": deleted["candidates"],
+                },
+            )
+            return {
+                "dataset_id": str(dataset_id), "dataset_key": dataset_key,
+                "mode": "soft_deleted",
+                "reason": "方案版本存在历史运行引用，已归档隐藏；运行历史完整保留。",
+                "deleted": deleted,
+            }
+        cur.execute(
+            "DELETE FROM evaluation_v2.eval_datasets WHERE tenant_id = %s AND dataset_id = %s",
+            (tenant_id, dataset_id),
+        )
+        _record_audit(
+            cur, tenant_id, actor, "dataset.deleted", "dataset",
+            str(dataset_id),
+            details={
+                "dataset_key": dataset_key,
+                "name": str(dataset["name"]),
+                "domain": str(dataset["domain"]),
+                **deleted,
+            },
+        )
+        return {"dataset_id": str(dataset_id), "dataset_key": dataset_key, "mode": "deleted", "deleted": deleted}
+
+
 def get_dataset_domain(
     tenant_id: str, *, dataset_id: str | None = None, dataset_key: str | None = None,
 ) -> str:
@@ -88,6 +301,150 @@ def get_dataset_domain(
         if not row:
             raise RepositoryNotFoundError("评测数据集不存在或不可用")
         return str(row["domain"])
+
+
+def archive_dataset(tenant_id: str, actor: str, *, dataset_id: str) -> dict[str, Any]:
+    """软归档数据集，只从活动列表隐藏并保留全部题目、版本、方案和运行引用。"""
+    tenant_id = _tenant(tenant_id)
+    with _transaction(tenant_id) as (_conn, cur):
+        cur.execute(
+            """
+            SELECT dataset_id, dataset_key, name, domain
+            FROM evaluation_v2.eval_datasets
+            WHERE tenant_id = %s AND dataset_id = %s AND status = 'active'
+            FOR UPDATE
+            """,
+            (tenant_id, dataset_id),
+        )
+        dataset = _dict(cur.fetchone())
+        if not dataset:
+            raise RepositoryNotFoundError("评测数据集不存在或不可用")
+
+        cur.execute(
+            """
+            UPDATE evaluation_v2.eval_datasets
+            SET status = 'archived', updated_at = now()
+            WHERE tenant_id = %s AND dataset_id = %s AND status = 'active'
+            """,
+            (tenant_id, dataset_id),
+        )
+        cur.execute(
+            """
+            SELECT dataset_version_id
+            FROM evaluation_v2.eval_dataset_versions
+            WHERE tenant_id = %s AND dataset_id = %s
+            """,
+            (tenant_id, dataset_id),
+        )
+        dataset_version_ids = [
+            str(row["dataset_version_id"]) for row in cur.fetchall()
+        ]
+        archived_suites = 0
+        if dataset_version_ids:
+            # 方案通过已发布的题集版本关联；eval_suites 本身没有 dataset_id。
+            # 仅当方案当前最新发布版本绑定到被归档题集时才一并隐藏方案。
+            cur.execute(
+                """
+                UPDATE evaluation_v2.eval_suites AS s
+                SET status = 'archived'
+                WHERE s.tenant_id = %s
+                  AND s.status <> 'archived'
+                  AND EXISTS (
+                      SELECT 1
+                      FROM evaluation_v2.eval_suite_versions AS sv
+                      WHERE sv.tenant_id = s.tenant_id
+                        AND sv.suite_id = s.suite_id
+                        AND sv.status = 'published'
+                        AND sv.dataset_version_id = ANY(%s::uuid[])
+                        AND sv.suite_version_id = (
+                            SELECT latest.suite_version_id
+                            FROM evaluation_v2.eval_suite_versions AS latest
+                            WHERE latest.tenant_id = s.tenant_id
+                              AND latest.suite_id = s.suite_id
+                              AND latest.status = 'published'
+                            ORDER BY latest.created_at DESC,
+                                     latest.suite_version_id DESC
+                            LIMIT 1
+                        )
+                  )
+                """,
+                (tenant_id, dataset_version_ids),
+            )
+            archived_suites = cur.rowcount
+        _record_audit(
+            cur,
+            tenant_id,
+            actor,
+            "dataset.archived",
+            "dataset",
+            str(dataset_id),
+            details={
+                "dataset_key": str(dataset["dataset_key"]),
+                "name": str(dataset["name"]),
+                "domain": str(dataset["domain"]),
+                "archived_suites": archived_suites,
+                "retained_versions": True,
+                "retained_candidates": True,
+            },
+        )
+        return {
+            "dataset_id": str(dataset_id),
+            "dataset_key": str(dataset["dataset_key"]),
+            "mode": "archived",
+            "archived": {"suites": archived_suites},
+        }
+
+
+def rename_dataset(
+    tenant_id: str, actor: str, *, dataset_id: str, name: str, description: str | None = None,
+) -> dict[str, Any]:
+    """更新数据集显示名与说明；dataset_key 与已有版本/运行引用不受影响。"""
+    tenant_id = _tenant(tenant_id)
+    clean_name = name.strip()
+    if not clean_name or len(clean_name) > 160:
+        raise ValueError("数据集名称必填且不超过 160 字")
+    with _transaction(tenant_id) as (_conn, cur):
+        cur.execute(
+            """
+            SELECT dataset_id, dataset_key, name, description
+            FROM evaluation_v2.eval_datasets
+            WHERE tenant_id = %s AND dataset_id = %s AND status = 'active'
+            FOR UPDATE
+            """,
+            (tenant_id, dataset_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise RepositoryNotFoundError("评测数据集不存在或不可用")
+        if description is None:
+            cur.execute(
+                """
+                UPDATE evaluation_v2.eval_datasets
+                SET name = %s, updated_at = now()
+                WHERE tenant_id = %s AND dataset_id = %s
+                RETURNING dataset_id, dataset_key, name, description, status
+                """,
+                (clean_name, tenant_id, dataset_id),
+            )
+        else:
+            cur.execute(
+                """
+                UPDATE evaluation_v2.eval_datasets
+                SET name = %s, description = %s, updated_at = now()
+                WHERE tenant_id = %s AND dataset_id = %s
+                RETURNING dataset_id, dataset_key, name, description, status
+                """,
+                (clean_name, description.strip(), tenant_id, dataset_id),
+            )
+        result = _dict(cur.fetchone())
+        _record_audit(
+            cur, tenant_id, actor, "dataset.renamed", "dataset",
+            str(dataset_id),
+            before_hash=str(row["name"]),
+            details={"dataset_key": str(row["dataset_key"]), "name": clean_name},
+        )
+        return result
+
 
 
 def create_dataset(
@@ -678,6 +1035,8 @@ def _real_validate_evaluator_refs(
     *,
     module: str = "rag",
 ) -> None:
+    if not versions and module == "planner":
+        return
     if not versions:
         raise ValueError("方案至少需要一个已发布的评分器版本")
     ids = [str(item.get("evaluator_version_id", "")) for item in versions]
@@ -849,7 +1208,8 @@ def list_suites(tenant_id: str, *, limit: int = 50, offset: int = 0) -> list[dic
             """
             SELECT s.suite_id, s.suite_key, s.name, s.module, s.status, s.created_at,
                    sv.suite_version_id, sv.version AS suite_version,
-                   dv.dataset_id, dv.version AS dataset_version, dv.content_hash AS dataset_hash,
+                   dv.dataset_id, dv.dataset_version_id, dv.version AS dataset_version,
+                   dv.content_hash AS dataset_hash, d.name AS dataset_name,
                    dv.manifest_json AS dataset_manifest,
                    sv.case_selection, sv.evaluator_versions, sv.metric_policy,
                    sv.security_policy, sv.minimum_valid_samples, sv.snapshot_hash
@@ -864,6 +1224,8 @@ def list_suites(tenant_id: str, *, limit: int = 50, offset: int = 0) -> list[dic
             ) AS sv ON TRUE
             LEFT JOIN evaluation_v2.eval_dataset_versions AS dv
               ON dv.tenant_id = s.tenant_id AND dv.dataset_version_id = sv.dataset_version_id
+            LEFT JOIN evaluation_v2.eval_datasets AS d
+              ON d.tenant_id = dv.tenant_id AND d.dataset_id = dv.dataset_id
             WHERE s.tenant_id = %s AND s.status = 'active'
             ORDER BY s.created_at DESC, s.suite_id
             LIMIT %s OFFSET %s

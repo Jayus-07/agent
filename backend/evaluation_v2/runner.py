@@ -211,11 +211,19 @@ def _gate(report: Any, definition: dict[str, Any]) -> tuple[str, list[dict[str, 
     """按 Suite 快照判断质量；基础设施失败与有效样本不足返回 INVALID。"""
     from backend.evaluation_v2.capabilities import CONTRACT_ONLY_RUNNER_MODULES
 
-    if str(definition.get("module", "")) in CONTRACT_ONLY_RUNNER_MODULES:
+    execution_semantics = (report.metadata or {}).get("execution_semantics")
+    if (
+        execution_semantics == "contract_only"
+        or (
+            str(definition.get("module", "")) in CONTRACT_ONLY_RUNNER_MODULES
+            # SQL 实跑（sql_readonly）显式声明 system_quality，走真实质量门禁而非契约短路。
+            and execution_semantics != "system_quality"
+        )
+    ):
         return "INVALID", [{
             "code": "runner_semantics_not_quality_evaluation",
             "module": str(definition.get("module", "")),
-            "execution_semantics": "contract_only",
+            "execution_semantics": execution_semantics or "contract_only",
         }]
     policy = definition.get("metric_policy") or {}
     security = definition.get("security_policy") or {}
@@ -351,6 +359,45 @@ def _build_non_rag_cases(definition: dict[str, Any], module: str) -> list[Any]:
     return cases
 
 
+def _planner_contract_check_results(cases: list[Any]) -> list[Any]:
+    """只检查已发布 Planner 用例结构；不生成计划、不产生质量分。"""
+    from backend.evaluation.models import EvalResult
+    from backend.evaluation_v2.domain_contracts import validate_non_rag_case
+
+    results = []
+    for case in cases:
+        try:
+            validate_non_rag_case(
+                "planner",
+                {"query": case.question},
+                case.expected,
+                [],
+            )
+        except (TypeError, ValueError) as exc:
+            results.append(EvalResult(
+                case_id=case.id,
+                module="planner",
+                status="error",
+                expected=case.expected,
+                actual={"quality_scored": False},
+                error_msg=str(exc),
+                error_stage="planner_contract",
+            ))
+        else:
+            results.append(EvalResult(
+                case_id=case.id,
+                module="planner",
+                status="skip",
+                expected=case.expected,
+                actual={
+                    "contract_valid": True,
+                    "quality_scored": False,
+                    "message": "离线契约检查没有调用模型，也没有生成质量结论",
+                },
+            ))
+    return results
+
+
 def _execute_non_rag_run(
     run: dict[str, Any],
     definition: dict[str, Any],
@@ -360,17 +407,62 @@ def _execute_non_rag_run(
     actor: str,
     boundary,
 ) -> dict[str, Any]:
-    """以现有 Runner 执行无语料模块；禁止通过 live 模式触发模型或外部服务。"""
+    """以现有 Runner 执行非 RAG 模块；SQL 实跑只允许绑定固定合成库。"""
     module = str(definition["module"])
+    evaluation_mode = str(snapshot_json.get("evaluation_mode") or "offline")
+    from backend.evaluation_v2.capabilities import (
+        CS_FULL_PATH_READONLY_MODE,
+        PLANNER_LIVE_MODE,
+        TRAVEL_LIVE_MODE,
+        require_supported_evaluation_mode,
+    )
+
+    require_supported_evaluation_mode(module, evaluation_mode)
+    sql_readonly = module == "sql" and evaluation_mode == "sql_readonly"
+    cs_full_path_readonly = (
+        module == "cs" and evaluation_mode == CS_FULL_PATH_READONLY_MODE
+    )
+    travel_live = module == "travel" and evaluation_mode == TRAVEL_LIVE_MODE
+    if cs_full_path_readonly or travel_live:
+        from backend.evaluation_v2.live_modes import validate_live_acceptance_suite
+
+        validate_live_acceptance_suite(module, evaluation_mode, definition)
+    planner_live = module == "planner" and evaluation_mode == PLANNER_LIVE_MODE
+    planner_contract_only = module == "planner" and evaluation_mode == "offline"
+    if module == "sql":
+        from backend.evaluation_v2.sql_targets import validate_sql_evaluation_binding
+
+        # 在读取缓存报告或执行查询前确认服务端固定目标，缺绑定即拒绝。
+        validate_sql_evaluation_binding(evaluation_mode, snapshot_json.get("sql_target_id"))
+        if sql_readonly and (
+            (snapshot_json.get("environment") or {}).get("sql_target_id")
+            != snapshot_json.get("sql_target_id")
+        ):
+            raise ValueError("SQL 评测目标与运行环境快照不一致")
+    elif evaluation_mode == "sql_readonly" or snapshot_json.get("sql_target_id") is not None:
+        raise ValueError("非 SQL 评测不得绑定 SQL 合成库")
     from backend.evaluation_v2.capabilities import (
         CONTRACT_ONLY_RUNNER_MODULES,
         SUPPORTED_RUNNER_MODULES,
     )
 
-    if module not in SUPPORTED_RUNNER_MODULES or module == "rag":
+    # 旧 Planner/E2E 适配器保留给内部兼容测试；公开 Suite 与 Worker 会先拒绝它们。
+    internal_runner_modules = SUPPORTED_RUNNER_MODULES | {"planner", "e2e"}
+    if module not in internal_runner_modules or module == "rag":
         raise ValueError("非 RAG Suite 模块未登记到受控 Runner")
     environment = snapshot_json.get("environment") or {}
-    expected_semantics = "contract_only" if module in CONTRACT_ONLY_RUNNER_MODULES else "system_quality"
+    if module == "planner" and (
+        snapshot_json.get("planner_execution") != "plan_only"
+        or environment.get("tool_execution") != "disabled"
+    ):
+        raise ValueError("Planner 评测快照没有锁定为只生成计划")
+    expected_semantics = (
+        "system_quality" if (sql_readonly or cs_full_path_readonly or travel_live)
+        else "contract_only" if (
+            module in CONTRACT_ONLY_RUNNER_MODULES or planner_contract_only
+        )
+        else "system_quality"
+    )
     if (
         snapshot_json.get("module") != module
         or snapshot_json.get("execution_semantics") != expected_semantics
@@ -396,7 +488,17 @@ def _execute_non_rag_run(
     if module == "travel":
         from backend.tools.travel.live_map import is_enabled as live_map_enabled
 
-        if live_map_enabled():
+        if travel_live:
+            from backend.config import map as map_config
+            from backend.config.travel import TRAVEL_POI_SOURCE
+
+            if (
+                TRAVEL_POI_SOURCE != "live"
+                or not map_config.is_configured()
+                or not live_map_enabled()
+            ):
+                raise UnsafeRunnerEnvironmentError("travel_live_provider_unavailable")
+        elif live_map_enabled():
             raise UnsafeRunnerEnvironmentError("travel_live_provider_enabled")
 
     from backend.evaluation.storage import load_report, persist_report
@@ -409,15 +511,38 @@ def _execute_non_rag_run(
         boundary()
         if repository.get_run(tenant_id, str(run["run_id"]))["job_status"] != "running":
             repository.set_run_status(tenant_id, actor, str(run["run_id"]), "running")
-        # builtin 导入仅注册 Runner；执行时永远传 live=False，不允许模型或付费 Provider 出站。
+        # builtin 导入仅注册 Runner；只有明确的 Planner 在线模式可调用模型。
         import backend.evaluation.runners.builtin  # noqa: F401
         from backend.evaluation.registry import get_runner
 
         entry = get_runner(module)
-        if entry is None or entry.needs_live:
+        if entry is None:
             raise ValueError("非 RAG Runner 未注册离线执行契约")
         cases = _build_non_rag_cases(definition, module)
-        results = entry.func(cases, live=False)
+        if planner_contract_only:
+            results = _planner_contract_check_results(cases)
+        elif planner_live:
+            if not entry.needs_live:
+                raise ValueError("Planner 在线模式未登记需模型的计划 Runner")
+            results = entry.func(cases, live=True)
+        elif entry.needs_live:
+            raise ValueError("非 RAG Runner 未注册离线执行契约")
+        elif sql_readonly:
+            results = entry.func(
+                cases, live=True, sql_target_id=snapshot_json.get("sql_target_id"),
+            )
+        elif cs_full_path_readonly:
+            results = entry.func(cases, live=True, mode="full_path")
+        elif travel_live:
+            for case in cases:
+                case.metadata = {
+                    **(case.metadata or {}),
+                    "requires_live_poi": True,
+                    "require_live_provider_source": True,
+                }
+            results = entry.func(cases, live=True)
+        else:
+            results = entry.func(cases, live=False)
         boundary()
         result_ids = [str(item.case_id) for item in results]
         case_ids = [str(item.id) for item in cases]
@@ -429,7 +554,7 @@ def _execute_non_rag_run(
 
         report = EvalReport(
             module=module,
-            mode="offline",
+            mode="live" if sql_readonly or cs_full_path_readonly or travel_live or planner_live else "offline",
             summaries=[_build_summary(results, module)],
             results=results,
             metadata={
@@ -438,9 +563,12 @@ def _execute_non_rag_run(
                 "suite_hash": str(definition["suite_hash"]),
                 "dataset_hash": str(definition["dataset_hash"]),
                 "execution_semantics": expected_semantics,
+                "evaluation_mode": evaluation_mode,
                 "run_validity": {"validity": "VALID"},
                 "cost_status": snapshot_json.get("cost_status", "not_applicable_no_model_call"),
-                "model_calls": False,
+                "model_calls": sql_readonly or cs_full_path_readonly or travel_live or planner_live,
+                **({"sql_target_id": snapshot_json.get("sql_target_id")} if sql_readonly else {}),
+                **({"planner_execution": "plan_only"} if module == "planner" else {}),
             },
         )
         persist_report(report, run_id=str(run["run_id"]))
@@ -451,6 +579,13 @@ def _execute_non_rag_run(
             or report_metadata.get("suite_hash") != str(definition["suite_hash"])
             or report_metadata.get("dataset_hash") != str(definition["dataset_hash"])
             or report_metadata.get("execution_semantics") != expected_semantics
+            or (
+                module == "planner"
+                and (
+                    report_metadata.get("evaluation_mode") != evaluation_mode
+                    or report_metadata.get("planner_execution") != "plan_only"
+                )
+            )
         ):
             raise ValueError("已有逐例产物与非 RAG Run 快照不一致")
         expected_case_ids = {str(item["case_id"]) for item in snapshot_json.get("cases", [])}
@@ -494,6 +629,7 @@ def _execute_non_rag_run(
 def execute_run(run_id: str, *, tenant_id: str, actor: str, boundary) -> dict[str, Any]:
     """执行已入队 V2 Run，并复用当前受控的 RAG/非 RAG Runner adapter。"""
     run = repository.get_run(tenant_id, run_id)
+    partial_results: dict[str, dict[str, Any]] = {}
     if tenant_id != "default":
         repository.set_run_status(tenant_id, actor, run_id, "blocked", invalid_reason="legacy_runner_single_tenant")
         return {"status": "BLOCKED", "run_id": run_id, "reason": "legacy_runner_single_tenant"}
@@ -506,6 +642,9 @@ def execute_run(run_id: str, *, tenant_id: str, actor: str, boundary) -> dict[st
     try:
         boundary()
         definition = repository.get_run_definition(tenant_id, str(run["suite_version_id"]))
+        from backend.evaluation_v2.capabilities import require_supported_runner_module
+
+        require_supported_runner_module(str(definition["module"]))
         snapshot_json = run["snapshot_json"]
         if isinstance(snapshot_json, str):
             import json
@@ -578,15 +717,36 @@ def execute_run(run_id: str, *, tenant_id: str, actor: str, boundary) -> dict[st
                 return {"run_id": run_id, "status": "SUCCESS", "gate_verdict": "INVALID"}
             if current_status != "aggregating":
                 repository.set_run_status(tenant_id, actor, run_id, "running")
-            execute_binding(
-                binding_id,
-                actor,
-                run_id=run_id,
-                boundary=guarded_boundary,
-                prompt_versions=snapshot_json.get("prompt_versions") or {},
-                evaluation_mode=str(snapshot_json.get("evaluation_mode") or "offline"),
-                refresh_registry_before_run=False,
-            )
+            from backend.evaluation.managed_tasks import case_result_observer
+
+            evaluation_mode = str(snapshot_json.get("evaluation_mode") or "offline")
+            allowed_case_ids = {case_id for case_id, _revision, _hash in expected_refs}
+
+            def observe_case(observed_run_id, result, deferred):
+                # Only actually completed cases from this invocation; never import files
+                # from the legacy checkpoint cache or publish scoring still in progress.
+                if (
+                    observed_run_id == run_id and result.module == "rag"
+                    and str(result.case_id) in allowed_case_ids and not deferred
+                    and result.status in {"pass", "fail", "error"}
+                ):
+                    partial_results.setdefault(str(result.case_id), _case_result_payload(result, ""))
+
+            token = case_result_observer.set(observe_case if evaluation_mode == "offline" else None)
+            try:
+                execute_binding(
+                    binding_id,
+                    actor,
+                    run_id=run_id,
+                    boundary=guarded_boundary,
+                    prompt_versions=snapshot_json.get("prompt_versions") or {},
+                    evaluation_mode=evaluation_mode,
+                    refresh_registry_before_run=False,
+                )
+            finally:
+                case_result_observer.reset(token)
+            # From here the complete report is authoritative, but a cancellation
+            # before V2 results are committed can still retain observed rows.
         elif repository.get_run(tenant_id, run_id)["job_status"] in {"preparing", "running"}:
             repository.set_run_status(tenant_id, actor, run_id, "running")
         guarded_boundary()
@@ -598,6 +758,7 @@ def execute_run(run_id: str, *, tenant_id: str, actor: str, boundary) -> dict[st
         per_case_uri = f"evaluation-run:{run_id}"
         results = [_case_result_payload(item, per_case_uri) for item in report.results]
         repository.append_run_results(tenant_id, actor, run_id, results)
+        partial_results.clear()
         gate, reasons = _gate(report, definition)
         guarded_boundary()
         repository.complete_run_with_gate(
@@ -622,6 +783,7 @@ def execute_run(run_id: str, *, tenant_id: str, actor: str, boundary) -> dict[st
         }
     except Exception as exc:
         from backend.orchestration.checkpoint import TaskCancelled
+        from celery.exceptions import SoftTimeLimitExceeded
 
         if isinstance(exc, TaskCancelled):
             repository.terminate_run_with_gate(
@@ -631,6 +793,7 @@ def execute_run(run_id: str, *, tenant_id: str, actor: str, boundary) -> dict[st
                 policy_hash=repository.content_hash({"terminal": "cancelled"}),
                 verdict="INVALID",
                 reasons=[{"code": "cancelled"}],
+                **({"partial_results": list(partial_results.values())} if partial_results else {}),
             )
             return {"run_id": run_id, "status": "CANCELLED", "gate_verdict": "INVALID"}
         if isinstance(exc, PermissionError):
@@ -648,6 +811,8 @@ def execute_run(run_id: str, *, tenant_id: str, actor: str, boundary) -> dict[st
                 reason_code = "corpus_snapshot_missing"
             elif isinstance(exc, RuntimeEnvironmentMismatchError):
                 reason_code = exc.reason_code
+            elif isinstance(exc, SoftTimeLimitExceeded):
+                reason_code = "timeout"
             else:
                 reason_code = "runner_error"
             repository.terminate_run_with_gate(
@@ -657,5 +822,7 @@ def execute_run(run_id: str, *, tenant_id: str, actor: str, boundary) -> dict[st
                 policy_hash=repository.content_hash({"terminal": reason_code}),
                 verdict="INVALID",
                 reasons=[{"code": reason_code}],
+                **({"partial_results": list(partial_results.values())}
+                   if reason_code == "timeout" and partial_results else {}),
             )
         raise

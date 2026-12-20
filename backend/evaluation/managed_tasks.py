@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from backend.evaluation.dataset import imports as assets
 
 case_boundary: ContextVar = ContextVar("managed_evaluation_boundary", default=None)
+case_result_observer: ContextVar = ContextVar("managed_evaluation_case_result", default=None)
 
 
 def task_view(task) -> dict:

@@ -70,7 +70,6 @@ def _probe_route_timeout() -> ProviderResult:
 
 def _probe_quota_exhausted() -> ProviderResult:
     from backend.providers.travel.live import quota
-    from backend.providers.travel.live.tencent import TencentPlaceProvider
     from backend.travel.models.poi import Poi
 
     quota.reset_local_counters()
@@ -86,10 +85,7 @@ def _probe_quota_exhausted() -> ProviderResult:
         quota.daily_budget = lambda p: 1
         quota._redis_incr = lambda key: None
         quota._redis_get = lambda key: None
-        provider = TencentPlaceProvider()
-        provider._live_map = type("M", (), {
-            "resolve_place": staticmethod(
-                lambda name, city, required=False: poi)})()
+        provider = _place_provider(lambda name, city, required=False: poi)
         # 两次占满预算，第三次被软停
         probe_name = f"配额探针{threading.get_ident()}"
         provider.resolve_poi(probe_name + "a", "福州")
@@ -230,8 +226,13 @@ def _run_all_cases(cases: list[TestCase]) -> list[EvalResult]:
                       "latency_ms": result.latency_ms,
                       "has_data": result.data is not None}
         except Exception as e:  # noqa: BLE001 — 单 case 失败不拖垮整批
-            reasons.append(f"[runner] 异常: {type(e).__name__}: {e}")
-            actual = {}
+            results.append(EvalResult(
+                case_id=case.id, module="travel-provider", status="error",
+                expected=case.expected, actual={},
+                error_msg=f"模拟探针执行失败（{type(e).__name__}）",
+                duration_ms=int((time.time() - t0) * 1000),
+            ))
+            continue
         results.append(EvalResult(
             case_id=case.id, module="travel-provider",
             status="pass" if not reasons else "fail",

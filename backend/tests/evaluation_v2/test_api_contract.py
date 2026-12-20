@@ -53,6 +53,8 @@ def test_list_suites_includes_module_for_v2_run_selector(monkeypatch):
         "suite_version": "1.0.0",
         "dataset_version": "1.0.1",
         "dataset_id": "d9376721-282f-47b2-81e8-f8e7c2a8a581",
+        "dataset_version_id": "b646c7a0-860c-4a18-8143-c69b86034354",
+        "dataset_name": "已发布知识用例",
         "dataset_manifest": {"items": [{"case_id": "8f6d7348-353c-4a64-8c80-3ad69798d60d"}]},
         "case_selection": {},
         "metric_policy": {"min_pass_rate": 0.95},
@@ -72,6 +74,12 @@ def test_list_suites_includes_module_for_v2_run_selector(monkeypatch):
     assert item["status"] == "published"
     assert item["module"] == "rag"
     assert item["suite_version_id"] == "750d3bd3-4fdd-4867-8a11-3dca7df97a60"
+    assert item["dataset_version_id"] == "b646c7a0-860c-4a18-8143-c69b86034354"
+    assert item["dataset_name"] == "已发布知识用例"
+    assert item["evaluation_target"] == {
+        "id": "rag", "type": "capability", "version": "legacy-rag-v1",
+        "assessment_kind": "runtime",
+    }
 
 
 def test_empty_corpus_returns_actionable_safe_api_error():
@@ -142,6 +150,7 @@ def test_missing_run_case_report_is_non_retryable_not_found(monkeypatch):
 
     run_id = uuid.uuid4()
     case_id = uuid.uuid4()
+    monkeypatch.setattr(routes.repository, "get_run", lambda *_args: {"job_status": "completed"})
     monkeypatch.setattr(routes.repository, "get_run_result", lambda *_args: {
         "result_status": "pass",
         "case_revision": 1,
@@ -184,6 +193,172 @@ def test_missing_run_case_report_is_non_retryable_not_found(monkeypatch):
     ))
     assert response.status_code == 404
     assert json.loads(response.body)["message"] == captured.value.detail
+
+
+def test_run_case_detail_returns_only_the_locked_sql_case_snapshot(monkeypatch):
+    from types import SimpleNamespace
+
+    import backend.app.api.routes.evaluation_v2 as routes
+    from backend.evaluation import storage
+    from backend.evaluation.models import EvalResult
+
+    run_id = uuid.uuid4()
+    case_id = uuid.uuid4()
+    suite_version_id = uuid.uuid4()
+    dataset_version_id = uuid.uuid4()
+    revision_hash = "a" * 64
+    question = "QA only: validate a safe SQL template"
+    gold_sql = "SELECT COUNT(*) FROM product.products"
+    expected_tables = ["product.products"]
+
+    monkeypatch.setattr(routes.repository, "get_run", lambda *_args: {
+        "job_status": "completed",
+        "suite_version_id": str(suite_version_id),
+        "module": "sql",
+        "snapshot_json": {
+            "module": "sql",
+            "dataset_version_id": str(dataset_version_id),
+            "evaluation_mode": "offline",
+            "execution_semantics": "contract_only",
+            "cases": [{
+                "case_id": str(case_id),
+                "case_revision": 1,
+                "content_hash": revision_hash,
+            }],
+        },
+    })
+    monkeypatch.setattr(routes.repository, "get_run_result", lambda *_args: {
+        "result_status": "pass",
+        "case_revision": 1,
+        "trace_id": "",
+        "latency_ms": 0,
+        "cost_amount": None,
+        "cost_currency": None,
+    })
+    monkeypatch.setattr(routes.repository, "get_run_definition", lambda *_args: {
+        "dataset_version_id": str(dataset_version_id),
+        "module": "sql",
+        "cases": [{
+            "case_id": str(case_id),
+            "case_revision": 1,
+            "revision_hash": revision_hash,
+            "input_json": {"query": question},
+            "expected_json": {
+                "gold_sql": gold_sql,
+                "expected_tables": expected_tables,
+            },
+            "evidence_json": [],
+        }],
+    })
+    monkeypatch.setattr(storage, "load_report", lambda *_args: (
+        SimpleNamespace(results=[EvalResult(
+            case_id=str(case_id),
+            module="sql",
+            status="pass",
+            expected={"gold_sql": gold_sql, "expected_tables": expected_tables},
+            actual={"problems": []},
+            metrics={},
+        )]),
+        {},
+    ))
+
+    detail = asyncio.run(get_eval_run_case_detail(
+        run_id=run_id,
+        case_id=case_id,
+        identity=Identity(user_id="alice", tenant_id="tenant-a"),
+        actor=OperatorIdentity(role="super_admin", actor="user:alice"),
+    ))
+
+    assert detail["case_snapshot"] == {
+        "module": "sql",
+        "input": {"query": question},
+        "expected": {"gold_sql": gold_sql, "expected_tables": expected_tables},
+        "evidence": [],
+    }
+    assert detail["execution_semantics"] == "contract_only"
+    assert detail["evaluation_mode"] == "offline"
+
+
+def test_cancelled_run_reads_only_persisted_case_fields_without_full_report(monkeypatch):
+    import backend.app.api.routes.evaluation_v2 as routes
+    from backend.evaluation import storage
+
+    run_id = uuid.uuid4()
+    case_id = uuid.uuid4()
+    calls = []
+
+    def get_run(tenant_id, requested_run_id):
+        calls.append(("run", tenant_id, requested_run_id))
+        return {"job_status": "cancelled"}
+
+    def get_result(tenant_id, requested_run_id, requested_case_id):
+        calls.append(("result", tenant_id, requested_run_id, requested_case_id))
+        return {
+            "result_status": "error",
+            "case_revision": 3,
+            "scores_json": {"recall_at_5": 0.5},
+            "actual_artifact_uri": "private://must-not-be-exposed",
+            "trace_id": "trace-synthetic-1",
+            "failure_stage": "retrieval",
+            "latency_ms": 27,
+            "cost_amount": None,
+            "cost_currency": None,
+        }
+
+    def missing_report(_run_id):
+        raise FileNotFoundError("local artifact path must not be returned")
+
+    monkeypatch.setattr(routes.repository, "get_run", get_run)
+    monkeypatch.setattr(routes.repository, "get_run_result", get_result)
+    monkeypatch.setattr(storage, "load_report", missing_report)
+
+    detail = asyncio.run(get_eval_run_case_detail(
+        run_id=run_id,
+        case_id=case_id,
+        identity=Identity(user_id="alice", tenant_id="tenant-a"),
+        actor=OperatorIdentity(role="super_admin", actor="user:alice"),
+    ))
+
+    assert calls == [
+        ("run", "tenant-a", str(run_id)),
+        ("result", "tenant-a", str(run_id), str(case_id)),
+    ]
+    assert detail["partial"] is True
+    assert detail["case_revision"] == 3
+    assert detail["result"]["status"] == "error"
+    assert detail["result"]["metrics"] == {"recall_at_5": 0.5}
+    assert detail["result"]["expected"] == {}
+    assert "generated_answer" not in detail["result"]["actual"]
+    assert "details" not in detail["result"]["actual"]
+    assert detail["trace_id"] == "trace-synthetic-1"
+    assert detail["failure_stage"] == "retrieval"
+    assert "actual_artifact_uri" not in json.dumps(detail)
+    assert "private://" not in json.dumps(detail)
+    assert "quality_verdict" not in detail
+
+
+def test_cancelled_run_without_persisted_case_result_does_not_fabricate_detail(monkeypatch):
+    import backend.app.api.routes.evaluation_v2 as routes
+
+    run_id = uuid.uuid4()
+    case_id = uuid.uuid4()
+    monkeypatch.setattr(routes.repository, "get_run", lambda *_args: {"job_status": "cancelled"})
+    monkeypatch.setattr(
+        routes.repository,
+        "get_run_result",
+        lambda *_args: (_ for _ in ()).throw(routes.repository.RepositoryNotFoundError("评测逐例结果不存在")),
+    )
+
+    with pytest.raises(HTTPException) as captured:
+        asyncio.run(get_eval_run_case_detail(
+            run_id=run_id,
+            case_id=case_id,
+            identity=Identity(user_id="alice", tenant_id="tenant-a"),
+            actor=OperatorIdentity(role="super_admin", actor="user:alice"),
+        ))
+
+    assert captured.value.status_code == 404
+    assert "结果不存在" in captured.value.detail
 
 
 def test_import_preview_validates_without_creating_candidates(monkeypatch):
@@ -640,7 +815,11 @@ def test_suite_requires_a_published_evaluator_reference_and_supported_module():
     offline_quality = {**payload, "module": "travel-provider"}
     assert SuiteCreate.model_validate(offline_quality).module == "travel-provider"
 
-    unsupported = {**payload, "module": "planner"}
+    planner = {**payload, "module": "planner", "evaluator_versions": []}
+    with pytest.raises(ValidationError):
+        SuiteCreate.model_validate(planner)
+
+    unsupported = {**payload, "module": "e2e"}
     with pytest.raises(ValidationError):
         SuiteCreate.model_validate(unsupported)
 
@@ -947,6 +1126,8 @@ def test_non_rag_run_queues_without_a_corpus_snapshot(monkeypatch):
         body=EvalRunCreate(
             suite_version_id=suite_version_id,
             request_id="nonrag-run-123",
+            evaluation_target_id="travel-provider",
+            dataset_version_id=definition["dataset_version_id"],
         ),
         identity=Identity(user_id="1", tenant_id="default"),
         principal=None,
@@ -959,7 +1140,47 @@ def test_non_rag_run_queues_without_a_corpus_snapshot(monkeypatch):
     assert captured["permissions_digest"] is None
     assert "corpus_snapshot_id" not in captured["snapshot_json"]
     assert captured["snapshot_json"]["execution_semantics"] == "system_quality"
+    assert captured["snapshot_json"]["evaluation_target"] == {
+        "id": "travel-provider", "type": "provider",
+        "version": "legacy-travel-provider-v1", "assessment_kind": "simulation",
+    }
+    assert captured["snapshot_json"]["dataset_version_id"] == definition["dataset_version_id"]
     assert captured["snapshot_json"]["evaluator_definitions"][0]["adapter"] == "legacy-travel-provider-result-status-v1"
+
+
+@pytest.mark.parametrize("evaluation_mode", ["semantic", "ragas", "self+ragas"])
+def test_sql_run_rejects_online_mode_before_creating_or_queueing_run(monkeypatch, evaluation_mode):
+    import backend.app.api.routes.evaluation_v2 as routes
+
+    suite_version_id = uuid.uuid4()
+    dataset_version_id = uuid.uuid4()
+    monkeypatch.setattr(routes.repository, "get_run_definition", lambda *_args: {
+        "module": "sql",
+        "dataset_version_id": str(dataset_version_id),
+    })
+
+    def unexpected_write(*_args, **_kwargs):
+        pytest.fail("拒绝 SQL 在线模式时，不应创建 Run 或投递任务")
+
+    monkeypatch.setattr(routes.repository, "get_run_by_request", unexpected_write)
+    monkeypatch.setattr(routes.repository, "create_run", unexpected_write)
+
+    with pytest.raises(HTTPException) as captured:
+        asyncio.run(create_eval_run(
+            body=EvalRunCreate(
+                suite_version_id=suite_version_id,
+                evaluation_target_id="sql",
+                dataset_version_id=dataset_version_id,
+                evaluation_mode=evaluation_mode,
+                request_id="sql-online-mode-1",
+            ),
+            identity=Identity(user_id="1", tenant_id="default"),
+            principal=None,
+            actor=OperatorIdentity(role="super_admin", actor="user:1"),
+        ))
+
+    assert captured.value.status_code == 422
+    assert "尚未接入受控测试数据库查询" in captured.value.detail
 
 
 def test_evidence_anchor_is_derived_from_authorized_current_source(monkeypatch):
@@ -1241,6 +1462,44 @@ def test_legacy_ragas_generator_rejects_non_default_trusted_tenant():
         ))
 
     assert exc.value.status_code == 403
+
+
+def test_synthesis_requires_an_existing_target_dataset_before_queueing(monkeypatch):
+    from backend.app.api.routes import evaluation_imports as imports_api
+    from backend.evaluation_v2 import repository
+
+    payload = {
+        "snapshot_id": "a" * 24,
+        "manifest": {
+            "dataset_key": "rag_target_test",
+            "name": "目标题集测试",
+            "version": "1.0.0",
+            "module": "rag",
+        },
+        "count": 1,
+        "query_counts": {"single_hop_specific": 0, "multi_hop_abstract": 1, "multi_hop_specific": 0},
+        "dataset_query_counts": {"single_hop_specific": 0, "multi_hop_abstract": 1, "multi_hop_specific": 0},
+        "request_id": "target-test-0001",
+        "target_dataset_id": str(uuid.uuid4()),
+    }
+    with pytest.raises(ValidationError):
+        imports_api.SynthesisRequest.model_validate({
+            key: value for key, value in payload.items() if key != "target_dataset_id"
+        })
+
+    monkeypatch.setattr(repository, "get_dataset_domain", lambda *_args, **_kwargs: "sql")
+    monkeypatch.setattr(
+        "backend.evaluation.corpus_snapshots.load",
+        lambda *_args: pytest.fail("不兼容目标应在读取快照前拒绝"),
+    )
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(imports_api.synthesize_dataset(
+            body=imports_api.SynthesisRequest.model_validate(payload),
+            identity=Identity(user_id="1", tenant_id="default"),
+            operator=OperatorIdentity(role="super_admin", actor="user:1"),
+        ))
+    assert error.value.status_code == 422
+    assert "只能汇入 RAG 题集" in error.value.detail
 
 
 def test_golden_export_revalidates_evidence_and_records_audit(monkeypatch):

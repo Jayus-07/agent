@@ -49,6 +49,19 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class DatasetRename(StrictModel):
+    name: str = Field(min_length=1, max_length=160)
+    description: Optional[str] = Field(default=None, max_length=4000)
+
+
+class ProjectSuiteSync(StrictModel):
+    module: str = Field(min_length=1, max_length=64)
+    selection: Optional[str] = Field(default=None, max_length=160)
+    snapshot_id: str = Field(min_length=8, max_length=64)
+    daily_dataset_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
+    manual_dataset_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
+
+
 class DatasetCreate(StrictModel):
     dataset_key: str = Field(pattern=r"^[a-z][a-z0-9_-]{2,63}$")
     name: str = Field(min_length=1, max_length=160)
@@ -104,6 +117,9 @@ class EvidenceAnchorClaim(StrictModel):
     doc_version: str = Field(min_length=1, max_length=200)
     anchor_id: str | None = Field(default=None, min_length=1, max_length=200)
     quote: str = Field(min_length=1, max_length=8000)
+    snapshot_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{24}$")
+    source_file: str | None = Field(default=None, min_length=1, max_length=260)
+    source_content_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class FactEvidenceBinding(StrictModel):
@@ -165,7 +181,7 @@ class SuiteCreate(StrictModel):
     dataset_version_id: uuid.UUID
     version: str = Field(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")
     case_selection: dict[str, Any] = Field(default_factory=dict)
-    evaluator_versions: list[EvaluatorVersionRef] = Field(min_length=1, max_length=50)
+    evaluator_versions: list[EvaluatorVersionRef] = Field(min_length=0, max_length=50)
     metric_policy: dict[str, Any] = Field(default_factory=dict)
     security_policy: dict[str, Any] = Field(default_factory=dict)
     minimum_valid_samples: int = Field(ge=1, le=20000)
@@ -173,6 +189,10 @@ class SuiteCreate(StrictModel):
     @model_validator(mode="after")
     def enforce_config_size(self) -> "SuiteCreate":
         require_supported_runner_module(self.module)
+        if self.module == "planner" and self.evaluator_versions:
+            raise ValueError("Planner 使用内置计划契约评分，不绑定外部评分器")
+        if self.module != "planner" and not self.evaluator_versions:
+            raise ValueError("评测方案至少需要一个评分器版本")
         encoded = json.dumps(self.model_dump(mode="json"), ensure_ascii=False).encode("utf-8")
         if len(encoded) > 128 * 1024:
             raise ValueError("评测方案配置不得超过 128 KB")
@@ -183,7 +203,7 @@ class SuiteVersionCreate(StrictModel):
     dataset_version_id: uuid.UUID
     version: str = Field(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")
     case_selection: dict[str, Any] = Field(default_factory=dict)
-    evaluator_versions: list[EvaluatorVersionRef] = Field(min_length=1, max_length=50)
+    evaluator_versions: list[EvaluatorVersionRef] = Field(min_length=0, max_length=50)
     metric_policy: dict[str, Any] = Field(default_factory=dict)
     security_policy: dict[str, Any] = Field(default_factory=dict)
     minimum_valid_samples: int = Field(ge=1, le=20000)
@@ -247,15 +267,29 @@ class EvidenceSearchCreate(StrictModel):
     snapshot_id: str = Field(min_length=8, max_length=160)
     query: str = Field(min_length=1, max_length=200)
     top_k: int = Field(default=5, ge=1, le=10)
+    source_doc_id: str | None = Field(default=None, min_length=1, max_length=200)
+    source_file: str | None = Field(default=None, min_length=1, max_length=260)
+    source_content_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    @model_validator(mode="after")
+    def validate_source_filter(self) -> "EvidenceSearchCreate":
+        if (self.source_doc_id is None) != (self.source_file is None):
+            raise ValueError("来源筛选必须同时提供文档 ID 和文件名")
+        if self.source_content_hash and not self.source_doc_id:
+            raise ValueError("来源哈希筛选需要同时指定文档 ID 和文件名")
+        return self
 
 
 class EvalRunCreate(StrictModel):
     suite_version_id: uuid.UUID
+    evaluation_target_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,63}$")
+    dataset_version_id: uuid.UUID | None = None
     source: str = Field(default="manual", pattern=r"^[a-z][a-z0-9_-]{1,63}$")
     evaluation_mode: str = Field(
         default="self+ragas",
-        pattern=r"^(offline|semantic|ragas|self\+ragas)$",
+        pattern=r"^(offline|semantic|ragas|self\+ragas|sql_readonly|planner_live|cs_full_path_readonly|travel_live)$",
     )
+    sql_target_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     kb_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{1,63}$")
     request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
     subject_user_id: int | None = Field(default=None, gt=0)

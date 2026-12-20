@@ -12,6 +12,7 @@ from backend.evaluation.dataset.query_types import (
     RAGAS_MULTI_HOP_QUERY_TYPES,
     RAGAS_QUERY_TYPES,
 )
+from backend.shared.logger import logger
 
 _ARABIC_NUMBER_RE = re.compile(
     r"(?<!\d)(?P<number>[+-]?\d+(?:,\d{3})*(?:\.\d+)?)"
@@ -439,6 +440,32 @@ def generate(request: dict, *, boundary) -> dict:
     dataset_query_counts = validate_dataset_query_counts(
         query_counts, request.get("dataset_query_counts")
     )
+    tenant_id = str(request.get("tenant_id") or "").strip()
+    if not tenant_id:
+        raise PermissionError("评测生成任务缺少可信 tenant scope")
+    target_dataset_id = str(request.get("target_dataset_id") or "").strip()
+    if not target_dataset_id:
+        raise ValueError("请指定已存在的 RAG 汇入目标题集")
+    from backend.evaluation_v2 import repository
+
+    with repository._transaction(tenant_id) as (_conn, cur):
+        cur.execute(
+            """
+            SELECT dataset_id, dataset_key, name, domain
+            FROM evaluation_v2.eval_datasets
+            WHERE tenant_id = %s AND dataset_id = %s AND status = 'active'
+            """,
+            (tenant_id, target_dataset_id),
+        )
+        target_row = cur.fetchone()
+    if not target_row:
+        raise ValueError("指定的汇入目标题集不存在或不可用")
+    target_key = str(target_row["dataset_key"])
+    target_name = str(target_row["name"])
+    target_domain = str(target_row["domain"])
+    if target_domain != "rag":
+        raise ValueError("Ragas 生成结果只能汇入 RAG 题集")
+
     snapshot = load(request["snapshot_id"])
     validate_kb(snapshot["kb_id"])
     run_on_worker_loop(refresh_registry())
@@ -452,6 +479,13 @@ def generate(request: dict, *, boundary) -> dict:
     trace = trace_collector.start(
         question="生成评测候选", session_id=f"eval-synthesis-{task_id}", workflow_name="evaluation_synthesis"
     )
+    trace.tags["task_id"] = task_id
+    try:
+        from backend.services import task_service
+
+        task_service.set_trace_id(task_id, trace.id)
+    except Exception:  # noqa: BLE001 — Trace 关联失败不应阻断候选生成
+        logger.warning("[RAGAS] 任务 Trace 关联写入失败: %s", task_id, exc_info=True)
     root_span = trace_collector.start_span("evaluation_synthesis", name="生成待审核评测候选")
     started = time.monotonic()
     samples = []
@@ -527,7 +561,6 @@ def generate(request: dict, *, boundary) -> dict:
         validation = assets.validate_upload("synthetic.json", json.dumps(payload).encode(), {})
         if not validation["valid"]:
             raise ValueError(json.dumps(validation["errors"], ensure_ascii=False))
-        from backend.evaluation_v2 import repository
         from backend.rag.indexing.doc_registry import DocumentRegistry
 
         active_versions = {
@@ -548,17 +581,17 @@ def generate(request: dict, *, boundary) -> dict:
             active_versions=active_versions,
             dataset_query_counts=dataset_query_counts,
         )
-        tenant_id = str(request.get("tenant_id") or "").strip()
-        if not tenant_id:
-            raise PermissionError("评测生成任务缺少可信 tenant scope")
-        repository.ensure_dataset(
-            tenant_id,
-            request["actor"],
-            dataset_key=request["manifest"]["dataset_key"],
-            name=request["manifest"]["name"],
-            domain=request["manifest"].get("module", "rag"),
-            description=request["manifest"].get("description", ""),
-        )
+        # 只写入现有 RAG 题集的待核验候选，不创建新题集或旧版导入资产。
+        for candidate_payload in v2_payloads:
+            metadata = candidate_payload.get("metadata")
+            if isinstance(metadata, dict):
+                metadata["dataset_key"] = target_key
+                metadata["dataset_name"] = target_name
+                metadata["dataset_id"] = target_dataset_id
+            source_ref = candidate_payload.get("source_ref")
+            if isinstance(source_ref, dict):
+                source_ref["dataset_key"] = target_key
+                source_ref["target_dataset_id"] = target_dataset_id
         v2_candidates = repository.create_candidates_bulk(
             tenant_id,
             request["actor"],
@@ -566,27 +599,15 @@ def generate(request: dict, *, boundary) -> dict:
             payloads=v2_payloads,
             request_id=task_id,
         )
-        result = assets.create_import(validation, request["actor"])
-        assets.write_once(
-            "lineage",
-            result["import_id"],
-            {
-                "source_type": "ragas",
-                "snapshot_id": snapshot["snapshot_id"],
-                "task_id": task_id,
-                "actor": request["actor"],
-                "generation_method": "ragas_mixed",
-                "query_counts": query_counts,
-                "dataset_query_counts": dataset_query_counts,
-                "created_at": assets.now(),
-            },
-        )
         return {
-            "import_id": result["import_id"],
-            "case_count": result["case_count"],
+            "case_count": len(v2_candidates),
             "review": "pending_review",
-            "v2_dataset_key": request["manifest"]["dataset_key"],
+            "target_dataset_id": target_dataset_id,
+            "target_dataset_key": target_key,
+            "target_dataset_name": target_name,
+            "v2_dataset_key": target_key,
             "v2_candidate_count": len(v2_candidates),
+            "candidate_ids": [str(item["candidate_id"]) for item in v2_candidates],
             "query_counts": query_counts,
             "dataset_query_counts": dataset_query_counts,
         }

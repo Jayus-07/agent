@@ -73,3 +73,29 @@ def test_unsupported_live_case_invalidates_mixed_report_even_if_cached_pass():
     assert verdict.validity is RunValidity.INVALID_ENV
     assert verdict.invalid_reason == "live_evaluator_unsupported"
     assert verdict.detail["case_ids"] == ["TP-001"]
+
+
+def test_existing_provider_dataset_executes_all_eight_offline_probes():
+    from backend.evaluation.dataset import load_dataset
+
+    results = travel_provider._run_travel_provider(load_dataset("travel-provider"), live=False)
+
+    assert len(results) == 8
+    assert {result.status for result in results} == {"pass"}
+    quota = next(result for result in results if result.case_id == "P-07")
+    assert quota.actual["status"] == "rate_limited"
+
+
+def test_broken_probe_is_execution_error_not_quality_failure(monkeypatch):
+    def fail():
+        raise AttributeError("internal debug context")
+
+    monkeypatch.setitem(travel_provider._PROBES, "broken_probe", (fail, "success"))
+    case = SimpleNamespace(
+        id="TP-ERROR", expected={"status": "success"}, metadata={"probe": "broken_probe"},
+    )
+    [result] = travel_provider._run_travel_provider([case], live=False)
+
+    assert result.status == "error"
+    assert result.actual == {}
+    assert "internal debug context" not in (result.error_msg or "")

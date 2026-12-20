@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_
 from backend.app.api.deps import OperatorIdentity, require_user_actor
 from backend.app.api.identity import Identity, require_principal, require_product_identity
 from backend.evaluation_v2 import repository
+from backend.evaluation_v2.targets import evaluation_target_for_module
 from backend.evaluation_v2.capabilities import (
     UnsupportedRunnerCapabilityError,
     require_supported_runner_module,
@@ -145,7 +146,13 @@ async def list_suites(
                 "module": item.get("module", ""),
                 "version": item.get("suite_version", ""),
                 "dataset_version": item.get("dataset_version", ""),
+                "dataset_version_id": item.get("dataset_version_id"),
                 "dataset_id": item.get("dataset_id"),
+                "dataset_name": item.get("dataset_name"),
+                "evaluation_target": (
+                    evaluation_target_for_module(str(item.get("module") or ""))
+                    if item.get("suite_version_id") else None
+                ),
                 "dataset_hash": item.get("dataset_hash", ""),
                 "case_ids": case_ids,
                 "case_count": len(case_ids),
@@ -171,6 +178,7 @@ async def list_suites(
                     "source": "legacy_unverified",
                     "read_only": True,
                     "status": "legacy_unverified",
+                    "evaluation_target": None,
                 }
                 for item in _suite_items()
             ]

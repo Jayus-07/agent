@@ -7,8 +7,21 @@ from backend.evaluation.runner import evaluate_planner_offline
 
 
 def _run_planner(cases: list[TestCase], **kwargs) -> list[EvalResult]:
-    """Planner Live runner — 无缓存调用并验证完整执行计划契约。"""
+    """只调用 Planner 生成计划并校验，不进入工作流执行器或调用计划内工具。"""
     results: list[EvalResult] = []
+
+    def append_result(result: EvalResult) -> None:
+        """只带出运行上下文中已有的 Trace；没有时保持为空。"""
+        try:
+            from backend.observability.llm_usage_store import current_usage_attribution
+
+            trace_id = str(current_usage_attribution().get("trace_id") or "").strip()
+        except Exception:
+            trace_id = ""
+        if trace_id:
+            result.actual = {**result.actual, "trace_id": trace_id}
+        results.append(result)
+
     try:
         from backend.agents.planner import planner_node
         from backend.agents.planner.planner import _planner_evaluation_error
@@ -33,7 +46,7 @@ def _run_planner(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                 status = outcome.get("status")
                 if status == "error":
                     error_code = str(outcome.get("error_code") or "unknown")
-                    results.append(EvalResult(
+                    append_result(EvalResult(
                         case_id=case.id, module="planner", status="error",
                         expected=case.expected,
                         actual={"planner_outcome": public_outcome},
@@ -44,7 +57,7 @@ def _run_planner(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                     continue
 
                 if status == "invalid_output":
-                    results.append(EvalResult(
+                    append_result(EvalResult(
                         case_id=case.id, module="planner", status="fail",
                         expected=case.expected,
                         actual={"planner_outcome": public_outcome},
@@ -68,7 +81,7 @@ def _run_planner(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                     result.error_msg = "空模型计划触发运行时兜底，不能作为模型通过样本"
                     result.actual["planner_outcome"] = public_outcome
                     result.duration_ms = int((time.time() - t0) * 1000)
-                    results.append(result)
+                    append_result(result)
                     continue
 
                 if status != "success" or outcome.get("source") != "model":
@@ -79,7 +92,7 @@ def _run_planner(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                         "error_category": "runtime",
                         "error_code": "non_model_live_result",
                     }
-                    results.append(EvalResult(
+                    append_result(EvalResult(
                         case_id=case.id, module="planner", status="error",
                         expected=case.expected,
                         actual={"planner_outcome": outcome},
@@ -96,11 +109,11 @@ def _run_planner(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                     case.id, case.expected, actual_plan=actual_plan)
                 result.actual["planner_outcome"] = public_outcome
                 result.duration_ms = int((time.time() - t0) * 1000)
-                results.append(result)
+                append_result(result)
             except Exception as e:
                 outcome = _planner_evaluation_error(e)
                 error_code = str(outcome.get("error_code") or "unknown")
-                results.append(EvalResult(
+                append_result(EvalResult(
                     case_id=case.id, module="planner", status="error",
                     expected=case.expected,
                     actual={"planner_outcome": outcome},

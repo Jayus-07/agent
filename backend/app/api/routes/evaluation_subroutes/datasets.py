@@ -88,6 +88,55 @@ async def download_import_template(
     )
 
 
+@router.post("/project-suites/sync")
+async def sync_project_suite(
+    body: ProjectSuiteSync,
+    identity: Identity = Depends(require_product_identity),
+    actor: OperatorIdentity = Depends(require_user_actor),
+    principal=Depends(require_principal),
+):
+    """项目题集一键同步：自动核验通过的题发布为日常回归新版本，失败题转入人工错题集。"""
+    _role(actor, "admin")
+    from backend.evaluation.corpus_snapshots import load as load_snapshot
+
+    try:
+        snapshot = await asyncio.to_thread(load_snapshot, body.snapshot_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "知识库快照不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    from backend.rag.authz import RagAuthorization, RagAuthorizationError
+
+    snapshot_kb = str(snapshot.get("kb_id") or "")
+    snapshot_tenant = str(snapshot.get("tenant_id") or "")
+    try:
+        authorization = await asyncio.to_thread(RagAuthorization.build, principal)
+    except RagAuthorizationError as exc:
+        raise HTTPException(403, "授权服务暂不可用，已拒绝操作") from exc
+    if snapshot_tenant and snapshot_tenant != principal.tenant_id:
+        raise HTTPException(403, "没有该知识库快照的检索权限")
+    if not snapshot_kb or not authorization.can_search_kb(snapshot_kb):
+        raise HTTPException(403, "没有该知识库快照的检索权限")
+
+    from backend.evaluation_v2.project_sync import sync_project_suite as run_sync
+
+    try:
+        return await asyncio.to_thread(
+            run_sync,
+            identity.tenant_id,
+            actor.actor,
+            module=body.module,
+            selection=body.selection,
+            snapshot=snapshot,
+            snapshot_id=body.snapshot_id,
+            daily_dataset_id=body.daily_dataset_id,
+            manual_dataset_id=body.manual_dataset_id,
+            principal=principal,
+        )
+    except Exception as exc:  # noqa: BLE001 — API 输出不泄漏数据库细节
+        _safe_error(exc)
+
+
 @router.post("/datasets/evidence-search")
 async def search_dataset_evidence(
     body: EvidenceSearchCreate,
@@ -131,15 +180,46 @@ async def search_dataset_evidence(
         raise HTTPException(403, "没有该知识库快照的检索权限")
     if not snapshot_kb or not authorization.can_search_kb(snapshot_kb):
         raise HTTPException(403, "没有该知识库快照的检索权限")
+    documents = [
+        row for row in (snapshot.get("documents") or []) if isinstance(row, dict)
+    ]
     fulltext = snapshot.get("fulltext") or []
+    if body.source_doc_id:
+        source_matches = [
+            row for row in documents
+            if str(row.get("doc_id") or "") == body.source_doc_id
+            and str(row.get("file_name") or "") == body.source_file
+            and (
+                not body.source_content_hash
+                or str(row.get("file_hash") or "").lower() == body.source_content_hash
+            )
+        ]
+        if len(source_matches) != 1:
+            raise HTTPException(409, "所选快照中的来源文件、哈希或版本无法唯一匹配")
+        fulltext = [
+            row for row in fulltext
+            if str(row.get("doc_id") or "") == body.source_doc_id
+        ]
     items = await asyncio.to_thread(search_evidence, fulltext, body.query, body.top_k)
-    version_by_doc = {
-        str(row.get("doc_id")): str(row.get("version_id") or row.get("active_generation") or row.get("index_generation") or "")
-        for row in (snapshot.get("documents") or [])
-        if isinstance(row, dict) and row.get("doc_id")
-    }
+    documents_by_doc: dict[str, list[dict[str, Any]]] = {}
+    for row in documents:
+        doc_id = str(row.get("doc_id") or "")
+        if doc_id:
+            documents_by_doc.setdefault(doc_id, []).append(row)
     for item in items:
-        item["doc_version"] = version_by_doc.get(item["doc_id"], "")
+        doc_matches = documents_by_doc.get(str(item.get("doc_id") or ""), [])
+        if len(doc_matches) != 1:
+            continue
+        document = doc_matches[0]
+        item["doc_version"] = str(
+            document.get("version_id")
+            or document.get("active_generation")
+            or document.get("index_generation")
+            or ""
+        )
+        item["source_file"] = str(document.get("file_name") or "")
+        item["source_content_hash"] = str(document.get("file_hash") or "").lower()
+        item["snapshot_id"] = body.snapshot_id
     return {
         "snapshot_id": body.snapshot_id,
         "kb_id": str(snapshot.get("kb_id") or ""),
@@ -182,6 +262,78 @@ async def create_dataset(
             name=body.name,
             domain=body.domain,
             description=body.description,
+        )
+    except Exception as exc:  # noqa: BLE001 — API 输出不泄漏数据库细节
+        _safe_error(exc)
+
+
+@router.put("/datasets/{dataset_id}")
+async def rename_dataset(
+    dataset_id: str,
+    body: DatasetRename,
+    identity: Identity = Depends(require_product_identity),
+    actor: OperatorIdentity = Depends(require_user_actor),
+):
+    """更新数据集显示名/说明；dataset_key 与版本、运行引用不变。"""
+    _role(actor, "admin")
+    try:
+        uuid.UUID(dataset_id)
+    except ValueError as exc:
+        raise HTTPException(422, "数据集标识必须是 UUID") from exc
+    try:
+        return await asyncio.to_thread(
+            repository.rename_dataset,
+            identity.tenant_id,
+            actor.actor,
+            dataset_id=dataset_id,
+            name=body.name,
+            description=body.description,
+        )
+    except Exception as exc:  # noqa: BLE001 — API 输出不泄漏数据库细节
+        _safe_error(exc)
+
+
+@router.delete("/datasets/{dataset_id}")
+async def delete_dataset(
+    dataset_id: str,
+    identity: Identity = Depends(require_product_identity),
+    actor: OperatorIdentity = Depends(require_user_actor),
+):
+    """删除一套评测数据集及其从属内容（草稿与已发布均可删）；历史 Run 不受影响。"""
+    _role(actor, "admin")
+    try:
+        uuid.UUID(dataset_id)
+    except ValueError as exc:
+        raise HTTPException(422, "数据集标识必须是 UUID") from exc
+    try:
+        return await asyncio.to_thread(
+            repository.delete_dataset,
+            identity.tenant_id,
+            actor.actor,
+            dataset_id=dataset_id,
+        )
+    except Exception as exc:  # noqa: BLE001 — API 输出不泄漏数据库细节
+        _safe_error(exc)
+
+
+@router.post("/datasets/{dataset_id}/archive")
+async def archive_dataset(
+    dataset_id: str,
+    identity: Identity = Depends(require_product_identity),
+    actor: OperatorIdentity = Depends(require_user_actor),
+):
+    """软归档题集，保留版本、候选、正式用例、方案和评测运行历史。"""
+    _role(actor, "admin")
+    try:
+        uuid.UUID(dataset_id)
+    except ValueError as exc:
+        raise HTTPException(422, "数据集标识必须是 UUID") from exc
+    try:
+        return await asyncio.to_thread(
+            repository.archive_dataset,
+            identity.tenant_id,
+            actor.actor,
+            dataset_id=dataset_id,
         )
     except Exception as exc:  # noqa: BLE001 — API 输出不泄漏数据库细节
         _safe_error(exc)
@@ -545,7 +697,13 @@ async def review_candidate(
 ):
     _role(actor, "admin")
     expected = body.expected
-    evidence_claims = [item.model_dump(mode="json") for item in body.evidence]
+    evidence_claims = []
+    for item in body.evidence:
+        claim = item.model_dump(mode="json")
+        for optional_field in ("snapshot_id", "source_file", "source_content_hash"):
+            if claim.get(optional_field) is None:
+                claim.pop(optional_field, None)
+        evidence_claims.append(claim)
     clean_claims, evidence_changed = sanitize_candidate_payload(evidence_claims)
     if expected is not None:
         expected, expected_changed = sanitize_candidate_payload(expected)
@@ -583,6 +741,10 @@ async def review_candidate(
                     clean_claims,
                     actor.actor,
                     resolve_principal(request),
+                )
+                _validate_imported_source_binding(
+                    context["payload"], clean_claims, evidence,
+                    source_kind=str(context.get("source_kind") or ""),
                 )
                 quality_checks = validate_ragas_candidate_review(
                     payload=context["payload"],
@@ -632,6 +794,134 @@ async def review_candidate(
         )
     except Exception as exc:  # noqa: BLE001 — API 输出不泄漏数据库细节
         _safe_error(exc)
+
+
+def _validate_imported_source_binding(
+    payload: dict[str, Any],
+    claims: list[dict[str, Any]],
+    verified: list[dict[str, Any]],
+    *,
+    source_kind: str,
+) -> None:
+    """让带原件指纹的导入题只能批准到同 KB、同文件和唯一快照锚点。"""
+    if source_kind != "import":
+        return
+    proposed_facts = payload.get("proposed_facts") or []
+    first_expected = (
+        proposed_facts[0]
+        if proposed_facts and isinstance(proposed_facts[0], dict)
+        else {}
+    )
+    if first_expected.get("behavior") == "refuse" and not (
+        payload.get("proposed_evidence") or claims
+    ):
+        return
+    metadata = payload.get("metadata") or {}
+    tags = metadata.get("tags") if isinstance(metadata, dict) else []
+    if not isinstance(tags, list):
+        raise ValueError("导入题缺少来源标记，保持待核验")
+    tag_values: dict[str, set[str]] = {}
+    for tag in tags:
+        if not isinstance(tag, str) or ":" not in tag:
+            continue
+        key, value = tag.split(":", 1)
+        if key in {"source_kb", "source_file_sha256"} and value.strip():
+            tag_values.setdefault(key, set()).add(value.strip())
+    source_kbs = tag_values.get("source_kb", set())
+    source_hashes = {value.lower() for value in tag_values.get("source_file_sha256", set())}
+    if len(source_kbs) != 1 or len(source_hashes) != 1:
+        raise ValueError("导入题缺少唯一来源知识库或文件哈希，保持待核验")
+    expected_sources = payload.get("proposed_evidence") or []
+    source_pairs = {
+        (str(item.get("doc_id") or ""), str(item.get("source_file") or ""))
+        for item in expected_sources if isinstance(item, dict)
+    }
+    if len(source_pairs) != 1 or len(claims) != 1 or len(verified) != 1:
+        raise ValueError("导入题来源或证据锚点无法唯一对应，保持待核验")
+    expected_doc_id, expected_file = next(iter(source_pairs))
+    claim = claims[0]
+    checked = verified[0]
+    expected_kb = next(iter(source_kbs))
+    expected_hash = next(iter(source_hashes))
+    if (
+        str(claim.get("kb_id") or "") != expected_kb
+        or str(claim.get("doc_id") or "") != expected_doc_id
+        or str(claim.get("source_file") or "") != expected_file
+        or str(claim.get("source_content_hash") or "").lower() != expected_hash
+        or str(checked.get("kb_id") or "") != expected_kb
+        or str(checked.get("doc_id") or "") != expected_doc_id
+        or str(checked.get("doc_version") or "") != str(claim.get("doc_version") or "")
+        or str(checked.get("anchor_id") or "") != str(claim.get("anchor_id") or "")
+        or str(checked.get("snapshot_id") or "") != str(claim.get("snapshot_id") or "")
+        or str(checked.get("source_file") or "") != expected_file
+        or str(checked.get("source_content_hash") or "").lower() != expected_hash
+        or not claim.get("snapshot_id")
+    ):
+        raise ValueError("证据与导入原件的知识库、文件名或哈希不一致")
+    from backend.evaluation.corpus_snapshots import load as load_corpus_snapshot
+
+    snapshot = load_corpus_snapshot(str(claim["snapshot_id"]))
+    if str(snapshot.get("snapshot_id") or "") != str(claim["snapshot_id"]):
+        raise ValueError("证据快照标识不一致，保持待核验")
+    if str(snapshot.get("kb_id") or "") != expected_kb:
+        raise ValueError("证据快照不属于题目声明的来源知识库")
+    snapshot_documents = [
+        item for item in (snapshot.get("documents") or [])
+        if isinstance(item, dict)
+    ]
+    source_documents = [
+        item for item in snapshot_documents
+        if str(item.get("file_name") or "") == expected_file
+        and str(item.get("file_hash") or "").lower() == expected_hash
+    ]
+    expected_document = [
+        item for item in source_documents
+        if str(item.get("doc_id") or "") == expected_doc_id
+        and str(
+            item.get("version_id")
+            or item.get("active_generation")
+            or item.get("index_generation")
+            or ""
+        ) == str(claim.get("doc_version") or "")
+    ]
+    if len(source_documents) != 1 or len(expected_document) != 1:
+        raise ValueError("快照中文件、版本或文档 ID 多重匹配，保持待核验")
+    proposed = expected_sources[0]
+    proposed_quote = base._normalize_evidence_text(proposed.get("quote") or "")
+    required_facts = [
+        base._normalize_evidence_text(value)
+        for value in first_expected.get("required_facts", [])
+        if str(value).strip()
+    ]
+    if not proposed_quote and not required_facts:
+        raise ValueError("导入题缺少可核验的原文或必需事实，保持待核验")
+    snapshot_chunks = [
+        item for item in (snapshot.get("fulltext") or [])
+        if isinstance(item, dict) and str(item.get("doc_id") or "") == expected_doc_id
+    ]
+    def contains_expected_source(content: Any) -> bool:
+        normalized_content = base._normalize_evidence_text(content or "")
+        if proposed_quote:
+            return proposed_quote in normalized_content and all(
+                fact in normalized_content for fact in required_facts
+            )
+        return bool(required_facts) and all(
+            fact in normalized_content for fact in required_facts
+        )
+
+    matching_chunks = [
+        item for item in snapshot_chunks
+        if contains_expected_source(item.get("content"))
+    ]
+    if len(matching_chunks) != 1 or str(
+        matching_chunks[0].get("chunk_id") or ""
+    ) != str(claim.get("anchor_id") or ""):
+        raise ValueError("原文在来源快照中没有唯一稳定锚点，保持待核验")
+    snapshot_anchor_hash = hashlib.sha256(
+        str(matching_chunks[0].get("content") or "").encode("utf-8")
+    ).hexdigest()
+    if snapshot_anchor_hash != str(checked.get("anchor_text_hash") or ""):
+        raise ValueError("快照锚点与当前发布文档片段不一致")
 
 
 @router.post("/datasets/{dataset_id}/versions", status_code=201)

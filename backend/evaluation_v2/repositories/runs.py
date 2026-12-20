@@ -34,7 +34,9 @@ from backend.evaluation_v2.repositories.base import (
     _delegate,
 )
 
-def get_run_definition(tenant_id: str, suite_version_id: str) -> dict[str, Any]:
+def get_run_definition(
+    tenant_id: str, suite_version_id: str, allow_archived: bool = False,
+) -> dict[str, Any]:
     """读取已发布 Suite 的不可变执行定义与选定修订。"""
     tenant_id = _tenant(tenant_id)
     from backend.evaluation_v2.capabilities import (
@@ -46,11 +48,12 @@ def get_run_definition(tenant_id: str, suite_version_id: str) -> dict[str, Any]:
         cur.execute(
             """
             SELECT s.suite_id, s.suite_key, s.name AS suite_name, s.module,
+                   s.status AS suite_status, d.status AS dataset_status,
                    sv.suite_version_id, sv.version AS suite_version,
                    sv.dataset_version_id, sv.case_selection, sv.evaluator_versions,
                    sv.metric_policy, sv.security_policy, sv.minimum_valid_samples,
                    sv.snapshot_hash AS suite_hash,
-                   d.domain AS dataset_domain,
+                   d.domain AS dataset_domain, d.name AS dataset_name,
                    dv.dataset_id, dv.version AS dataset_version,
                    dv.content_hash AS dataset_hash
             FROM evaluation_v2.eval_suite_versions AS sv
@@ -69,6 +72,11 @@ def get_run_definition(tenant_id: str, suite_version_id: str) -> dict[str, Any]:
         definition = _dict(cur.fetchone())
         if not definition:
             raise RepositoryNotFoundError("已发布评测方案版本不存在")
+        if not allow_archived and (
+            definition["suite_status"] == "archived"
+            or definition["dataset_status"] == "archived"
+        ):
+            raise RepositoryNotFoundError("评测方案或题集已归档，不能创建新的运行")
         require_supported_runner_module(str(definition["module"]))
         require_dataset_domain_match(
             str(definition["module"]), str(definition["dataset_domain"]),
@@ -325,6 +333,10 @@ def _real_get_run(tenant_id: str, run_id: str) -> dict[str, Any]:
             SELECT r.run_id, r.tenant_id, r.suite_version_id, r.corpus_snapshot_id,
                    r.request_id, r.job_status, r.gate_verdict, r.gate_reason,
                    r.snapshot_json, r.env_hash, r.total_cases, r.completed_cases,
+                   r.snapshot_json->'evaluation_target' AS evaluation_target,
+                   r.snapshot_json->>'dataset_version_id' AS dataset_version_id,
+                   r.snapshot_json->>'dataset_version' AS dataset_version,
+                   r.snapshot_json->>'dataset_name' AS dataset_name,
                    r.passed_cases, r.cost_amount, r.cost_currency, r.invalid_reason,
                    r.created_by, r.created_at, r.started_at, r.finished_at,
                    s.suite_id, s.suite_key, s.name AS suite_name, s.module,
@@ -353,7 +365,10 @@ def list_runs(*args, **kwargs) -> list[dict[str, Any]]:
     return fn(*args, **kwargs)
 
 
-def _real_list_runs(tenant_id: str, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+def _real_list_runs(
+    tenant_id: str, *, limit: int = 50, offset: int = 0,
+    evaluation_target_id: str | None = None,
+) -> list[dict[str, Any]]:
     tenant_id = _tenant(tenant_id)
     with _transaction(tenant_id) as (_conn, cur):
         cur.execute(
@@ -366,6 +381,10 @@ def _real_list_runs(tenant_id: str, *, limit: int = 50, offset: int = 0) -> list
                    r.snapshot_json->>'evaluation_mode' AS evaluation_mode,
                    r.snapshot_json->>'source' AS source,
                    r.snapshot_json->'prompt_versions' AS prompt_versions,
+                   r.snapshot_json->'evaluation_target' AS evaluation_target,
+                   r.snapshot_json->>'dataset_version_id' AS dataset_version_id,
+                   r.snapshot_json->>'dataset_version' AS dataset_version,
+                   r.snapshot_json->>'dataset_name' AS dataset_name,
                    r.created_by, r.created_at, r.started_at, r.finished_at
             FROM evaluation_v2.eval_runs AS r
             JOIN evaluation_v2.eval_suite_versions AS sv
@@ -373,10 +392,11 @@ def _real_list_runs(tenant_id: str, *, limit: int = 50, offset: int = 0) -> list
             JOIN evaluation_v2.eval_suites AS s
               ON s.tenant_id = sv.tenant_id AND s.suite_id = sv.suite_id
             WHERE r.tenant_id = %s
+              AND (%s::text IS NULL OR r.snapshot_json->'evaluation_target'->>'id' = %s)
             ORDER BY r.created_at DESC, r.run_id DESC
             LIMIT %s OFFSET %s
             """,
-            (tenant_id, limit, offset),
+            (tenant_id, evaluation_target_id, evaluation_target_id, limit, offset),
         )
         return [_dict(row) for row in cur.fetchall()]
 
@@ -426,6 +446,8 @@ def _normalize_ledger_row(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "run_id": str(row.get("run_id") or ""),
         "suite_version_id": "",
+        "evaluation_target": None,
+        "dataset_version_id": None,
         "suite_key": module or "cli",
         "suite_name": f"{module.upper() if module else 'CLI'} (CLI/门禁)",
         "module": module,
@@ -491,9 +513,12 @@ def _real_list_runs_unified(
     limit: int = 50,
     offset: int = 0,
     include_ledger: bool = True,
+    evaluation_target_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """双轨收口统一运行列表查询：混排 V2 原生评测与 CLI/发布门禁记录。"""
     tenant_id = _tenant(tenant_id)
+    if evaluation_target_id:
+        return list_runs(tenant_id, limit=limit, offset=offset, evaluation_target_id=evaluation_target_id)
     v2_runs = list_runs(tenant_id, limit=limit + offset, offset=0)
     if not include_ledger:
         return v2_runs[offset : offset + limit]
@@ -592,6 +617,8 @@ def get_run_unified(tenant_id: str, run_id: str) -> dict[str, Any]:
             "run_id": run_id,
             "tenant_id": tenant_id,
             "suite_version_id": "",
+            "evaluation_target": None,
+            "dataset_version_id": None,
             "suite_key": report.module,
             "suite_name": f"{report.module.upper()} (报告文件)",
             "module": report.module,
@@ -679,7 +706,12 @@ def get_domain_overview(tenant_id: str) -> dict[str, dict[str, Any]]:
         if not cur_time or t > cur_time:
             total = int(r.get("total_cases") or 0)
             passed = int(r.get("passed_cases") or 0)
-            pass_rate = round(passed / total, 4) if total > 0 else None
+            gate_verdict = str(r.get("gate_verdict") or "").upper()
+            pass_rate = (
+                round(passed / total, 4)
+                if total > 0 and gate_verdict in {"PASS", "FAIL"}
+                else None
+            )
             is_running = str(r.get("job_status") or "") in {"running", "queued", "preparing", "aggregating"}
             result[d] = {
                 "domain": d,
@@ -689,8 +721,10 @@ def get_domain_overview(tenant_id: str) -> dict[str, dict[str, Any]]:
                 "source": r.get("source") or ("v2" if r.get("suite_version_id") else "ledger"),
                 "run_id": str(r.get("run_id") or ""),
                 "total_cases": total,
+                "completed_cases": int(r.get("completed_cases") or 0),
                 "passed_cases": passed,
                 "status": str(r.get("job_status") or ""),
+                "gate_verdict": gate_verdict or None,
             }
 
     return result
@@ -784,99 +818,103 @@ def append_run_results(
 ) -> dict[str, int]:
     tenant_id = _tenant(tenant_id)
     with _transaction(tenant_id) as (_conn, cur):
-        cur.execute(
-            "SELECT snapshot_json FROM evaluation_v2.eval_runs WHERE tenant_id = %s AND run_id = %s FOR SHARE",
-            (tenant_id, run_id),
-        )
-        run = _dict(cur.fetchone())
-        if not run:
-            raise RepositoryNotFoundError("评测运行不存在")
-        snapshot = run["snapshot_json"]
-        if isinstance(snapshot, str):
-            snapshot = json.loads(snapshot)
-        case_revisions = {
-            str(item["case_id"]): int(item["case_revision"])
-            for item in snapshot.get("cases", [])
+        return _append_run_results(cur, tenant_id, actor, run_id, results)
+
+
+def _append_run_results(cur, tenant_id: str, actor: str, run_id: str, results: list[dict[str, Any]]) -> dict[str, int]:
+    cur.execute(
+        "SELECT snapshot_json FROM evaluation_v2.eval_runs WHERE tenant_id = %s AND run_id = %s FOR SHARE",
+        (tenant_id, run_id),
+    )
+    run = _dict(cur.fetchone())
+    if not run:
+        raise RepositoryNotFoundError("评测运行不存在")
+    snapshot = run["snapshot_json"]
+    if isinstance(snapshot, str):
+        snapshot = json.loads(snapshot)
+    case_revisions = {
+        str(item["case_id"]): int(item["case_revision"])
+        for item in snapshot.get("cases", [])
+    }
+    if len(results) > len(case_revisions):
+        raise ValueError("逐例结果超过运行快照样本数")
+    inserted = 0
+    for result in results:
+        case_id = str(uuid.UUID(str(result["case_id"])))
+        revision = case_revisions.get(case_id)
+        if revision is None:
+            raise ValueError("逐例结果包含不属于运行快照的用例")
+        status = result.get("status")
+        if status not in {"pass", "fail", "error", "skip"}:
+            raise ValueError("逐例结果状态无效")
+        payload = {
+            "result_status": status,
+            "scores": result.get("scores") or {},
+            "failure_stage": str(result.get("failure_stage") or "")[:40],
+            "latency_ms": result.get("latency_ms"),
+            "cost_amount": result.get("cost_amount"),
+            "cost_currency": result.get("cost_currency"),
+            "trace_id": str(result.get("trace_id") or "")[:160],
+            "artifact_uri": str(result.get("artifact_uri") or ""),
         }
-        if len(results) > len(case_revisions):
-            raise ValueError("逐例结果超过运行快照样本数")
-        inserted = 0
-        for result in results:
-            case_id = str(uuid.UUID(str(result["case_id"])))
-            revision = case_revisions.get(case_id)
-            if revision is None:
-                raise ValueError("逐例结果包含不属于运行快照的用例")
-            status = result.get("status")
-            if status not in {"pass", "fail", "error", "skip"}:
-                raise ValueError("逐例结果状态无效")
-            payload = {
-                "result_status": status,
-                "scores": result.get("scores") or {},
-                "failure_stage": str(result.get("failure_stage") or "")[:40],
-                "latency_ms": result.get("latency_ms"),
-                "cost_amount": result.get("cost_amount"),
-                "cost_currency": result.get("cost_currency"),
-                "trace_id": str(result.get("trace_id") or "")[:160],
-                "artifact_uri": str(result.get("artifact_uri") or ""),
-            }
-            cur.execute(
-                """
-                INSERT INTO evaluation_v2.eval_case_results
-                    (tenant_id, run_id, case_id, case_revision, result_status,
-                     scores_json, actual_artifact_uri, trace_id, failure_stage,
-                     latency_ms, cost_amount, cost_currency)
-                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s,
-                        %s::numeric, %s)
-                ON CONFLICT (tenant_id, run_id, case_id) DO NOTHING
-                RETURNING result_id
-                """,
-                (
-                    tenant_id, run_id, case_id, revision, status,
-                    canonical_json(payload["scores"]), payload["artifact_uri"],
-                    payload["trace_id"], payload["failure_stage"], payload["latency_ms"],
-                    payload["cost_amount"], payload["cost_currency"],
-                ),
-            )
-            row = cur.fetchone()
-            if row is not None:
-                inserted += 1
-                continue
-            cur.execute(
-                """
-                SELECT result_status, scores_json, failure_stage, latency_ms,
-                       cost_amount, cost_currency, trace_id, actual_artifact_uri
-                FROM evaluation_v2.eval_case_results
-                WHERE tenant_id = %s AND run_id = %s AND case_id = %s
-                """,
-                (tenant_id, run_id, case_id),
-            )
-            existing = _dict(cur.fetchone())
-            if not existing or content_hash({
-                "result_status": existing["result_status"],
-                "scores": existing["scores_json"],
-                "failure_stage": existing["failure_stage"],
-                "latency_ms": existing["latency_ms"],
-                "cost_amount": str(existing["cost_amount"]) if existing["cost_amount"] is not None else None,
-                "cost_currency": existing["cost_currency"],
-                "trace_id": existing["trace_id"],
-                "artifact_uri": existing["actual_artifact_uri"],
-            }) != content_hash(payload):
-                raise RepositoryConflictError("同一运行的逐例结果不一致，拒绝覆盖已保存结果")
         cur.execute(
             """
-            SELECT COUNT(*) AS completed,
-                   COUNT(*) FILTER (WHERE result_status = 'pass') AS passed
-            FROM evaluation_v2.eval_case_results
-            WHERE tenant_id = %s AND run_id = %s
+            INSERT INTO evaluation_v2.eval_case_results
+                (tenant_id, run_id, case_id, case_revision, result_status,
+                 scores_json, actual_artifact_uri, trace_id, failure_stage,
+                 latency_ms, cost_amount, cost_currency)
+            VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s,
+                    %s::numeric, %s)
+            ON CONFLICT (tenant_id, run_id, case_id) DO NOTHING
+            RETURNING result_id
             """,
-            (tenant_id, run_id),
+            (
+                tenant_id, run_id, case_id, revision, status,
+                canonical_json(payload["scores"]), payload["artifact_uri"],
+                payload["trace_id"], payload["failure_stage"], payload["latency_ms"],
+                payload["cost_amount"], payload["cost_currency"],
+            ),
         )
-        counts = _dict(cur.fetchone())
-        _record_audit(
-            cur, tenant_id, actor, "run.results_appended", "run", str(run_id),
-            details={"inserted": inserted, "completed": counts["completed"]},
+        row = cur.fetchone()
+        if row is not None:
+            inserted += 1
+            continue
+        cur.execute(
+            """
+            SELECT result_status, scores_json, failure_stage, latency_ms,
+                   cost_amount, cost_currency, trace_id, actual_artifact_uri
+            FROM evaluation_v2.eval_case_results
+            WHERE tenant_id = %s AND run_id = %s AND case_id = %s
+            """,
+            (tenant_id, run_id, case_id),
         )
-        return {"inserted": inserted, "completed": counts["completed"], "passed": counts["passed"]}
+        existing = _dict(cur.fetchone())
+        if not existing or content_hash({
+            "result_status": existing["result_status"],
+            "scores": existing["scores_json"],
+            "failure_stage": existing["failure_stage"],
+            "latency_ms": existing["latency_ms"],
+            "cost_amount": str(existing["cost_amount"]) if existing["cost_amount"] is not None else None,
+            "cost_currency": existing["cost_currency"],
+            "trace_id": existing["trace_id"],
+            "artifact_uri": existing["actual_artifact_uri"],
+        }) != content_hash(payload):
+            raise RepositoryConflictError("同一运行的逐例结果不一致，拒绝覆盖已保存结果")
+    cur.execute(
+        """
+        SELECT COUNT(*) AS completed,
+               COUNT(*) FILTER (WHERE result_status = 'pass') AS passed
+        FROM evaluation_v2.eval_case_results
+        WHERE tenant_id = %s AND run_id = %s
+        """,
+        (tenant_id, run_id),
+    )
+    counts = _dict(cur.fetchone())
+    _record_audit(
+        cur, tenant_id, actor, "run.results_appended", "run", str(run_id),
+        details={"inserted": inserted, "completed": counts["completed"]},
+    )
+    return {"inserted": inserted, "completed": counts["completed"], "passed": counts["passed"]}
 
 
 def list_run_results(*args, **kwargs) -> list[dict[str, Any]]:

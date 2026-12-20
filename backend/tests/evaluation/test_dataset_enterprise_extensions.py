@@ -421,6 +421,7 @@ def test_synthesis_uses_visible_snapshot_content_and_keeps_request_budget(monkey
     from backend.infra.llm import budget, registry_store
     from backend.observability.tracer import trace_collector
     from backend.rag.indexing import doc_registry
+    from backend.services import task_service
 
     monkeypatch.setenv('RAG_DATA_DIR', str(tmp_path))
     rows = {
@@ -465,11 +466,17 @@ def test_synthesis_uses_visible_snapshot_content_and_keeps_request_budget(monkey
     monkeypatch.setattr(ragas_bridge, '_init_configured_llm', lambda: SimpleNamespace(set_run_config=lambda _: None))
     monkeypatch.setattr(ragas_bridge, '_init_embeddings', lambda: object())
     budget_ids, calls, boundaries, finishes = [], [], [], []
+    trace_ids = []
+    trace_record = SimpleNamespace(id='abcdef123456', tags={})
+    monkeypatch.setattr(
+        task_service, 'set_trace_id',
+        lambda task_id, trace_id: trace_ids.append((task_id, trace_id)),
+    )
     def scope(identity, **kwargs):
         budget_ids.append((identity, kwargs))
         return nullcontext()
     monkeypatch.setattr(budget, 'scoped_request_budget', scope)
-    monkeypatch.setattr(trace_collector, 'start', lambda **_: object())
+    monkeypatch.setattr(trace_collector, 'start', lambda **_: trace_record)
     monkeypatch.setattr(trace_collector, 'start_span', lambda *args, **kwargs: object())
     monkeypatch.setattr(trace_collector, 'end_span', lambda *args, **kwargs: None)
     monkeypatch.setattr(trace_collector, 'finish', lambda *args, **kwargs: finishes.append(kwargs))
@@ -554,6 +561,8 @@ def test_synthesis_uses_visible_snapshot_content_and_keeps_request_budget(monkey
         'max_fallbacks': synthetic.RAGAS_REQUEST_FALLBACK_LIMIT,
     })]
     assert len(calls) == 3 and all('隐藏' not in text for text in calls)
+    assert trace_ids == [('task-probe', 'abcdef123456')]
+    assert trace_record.tags['task_id'] == 'task-probe'
     assert any('重复甲' in text for text in calls)
     assert calls[0].startswith('重复甲')
     assert sum(text.startswith('重复甲') for text in calls) == 1

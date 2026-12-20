@@ -313,7 +313,7 @@ def _trace_sql_operation(method):
 class SQLAgent:
     """生产级 SQL Agent 入口"""
 
-    def __init__(self, db_config: dict, max_retries: int = 2):
+    def __init__(self, db_config: dict, max_retries: int = 2, sql_executor=None):
         """
         参数:
             db_config: PostgreSQL 连接配置
@@ -323,6 +323,7 @@ class SQLAgent:
         """
         self.db_config = db_config
         self.max_retries = max_retries
+        self.sql_executor = sql_executor or execute_sql_struct
 
     # =================================================
     # 主入口：旧（Markdown 字符串）
@@ -473,7 +474,7 @@ class SQLAgent:
                     span_type="sql",
                     input_data={"sql_length": len(safe_sql or "")},
                 ) as (stage, metrics):
-                    result = execute_sql_struct(
+                    result = self.sql_executor(
                         safe_sql, self.db_config, params=rs_params)
                     metrics.update(
                         execution_status=result.status,
@@ -741,7 +742,7 @@ class SQLAgent:
                     input_data={"sql_length": len(guarded.executable_sql or ""),
                                 "referenced_tables": guarded.referenced_tables[:20]},
                 ) as (stage, metrics):
-                    result = execute_sql_struct(
+                    result = self.sql_executor(
                         guarded.executable_sql, self.db_config,
                         params=guarded.params,
                     )
