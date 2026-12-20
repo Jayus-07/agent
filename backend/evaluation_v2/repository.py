@@ -52,6 +52,8 @@ from backend.evaluation_v2.repositories import (
     create_suite,
     append_suite_version,
     publish_suite_version,
+    list_launch_dataset_versions,
+    ensure_default_suite_version,
     # Candidates
     _candidate_domain,
     get_candidate_review_context,
@@ -138,6 +140,8 @@ __all__ = [
     "create_suite",
     "append_suite_version",
     "publish_suite_version",
+    "list_launch_dataset_versions",
+    "ensure_default_suite_version",
     # Candidates
     "_candidate_domain",
     "get_candidate_review_context",
