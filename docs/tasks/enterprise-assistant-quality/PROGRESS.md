@@ -507,3 +507,74 @@
 - 隔离验证（本机 PG 5432 临时库，全程未触碰现有库，已清理）：阶段一只跑 151 复现 `auth` schema 缺失失败；阶段二派生清单建齐 134/134 applied、auth 系 11 表与 151 唯一索引全部建出；第二遍存量重跑 134/134 skipped 零 error。
 - 定向测试：`test_auth_sso_migration.py` + `test_startup_validation.py` 63 passed；前端 AuthGate 9 passed。Docker Desktop 未预启动，本机验证未动共享栈；共享栈由 Docker Desktop 自恢复拉起，本轮未重建、未写入。
 - 修复尚未提交；P1/P2 改动与既有 26 个暂存文件同工作树未提交状态共存，等待用户确认提交。
+
+
+## 2026-12-06：企业助手 /agent 整页验收（面试演示）
+
+- 独立工作树 `D:/Program Files/workplace/agent-enterprise-fullpage-qa-20261206`，分支 `codex/enterprise-fullpage-qa-20261206`，基线 `8b8903d`。只使用合成记录；未向共享服务发送问答/SQL、未触发付费模型、未写共享库、未改共享栈、未提交或部署。
+- **该出现**（普通授权用户）：顶栏应标明当前会话及可操作入口；任务栏应支持搜索并清楚区分未加载/为空/失败；消息区要先呈现回答或失败、可核查的引用及下一步；输入区支持提交、继续提问、停止和额度提示；刷新后内容及来源应与原会话一致。整页 DOM 夹具核验输入、引用和失败反馈；SSE/历史存储定向回归用于覆盖停止和恢复合同，不是正式浏览器/数据库通过。
+- **不该出现**：未收到步骤终态不能显示「已完成」；内部工具标识、原始调试日志、检索分数和文档 ID 不属于用户进度或来源区。已筛除上述进度噪声，仅用识别的步骤/结果帧，真实失败继续提示，未确认不标成功。未更改产品已显式提供的跨域建议跳转，不把它视为跨域执行；需真实授权角色复验。
+- 修复三处并以改前红、改后绿锁定行为：中文输入法按回车选词误发送；参考来源丢失正文原编号、章节及页码（同名文档多个位置无法区分）；缺终态步骤误标完成及暴露无关调试日志。
+- 定向 Vitest 4 文件 / 58 项通过：`AgentWorkspace.test.tsx`、`useSSE.test.tsx`、`chat.test.ts`、`chatInputLimit.test.ts`；包含 3 项整页 DOM 合成场景。
+- **剩余缺口**：#500 有意取消专门 SQL 结果展示，#515 清理遗留卡片实现；SSE 与 History 仍有受限结构化结果，当前页面只读答复正文，未验独立结果、限制、导出体验。管理端同请求 Trace、真实知识库引用、业务库只读结果、多轮浏览器及 390px 整页视图、空/加载/拒绝完整矩阵仍待实际复验。共享 app/RAG 的镜像 revision 为 `c7d6729`，用户端 Compose 工作目录为旧客服工作树，不能替代本隔离版本；宿主可用内存约 2.2 GiB 且其他验收在运行，不并起全栈。待分配版本一致的隔离端口、授权合成账号及数据后，录制成功/可控业务失败的请求与管理端 Trace 逐笔核对。
+
+## 2026-12-07 11:40 本机真实浏览器：模型依赖故障
+
+- 前端为 8b8903d 的工作树验收构建 FAELxN6SGYy1ufQDbaUN0；后端和 worker 使用同 SHA 的正式发布镜像。APISIX、PostgreSQL、Redis 独立，服务不出网，只用合成普通用户。没有模型输出或真实业务数据。
+- 应出现：登录直达 /agent、空历史、新建和输入；发出「你好」后处理状态和停止入口出现，实际失败时显示「依赖服务暂时不可用，请稍后重试」而不是成功。原场景出现失败文案重复，刷新后应继续展示提问和失败状态。
+- 不应出现：初次失败文案同时作为答案标题和异常提示重复；刷新后只剩空「新对话」，刚建却显示「8小时前」。未发现原始错误栈出现在页面。
+- 网关与后端请求号末尾 0428，POST SSE HTTP 200 只是流建立；模型连接被拒，首帧前重试一次后终止。隔离数据库：会话 1、消息 0、现有 Trace 6b6a1dcf076e 状态 error。两类编号不同，尚未核实管理端的同请求关联，不能算前后台 Trace 对账已通过。
+- 已修复同一失败说明在答案和提示重复显示，加入回归；失败会话刷新恢复、时间显示和真实成功场景待修/复验。不把合成或缺供应商的失败测试算成完整验收。
+
+## 2026-12-07 12:10 失败提示复验与 Trace 关联
+
+- 本机真实浏览器用同一普通角色、同一问句重验：失败只出现一次，不再以答案标题重复出现。旧缓存环境再次实证零对话消息、现有 Trace 状态 error，错误码 UPSTREAM_UNAVAILABLE。
+- 修补候选：图执行的终态错误先收尾 Trace 再向 SSE 发送同一业务 Trace ID；浏览器的失败消息读取该 ID。12 项后端、58 项前端测试通过。管理端实际对账未跑，不能把网关请求号与业务 Trace ID 当成同一个字段。
+- 刷新丢失独立待修：现有 Graph dispatcher 仅在成功路径 end_turn，history API 只投影已存消息。不要把错误文案写入正常模型上下文，也不默认把私密原问题存浏览器。需要为失败尝试增加与会话 owner/tenant/product 绑定、按请求去重的历史投影，并覆盖失败后刷新、成功无重复、正常取消区别、未授权不可见。先做真实错误 ID 对账，再接此改动。
+
+## 2026-12-07 12:39 失败 Trace 本机实测
+
+- Windows 前端构建 vglkHXdsQrXFWxIUdKcER；8b8903d 发布镜像加单文件补丁的本机 Docker 镜像 844d68f2eeb968ec4cbf47f228a1440d6db195f19aa1e5c4ca929bad24085723。未推送、未部署；原 Docker 容器未改动，临时容器和网络已清理。
+- 普通账号从真实 BFF 提交「你好」：SSE 失败帧 UPSTREAM_UNAVAILABLE、Trace f1abfacd3c6a。隔离数据库同 ID 为 error；管理员凭正常登录，通过应用转发层查询同 ID 返回 200，错误码一致、根步骤为 error。普通账号访问运维 Trace 返回 403。直连缺转发层配置曾返回 401，不代表已授权管理员无权访问。
+- 只算本机真实 HTTP、数据库与管理员接口通过，不把接口当管理端整页；失败历史、成功对话和管理页面复验仍待。
+
+## 2026-12-07 13:35 next acceptance slot
+
+- Windows host model preflight used one benign synthetic request per endpoint on localhost only. Embedding returned 1,024 dimensions; reranking placed the password-reset passage above an unrelated train sentence (0.158304 vs 0.000016). This is model-service acceptance only, not a RAG, conversational model or server-to-PC acceptance. No credentials or paid requests.
+- Refresh-loss implementation scope confirmed: GraphRunner writes completed turns via end_turn; both stream timeout and execution error finalize Trace without writing a conveyable user-history outcome. The same chat_messages repository also feeds model context and summaries, while the history API already has tenant/user/product ownership checks. Do not place failure messages in shared model history, reuse the admin Trace API, or copy raw Trace. Next add a scoped display-only terminal history record (typed public failure code, server request/Trace identity, timestamp), and keep existing successful turn and cancellation paths independent. Reuse the existing owner-checked history entry point; retain the input only through a deliberately scoped history design, not through admin Trace or browser storage. Include explicit deleted-session handling and dashboard operations out of scope for this fix.
+- Acceptance: one failed request restored with ordinary-user refresh; a concurrent/replayed terminal cannot add a second badge; cross-owner and cross-tenant sessions do not expose it; a successful retry remains a normal completed answer and doesn't feed the prior failure into retrieval/prompt/summary. Compare browser, history storage and same Trace for success/failure. Implementation not yet verified. Docker stayed idle with original 13 containers.
+
+## 2026-12-07 13:42 — Candidate: restore terminal failure after refresh
+
+- Candidate base: `8b8903d`, enterprise isolated worktree only. Main Agent terminal error/timeout dispatch keeps the established Trace ID and records the display-only outcome before emitting the terminal frame. Added a bounded receipt list (20 per conversation) with migration `161_agent_failed_attempt_history.sql`, targeting the memory DB. A scoped PostgreSQL row lock serializes retained receipt writes; the code never creates a session during a late failure. Late reads cannot resurrect a session deleted in the local UI.
+- Should appear: on the authenticated owner's same conversation after reload, a single friendly failure notice with recovery guidance for that attempt. A later successful retry remains a regular answer, not a failure.
+- Should not appear: raw exception, request/Trace ID, original failed question from internal Trace, fake success or failure content in model context, notices belonging to another account/tenant/product, or a restored notice in a deleted session. No receipt for explicit cancellation.
+- Offline: 39 backend tests passed (stream/Trace, memory API, bounded projection, private SQLite service exercise, migration registry). 64 frontend tests passed (including dedupe, deleted session, restored role alert) and TypeScript passed. New failure history module/test lint and diff check passed. Pre-existing lint warnings in unrelated existing lines remain. No shared PG, no Docker, no paid/model requests, no commit or deploy in this implementation.
+- Still required: apply 161 only to isolated PostgreSQL, re-run the same synthetic dependency-failure request from a normal browser account, verify stable session URL and one failure notice after refresh, confirm same Trace ID in isolated storage/admin and 0 model-history messages, then test cancel and successful retry separately. Offline SQLite does not prove PostgreSQL row-lock concurrency; verify concurrent dedupe/late deletion in the isolated candidate before claiming full browser acceptance.
+
+## 2026-12-07 local candidate browser refresh
+
+- Frontend Build ID qWEJ-0SWXqv1c2LSppF47; backend candidate sha256:4100ccb42a3766821f31d806111792c855af33f61adb1ac36b566cbe20c816f7 from base 8b8903d; local isolated PostgreSQL/Redis/worker/APISIX. Model disabled by isolation. Synthetic ordinary account submitted a greeting, saw one understandable failure alert, then reloaded the same session _XT1TeX1ANtDHov9X8XJf. One useful failure notice survived; composer remained available. No raw error code, internal log, successful answer, or original question appeared in the restored failure-only receipt.
+- Isolated PostgreSQL verified the same session, one UNAVAILABLE receipt with internal trace ID 667cf1fe6548, and zero rows in normal chat_messages. Direct query of the PG mirror ai.trace_records did not return the corresponding row during the run; admin endpoint for this latest Trace was not rechecked. Do not count full Trace cross-check, real model success, other states or full acceptance as complete.
+
+## Second isolated run: canonical Trace cross-check
+
+Same frontend/revision and candidate image. Normal same-origin test auth, viewer and administrator. Synthetic greeting failed through BFF with SSE UPSTREAM_UNAVAILABLE, trace d983351a2678, session 83db6de023e74b1a92a21. Canonical agent_memory.public.trace_store returned error for the same ID and same session; the protected administrator BFF endpoint returned the same ID, code and root error, while viewer received 403. One durable failure receipt and zero normal chat_messages. This is a new test run; it complements the previous browser refresh with the exact same artifacts but not its older Trace ID. No chat-model success, stop/retry/authority full-page verdict or deployment claimed.
+
+## 2026-12-19 接手复核：离线回归重跑（ZCode）
+
+- 按 AGENTS.md 长任务续工规则恢复。分支 `codex/enterprise-fullpage-qa-20261206`，HEAD `8b8903d`（2026-12-19 核对仍等于远端 main）；工作区保持未提交，没有推送、合并、构建镜像或部署，也没有连接 Docker、共享数据库、服务器或模型。
+- 后端重跑（主仓库 `.venv`；进程内设 `PGHOST=127.0.0.1 PGPORT=1 REDIS_URL=redis://127.0.0.1:1/0`，使任何连库尝试立即失败）：`backend/tests/memory/test_failure_history_projection.py`、`backend/tests/memory/test_migration_registration.py`、`backend/tests/api/test_memory_routes.py`、`backend/tests/orchestration/graph/test_runner_trace_finalize.py` 共 `39 passed`，与 12-07 记录一致。日志显示会话收尾钩子尝试连库被拒后跳过，未触达任何数据库。
+- 前端重跑：`AgentWorkspace.test.tsx`、`AgentWorkspace.success-multiturn.test.tsx`、`useSSE.test.tsx`、`store/chat.test.ts` 共 `63 passed`，`lib/chatInputLimit.test.ts` `3 passed`（合计 66；12-07 记录为 64）；`tsc --noEmit --incremental false` 退出码 0。已改 Python 文件 `py_compile` 与 `git diff --check` 通过。本轮未修改任何源码或测试。
+- 文档滞后补记：工作区内 2026-12-08 22:56–23:35 新增的 `qa-fixtures/`（合成文档、批验收脚本、向量、静态检查）与 `runtime/`（单槽隔离验收栈 compose、README、启动输入校验脚本）此前没有进度条目；本条只登记其存在与时间，其 live 验收仍未运行（脚本自述离线验证不冒充在线实测）。
+- 未完成项不变：迁移 161 只在隔离库应用过，且与另外两个候选任务的迁移编号冲突（`mcp-enterprise-hardening` 的 `160_mcp_local_oauth_authorization_server.sql`、`travel-delivery-acceptance` 的 `160_travel_v2_ai_edit_pending_confirmation.sql`），进 main 前须由维护者确定编号顺序，并同步 `scripts/init_db.py` 登记与迁移登记测试；停止/取消路径、成功重试、权限整页矩阵、PostgreSQL 行锁并发去重与迟到删除仍未在隔离 PG 验证；Trace 对账最短复验步骤见 TRACE-RECHECK-20261207.md。
+- 状态：`PAUSED`（离线就绪，等待维护者确认迁移编号、提交与 PR）。
+
+## 2026-12-20 接手收尾：提交与 PR（ZCode）
+
+- 按维护者指示接手旧工作树处理（只保留 `enterprise-p0` 在途树）。本树改动分组提交到分支 `codex/enterprise-fullpage-qa-20261206` 并开 PR：https://github.com/Jayus-07/agent/pull/628 。未合并 main、未构建镜像、未部署、未连接 Docker 或共享数据库。
+- 提交拆分：`b8810f3` 后端失败回执（含迁移 161、`scripts/init_db.py` 登记与测试）；`1af7670` 前端刷新恢复与展示收敛；`c53ef6b` 验收套件（`qa-fixtures/`、`runtime/`、TRACE-RECHECK）；进度文档单独提交。
+- 提交前处理：`frontend/next-env.d.ts` 是 Next 构建自动改写的生成文件（引用路径在 `.next-dev` 与 `.next` 间翻转），已回退不入库；启动清单 `runtime/manifest/launch-input.enterprise-qa.json` 中对应的源码锁条目一并移除（生成文件不属于候选源码），README 中前端源码锁数量由 6 更正为 5，清单其余内容与 12-07 原稿逐键相等（程序比对）。清单所在目录名命中 `.gitignore` 的 `MANIFEST`（Python 打包产物规则），以强制添加入库；清单只含变量名，不含任何密钥值。
+- 本轮验证（2026-12-20 重跑）：后端 4 个测试文件 `39 passed`（进程内 `PGHOST=127.0.0.1 PGPORT=1`，连库即失败）；前端 5 个测试文件 `66 passed`；`tsc --noEmit --incremental false` 退出码 0；夹具静态检查 `check_enterprise_u2_u3_fixture.py` 7 项通过；`test_verify_enterprise_u2_u3_batch.py` 离线 `8 passed`；`validate_launch_input.py`（不带 `--check-docker-image`）`16/16` 通过——只证明本机当时的候选源码与本机构建产物未漂移，换到新检出会因缺少本机镜像与 `.next/standalone` 产物而失败，不代表可移植。`py_compile`、`git diff --check` 通过；新增行密钥形态扫描与 GitHub secret scanning 无告警。
+- 未完成项（不变）：迁移编号冲突仍需维护者在合并前定序（当前建议 mcp=160、本任务=161、旅游=162）；live 模式批验收未运行；停止/取消、成功重试、权限整页矩阵、PostgreSQL 行锁并发去重与迟到删除未在隔离 PG 验证；Trace 对账见 TRACE-RECHECK-20261207.md。README 与清单中的绝对路径指向原工作树，工作树移除后重新执行需替换为新检出位置。
+- 状态：`PAUSED`（已开 PR，等待评审、迁移定序与合并确认）。
