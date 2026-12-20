@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
 from psycopg2.extras import Json as PgJson
 
 from backend.app.api.deps import require_admin_user, run_governance_mutation
@@ -43,6 +44,7 @@ from backend.app.api.routes.admin_mcp_subroutes.models import (
     TestInvokeRequest,
     _MutationConflict,
 )
+from backend.shared.logger import logger
 
 from backend.app.api.routes.admin_mcp_subroutes.routes import router
 
@@ -390,7 +392,10 @@ async def test_invoke_tool(request: Request, tool_id: int,
         ToolCallRequest,
         governance_runtime,
     )
+    from backend.core.tool_runtime.models import ToolStatus
     from backend.infra.mcp_registry import store as mcp_store
+    from backend.observability.error_taxonomy import unify_tool_status
+    from backend.observability.tracer import trace_collector
     from backend.skills.mcp_dynamic.skill import _McpDynamicToolAdapter
 
     operator = await require_admin_user(request)
@@ -435,6 +440,51 @@ async def test_invoke_tool(request: Request, tool_id: int,
         user_id=actor or "admin-test",
         tenant_id=tenant,
     )
+    trace = trace_collector.start(
+        question=f"管理端只读工具测试：{capability}",
+        session_id=f"admin-mcp-test-{tool_id}",
+        workflow_name="admin_mcp_test",
+    )
+    trace.tags.update({
+        "mcp_admin_test": True,
+        "tool_id": str(tool_id),
+        "product_key": body.product_key,
+    })
+    test_span = trace_collector.start_span(
+        f"admin_mcp_test:{tool_id}",
+        name=f"{capability} 管理端测试调用",
+        type="tool_call",
+        input={
+            "tool_id": tool_id,
+            "capability": capability,
+            "product_key": body.product_key,
+        },
+    )
+
+    event_fields = {
+        "attempt", "max_attempts", "timeout_s", "write", "status",
+        "error_code", "delay_ms", "reason", "state", "remaining_ms",
+        "required_ms", "decision", "limit",
+    }
+    warning_events = {
+        "attempt_failed", "retry_skipped", "circuit_open_fast_fail",
+        "bulkhead_full", "deadline_budget_insufficient",
+    }
+
+    def record_execution_event(event: str, info: dict) -> None:
+        """记录安全的执行阶段字段，不把异常文本或工具参数写进 Trace。"""
+        attributes = {
+            key: value for key, value in (info or {}).items()
+            if key in event_fields
+        }
+        trace_collector.add_event(
+            test_span,
+            f"tool.{event}",
+            "warning" if event in warning_events else "info",
+            "工具执行阶段",
+            attributes,
+        )
+
     started = time.perf_counter()
     try:
         with scoped_request_subject_token(
@@ -448,23 +498,111 @@ async def test_invoke_tool(request: Request, tool_id: int,
                 tool_name=capability,
                 trace_agent="admin-mcp-test",
                 trace_capability=capability,
+                trace_params={},
+                on_event=record_execution_event,
             )
+    except Exception:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        logger.exception(
+            "MCP 管理端只读测试异常中止 trace_id=%s tool_id=%s",
+            trace.id,
+            tool_id,
+        )
+        trace_collector.end_span(
+            test_span,
+            metrics={
+                "error_code": "admin_test_exception",
+                "error_class": "business_error",
+                "elapsed_ms": elapsed_ms,
+            },
+            status="error",
+        )
+        trace_collector.finish(
+            trace,
+            "管理端只读测试异常中止",
+            elapsed_ms,
+            model="admin-mcp-test",
+            provider="mcp",
+        )
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": {
+                    "code": "admin_test_exception",
+                    "message": "工具测试异常中止，已生成 Trace；请查看 Trace 详情。",
+                    "trace_id": trace.id,
+                }
+            },
+        )
     finally:
         set_product_context("internal", "internal_call")
     elapsed_ms = int((time.perf_counter() - started) * 1000)
+    final_status = result.status
+    degraded_reason = result.degraded_reason or ""
+    if (
+        final_status is ToolStatus.SUCCESS
+        and isinstance(result.data, dict)
+        and result.data.get("status") == "degraded"
+    ):
+        # ToolResult 封套声明部分成功时，不能把它显示成完整成功。
+        final_status = ToolStatus.DEGRADED
+        meta = result.data.get("meta") or {}
+        if isinstance(meta, dict):
+            degraded_reason = degraded_reason or str(
+                meta.get("degraded_reason") or ""
+            )
+
+    if final_status is ToolStatus.UNAUTHORIZED:
+        trace.metadata["rejection"] = {
+            "rejected": True,
+            "layer": "tool_governance",
+            "reason": result.error_code or "permission_denied",
+        }
+    elif final_status is ToolStatus.DEGRADED:
+        trace.metadata["business_outcome"] = "degraded"
+
+    span_status = {
+        ToolStatus.SUCCESS: "success",
+        ToolStatus.DEGRADED: "degraded",
+        ToolStatus.UNAUTHORIZED: "rejected",
+    }.get(final_status, "error")
+    trace_collector.end_span(
+        test_span,
+        output={"tool_status": final_status.value},
+        metrics={
+            "error_code": result.error_code or "",
+            "error_class": unify_tool_status(final_status),
+            "elapsed_ms": elapsed_ms,
+            "retries": result.retry_count,
+            "fallback_used": result.fallback_used or "",
+            "fallback_provider": result.fallback_provider or "",
+            "degraded_reason": degraded_reason,
+            "blocking": bool(result.blocking),
+            "rejected": final_status is ToolStatus.UNAUTHORIZED,
+        },
+        status=span_status,
+    )
+    trace_collector.finish(
+        trace,
+        f"管理端只读测试 {final_status.value}",
+        elapsed_ms,
+        model="admin-mcp-test",
+        provider="mcp",
+    )
     audit_fn("mcp_tool_test_invoke", {
         "tool_id": tool_id, "capability": capability,
         "product_key": body.product_key,
-        "status": result.status.value, "elapsed_ms": elapsed_ms,
+        "status": final_status.value, "elapsed_ms": elapsed_ms,
         "error_code": result.error_code,
     }, user_id=actor, tenant_id=tenant)
     return {
         "tool_id": tool_id,
         "capability": capability,
         "product_key": body.product_key,
-        "tool_status": result.status.value,
+        "tool_status": final_status.value,
         "error_code": result.error_code or "",
-        "error_message": result.error_message or "",
+        "error_message": result.error_message or degraded_reason,
         "elapsed_ms": elapsed_ms,
         "result": result.data,
+        "trace_id": trace.id,
     }
