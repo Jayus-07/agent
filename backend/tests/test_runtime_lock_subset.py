@@ -58,7 +58,8 @@ def test_runtime_lock_keeps_hard_production_dependencies():
         "psycopg", "psycopg_binary", "pgvector", "sqlalchemy", "alembic",
         "langgraph_checkpoint_postgres", "kafka_python", "fastmcp",
         "opentelemetry_exporter_otlp_proto_http",
-        "ragas", "crawl4ai", "celery", "redis", "uvicorn", "fastapi",
+        "ragas", "rapidfuzz", "crawl4ai", "celery", "redis", "uvicorn",
+        "fastapi",
     ):
         assert name in runtime, (
             f"关键生产依赖 {name} 不在 runtime 子集——若已确认可移除, "

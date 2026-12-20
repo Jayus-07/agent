@@ -1,7 +1,7 @@
 """Registry + YAML defaults integrity tests (pure, no DB).
 
 Covers:
-  - Registry completeness (36 keys, 1 code_controlled, risk counts)
+  - Registry completeness (61 keys, 1 code_controlled, risk counts)
   - Every non-code-controlled key has a YAML default
   - Variable consistency between registry spec and YAML template
   - Smoke render all defaults with dummy variables
@@ -16,7 +16,7 @@ from backend.prompts.renderer import PromptRenderer
 class TestRegistryShape:
     def test_total_count(self):
         # 退役竞品与选品功能后，Prompt 注册表只保留现行功能所需条目。
-        assert len(PROMPT_REGISTRY) == 60
+        assert len(PROMPT_REGISTRY) == 61
 
     def test_exactly_one_code_controlled(self):
         code_controlled = [s for s in PROMPT_REGISTRY.values() if s.code_controlled]
@@ -52,6 +52,7 @@ class TestRegistryShape:
             "security.input_guard",
             "business_report.polish",
             "travel.reporter",
+            "evaluation.rag.required_facts",
         }
         missing = expected - set(PROMPT_REGISTRY.keys())
         assert not missing, f"Missing keys: {missing}"

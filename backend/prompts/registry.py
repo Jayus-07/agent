@@ -621,6 +621,15 @@ _register(PromptSpec(
 ))
 
 _register(PromptSpec(
+    key="evaluation.rag.required_facts",
+    name="RAG 必需事实覆盖核验 Prompt",
+    category="evaluation",
+    risk_level="medium",
+    variables=(R("input_json"),),
+    default_file="evaluation_rag_required_facts.yaml",
+))
+
+_register(PromptSpec(
     key="evaluation.judge.cs_forbidden",
     name="客服禁说事实裁判 Prompt",
     category="evaluation",

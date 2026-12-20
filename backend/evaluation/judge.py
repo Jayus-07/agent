@@ -67,6 +67,23 @@ class JudgeResult(BaseModel):
         return self
 
 
+class RequiredFactDecision(BaseModel):
+    """一条必需事实是否被答案表达。"""
+
+    index: int = Field(ge=0)
+    covered: bool
+
+
+class RequiredFactsJudgment(BaseModel):
+    """必需事实核验结果及所用 Prompt 版本。"""
+
+    decisions: list[RequiredFactDecision]
+    confidence: str = "medium"
+    prompt_version: int | None = None
+    prompt_source: str = ""
+    prompt_hash: str = ""
+
+
 # JUDGE_SYSTEM_PROMPT 是文档/参考常量，定义 4 维评分标准和加权公式。
 # 注意：此常量不直接发送给 LLM。由于 ChatOllama 不支持 system 消息角色，
 # 评分维度以 inline 方式嵌入在 build_judge_prompt() 的 user prompt 中。
@@ -110,6 +127,63 @@ def build_judge_prompt(question: str, rubric: dict[str, str], actual_answer: str
         actual_answer=actual_answer,
     )
     return r.text
+
+
+def judge_required_facts(
+    question: str,
+    required_facts: list[str],
+    actual_answer: str,
+) -> RequiredFactsJudgment:
+    """逐条判断回答是否表达必需事实；异常必须向上抛出，不能默认覆盖。"""
+    import json
+    import re
+
+    if not required_facts:
+        return RequiredFactsJudgment(decisions=[], confidence="high")
+
+    from backend.prompts.service import prompt_service
+
+    input_json = json.dumps(
+        {
+            "question": question,
+            "required_facts": required_facts,
+            "model_answer": actual_answer,
+        },
+        ensure_ascii=False,
+    )
+    rendered = prompt_service.render_sync(
+        "evaluation.rag.required_facts",
+        input_json=input_json,
+    )
+    content = _get_llm_response(rendered.text).strip()
+    if content.startswith("```"):
+        content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.IGNORECASE)
+
+    data = json.loads(content)
+    raw_decisions = data.get("decisions") if isinstance(data, dict) else None
+    if not isinstance(raw_decisions, list):
+        raise ValueError("Required fact judge returned no decisions")
+
+    decisions: list[RequiredFactDecision] = []
+    for item in raw_decisions:
+        if not isinstance(item, dict):
+            raise ValueError("Required fact judge returned an invalid decision")
+        index = item.get("index")
+        covered = item.get("covered")
+        if type(index) is not int or type(covered) is not bool:
+            raise ValueError("Required fact judge returned invalid decision fields")
+        decisions.append(RequiredFactDecision(index=index, covered=covered))
+
+    if sorted(decision.index for decision in decisions) != list(range(len(required_facts))):
+        raise ValueError("Required fact judge did not decide every fact exactly once")
+
+    return RequiredFactsJudgment(
+        decisions=decisions,
+        confidence=str(data.get("confidence", "medium")),
+        prompt_version=rendered.version,
+        prompt_source=rendered.source,
+        prompt_hash=rendered.template_hash,
+    )
 
 
 def judge_answer(
