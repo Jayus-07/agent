@@ -122,11 +122,51 @@ def _doc_source_file(doc) -> str:
 
 
 _EXPLICIT_SINGLE_VERSION_RE = re.compile(r"(?<![A-Za-z0-9])(v[1-9]\d*)(?:\s*版)?(?![A-Za-z0-9])", re.IGNORECASE)
+_VERSIONED_FILE_SUFFIX_RE = re.compile(r"_v([1-9]\d*)(?:\.[^.]+)?$", re.IGNORECASE)
 _MULTI_VERSION_COMPARE_HINTS = ("对比", "比较", "区别", "差异", "至今", "调整过", "演进", "历版", "所有版本")
 
 
+def _filter_by_inferred_as_of(docs: list, query: str) -> list:
+    """当问句显式给出历史时间点时，剔除当时尚未生效的多版本未来文档（仅当有可保留候选用时才收口）。"""
+    from backend.rag.versioning import extract_effective_from_doc, infer_version_requirement_from_query
+
+    req = infer_version_requirement_from_query(query)
+    if req["type"] != "as_of":
+        return docs
+    target_date = req["date"]
+
+    # 按 doc_id 聚合文档的生效日期（同文档多个 chunk 共享生效日声明）
+    doc_effective: dict[str, str] = {}
+    for d in docs:
+        md = getattr(d, "metadata", None) or {}
+        did = str(md.get("doc_id") or _doc_source_file(d) or "")
+        if not did:
+            continue
+        eff = extract_effective_from_doc(d)
+        if eff and (did not in doc_effective or eff < doc_effective[did]):
+            doc_effective[did] = eff
+
+    if not doc_effective:
+        return docs
+
+    kept = []
+    dropped_future = False
+    for d in docs:
+        md = getattr(d, "metadata", None) or {}
+        did = str(md.get("doc_id") or _doc_source_file(d) or "")
+        eff = doc_effective.get(did, "")
+        if eff and eff > target_date:
+            dropped_future = True
+            continue
+        kept.append(d)
+
+    if dropped_future and kept:
+        return kept
+    return docs
+
+
 def scope_by_named_files(docs: list, query: str) -> list:
-    """查询点名了来源文件或明确指定单一版本号时，优先收口到匹配候选（有命中才收口）。"""
+    """查询点名了来源文件、明确单一版本号或历史时间点时，优先收口到匹配候选（有命中才收口）。"""
     q_text = query or ""
     named = {m.group(1).lower() for m in _QUERY_NAMED_FILE_RE.finditer(q_text)}
     if named:
@@ -145,7 +185,8 @@ def scope_by_named_files(docs: list, query: str) -> list:
         ]
         if matched and len(matched) < len(docs):
             return matched
-    return docs
+
+    return _filter_by_inferred_as_of(docs, q_text)
 
 
 import re

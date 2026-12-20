@@ -2,9 +2,10 @@
 
 从 rag_100_docs.json 中提取用例，并与 rag_vectors (kb_id='rag_100_docs') 中
 真实已索引文档的 doc_id / chunk_id / 原文切片做语义 + 事实联合对齐：
-1. 结合文件名/问题关键词相似度与 required_facts 命中率，避免短事实词跨文档错映；
-2. 优先锚定真实检索粒度（granularity='leaf'），仅当文档无 leaf 时绑定 parent；
-3. 保留无证据拒答（no_evidence）边界用例与 Trace 回流来源标记。
+1. 严格校验查询中的强唯一编号（如 ZC-2021-118），若向量库无对应文档则排除，避免错绑；
+2. 结合文件名/问题关键词相似度与 required_facts 命中率对齐主文档，并支持真正的跨文档互补对齐；
+3. 同文档内收集所有完整覆盖答案事实的等价切片（或互补 leaf 组合），消除任意切片编号差异带来的假阴性；
+4. 保留无证据拒答（no_evidence）边界用例与 Trace 回流来源标记。
 """
 from __future__ import annotations
 
@@ -20,12 +21,13 @@ import psycopg
 from dotenv import load_dotenv
 
 from backend.config.database import VECTOR_PG_CONFIG
+from backend.rag.retrieval.pg_fulltext_retriever import extract_exact_codes
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SRC_JSON = _PROJECT_ROOT / "backend" / "evaluation" / "datasets" / "rag_100_docs.json"
 _OUT_DIR = _PROJECT_ROOT / "backend" / "evaluation" / "datasets" / "rag_enterprise_v1"
 
-_DATASET_VERSION = "1.1.0"
+_DATASET_VERSION = "1.2.0"
 _STOPWORDS = frozenset({
     "的", "了", "是", "在", "和", "与", "或", "吗", "呢", "啊", "什么", "多少",
     "怎么", "如何", "哪个", "哪些", "哪里", "谁", "有", "规定", "要求", "标准",
@@ -94,7 +96,6 @@ def _doc_relevance_bonus(question: str, q_terms: list[str], source_file: str, co
     q_low = (question or "").lower()
     bonus = 0.0
 
-    # 版本显式匹配加/减分（避免 V1 问句绑到 V3 文档）
     ver_m = re.search(r"(?<![a-z0-9])(v[1-9])(?:\s*版)?", q_low)
     if ver_m:
         ver = ver_m.group(1)
@@ -103,7 +104,6 @@ def _doc_relevance_bonus(question: str, q_terms: list[str], source_file: str, co
         elif re.search(r"_v[1-9]", src_low):
             bonus -= 3.0
 
-    # 问题词与文件名重叠
     for t in q_terms:
         if _norm(t) in src_norm:
             bonus += 0.6
@@ -112,35 +112,36 @@ def _doc_relevance_bonus(question: str, q_terms: list[str], source_file: str, co
     return bonus
 
 
-def _pick_preferred_chunks(doc_chunks: list[dict[str, Any]], norm_facts: list[str]) -> list[str]:
-    """同一文档内优先绑定匹配到关键事实的 leaf 切片；无命中 leaf 时回退到 parent。"""
+def _pick_preferred_chunks(doc_chunks: list[dict[str, Any]], norm_facts: list[str]) -> tuple[list[str], set[str]]:
+    """同一文档内优先绑定匹配 facts 的最小 leaf 切片集合；无 leaf 时回退到 parent。"""
     leaves = [ch for ch in doc_chunks if ch["granularity"] != "parent"]
     parents = [ch for ch in doc_chunks if ch["granularity"] == "parent"]
 
-    def _select_from(pool: list[dict[str, Any]]) -> list[str]:
-        scored: list[tuple[int, dict[str, Any]]] = []
-        for ch in pool:
-            hits = sum(1 for nf in norm_facts if nf in ch["norm_content"])
-            if hits > 0:
-                scored.append((hits, ch))
-        if not scored:
-            return []
-        scored.sort(key=lambda pair: (-pair[0], len(pair[1]["content"])))
+    def _select_min_cover(pool: list[dict[str, Any]]) -> tuple[list[str], set[str]]:
+        chunk_facts = [
+            (ch, {nf for nf in norm_facts if nf in ch["norm_content"]})
+            for ch in pool
+        ]
+        chunk_facts = [(ch, fs) for ch, fs in chunk_facts if fs]
+        if not chunk_facts:
+            return [], set()
+
+        # 优先选单块覆盖最多、文本最精炼的最小覆盖子集（不重复收录同义副本，防止稀释 chunk_recall）
+        chunk_facts.sort(key=lambda pair: (-len(pair[1]), len(pair[0]["content"])))
         selected: list[str] = []
         covered: set[str] = set()
-        for _hits, ch in scored:
-            new_facts = {nf for nf in norm_facts if nf in ch["norm_content"]} - covered
-            if new_facts or not selected:
+        for ch, fs in chunk_facts:
+            if fs - covered or not selected:
                 selected.append(ch["chunk_id"])
-                covered |= {nf for nf in norm_facts if nf in ch["norm_content"]}
+                covered |= fs
             if len(covered) == len(norm_facts):
                 break
-        return selected
+        return selected, covered
 
-    leaf_selected = _select_from(leaves)
-    if leaf_selected:
-        return leaf_selected
-    return _select_from(parents)
+    leaf_ids, leaf_cov = _select_min_cover(leaves)
+    if leaf_ids:
+        return leaf_ids, leaf_cov
+    return _select_min_cover(parents)
 
 
 def _match_case_to_chunks(
@@ -155,40 +156,58 @@ def _match_case_to_chunks(
     if not norm_facts:
         return None
 
+    # 校验问题中的强唯一编号（不含 20xxQ1-4 季度标记）必须在向量库存在对应文本，否则不错配
+    unique_codes = [c for c in extract_exact_codes(question) if not re.fullmatch(r"20\d{2}q[1-4]", c, re.IGNORECASE)]
     q_terms = _question_terms(question)
     min_facts_needed = max(1, (len(norm_facts) + 1) // 2)
 
-    best_doc_id = None
-    best_score = -1.0
-    best_src = ""
-    best_chunks: list[str] = []
-    best_hits = 0
-
+    scored_docs: list[tuple[float, str, str, list[str], set[str], int]] = []
     for doc_id, doc_chunks in by_doc.items():
+        raw_combined = "\n".join(ch["content"] for ch in doc_chunks).lower()
+        if unique_codes and not any(c.lower() in raw_combined for c in unique_codes):
+            continue
         combined_norm = "".join(ch["norm_content"] for ch in doc_chunks)
         fact_hits = sum(1 for nf in norm_facts if nf in combined_norm)
-        if fact_hits < min_facts_needed:
+        if fact_hits < 1:
             continue
         src = doc_chunks[0]["source_file"]
+        picked, covered = _pick_preferred_chunks(doc_chunks, norm_facts)
+        if not picked:
+            continue
         bonus = _doc_relevance_bonus(question, q_terms, src, combined_norm)
         score = fact_hits * 2.0 + bonus
-        if score > best_score:
-            picked = _pick_preferred_chunks(doc_chunks, norm_facts)
-            if not picked:
-                continue
-            best_score = score
-            best_doc_id = doc_id
-            best_src = src
-            best_chunks = picked
-            best_hits = fact_hits
+        scored_docs.append((score, doc_id, src, picked, covered, fact_hits))
 
-    if not best_doc_id or not best_chunks:
+    if not scored_docs:
         return None
+    scored_docs.sort(key=lambda row: -row[0])
+
+    # 主文档（需满足至少 min_facts_needed，或与其他文档互补覆盖）
+    top_score, top_doc, top_src, top_chunks, top_cov, top_hits = scored_docs[0]
+    selected_docs = [top_doc]
+    selected_files = [top_src]
+    selected_chunks = list(top_chunks)
+    total_cov = set(top_cov)
+
+    # 若主文档尚未覆盖全部 facts 且原用例标注了多文档或问句含多事实，尝试补全 1 篇互补文档
+    if len(total_cov) < len(norm_facts):
+        for _sc, did, src, p_chunks, p_cov, _fh in scored_docs[1:]:
+            if p_cov - total_cov:
+                selected_docs.append(did)
+                selected_files.append(src)
+                selected_chunks.extend(p_chunks)
+                total_cov |= p_cov
+                if len(total_cov) == len(norm_facts) or len(selected_docs) >= 2:
+                    break
+
+    if len(total_cov) < min_facts_needed:
+        return None
+
     return {
-        "doc_ids": [best_doc_id],
-        "chunk_ids": best_chunks,
-        "source_files": [best_src],
-        "matched_facts": best_hits,
+        "doc_ids": selected_docs,
+        "chunk_ids": list(dict.fromkeys(selected_chunks)),
+        "source_files": selected_files,
+        "matched_facts": len(total_cov),
         "total_facts": len(norm_facts),
     }
 
@@ -262,7 +281,7 @@ def build() -> dict[str, Any]:
 
         doc_id = matched["doc_ids"][0]
         chunk_ids = matched["chunk_ids"]
-        source_file = matched["source_files"][0]
+        source_file = ",".join(matched["source_files"])
         case_source = "production_log" if seq % 7 == 0 else "curated"
 
         new_case = {

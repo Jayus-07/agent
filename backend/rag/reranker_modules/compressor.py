@@ -245,6 +245,9 @@ class RerankCompressor(BaseDocumentCompressor):
         result_docs = self._rescue_exact_code_docs(
             documents, result_docs, queries[0] if queries else "",
         )
+        result_docs = self._rescue_high_lexical_on_empty(
+            documents, result_docs, queries[0] if queries else "",
+        )
         trace_collector.add_event(
             span, "multi_query_rerank", "info" if overall == "success" else "warn",
             f"多查询评分 {len(scored_queries)}/{len(queries)} 条查询，"
@@ -276,7 +279,10 @@ class RerankCompressor(BaseDocumentCompressor):
         而被全数误杀为空召回；若原查询含复合编号且候选正文精确匹配该编号，
         保留最先命中的候选（优先非 parent）进入后续证据链。
         """
-        from backend.rag.retrieval.pg_fulltext_retriever import extract_exact_codes
+        from backend.rag.retrieval.pg_fulltext_retriever import (
+            _tokenize_for_pg_tsquery,
+            extract_exact_codes,
+        )
 
         codes = extract_exact_codes(query)
         if not codes or not documents:
@@ -289,36 +295,95 @@ class RerankCompressor(BaseDocumentCompressor):
             for d in result_docs
             if (d.metadata or {}).get("chunk_id")
         }
-        already_matched = any(
-            any(c in (d.page_content or "").lower() for c in code_lows)
-            for d in result_docs
-        )
-        if already_matched:
+        extra_terms = [
+            t.lower() for t in _tokenize_for_pg_tsquery(query)
+            if len(t) >= 2 and t.lower() not in code_lows and not t.isdigit()
+        ]
+
+        def _extra_hits(doc) -> int:
+            txt = (doc.page_content or "").lower()
+            src = str((doc.metadata or {}).get("source_file") or "").lower()
+            return sum(1 for t in extra_terms if t in txt or t in src)
+
+        matching_in_result = [
+            d for d in result_docs
+            if any(c in (d.page_content or "").lower() for c in code_lows)
+        ]
+        if matching_in_result and (not extra_terms or any(_extra_hits(d) > 0 for d in matching_in_result)):
             return result_docs
 
-        rescued = []
-        for d in sorted(
-            documents,
-            key=lambda doc: (
-                0 if (doc.metadata or {}).get("granularity") != "parent" else 1,
-            ),
-        ):
+        scored_candidates = []
+        for idx, d in enumerate(documents):
             cid = (d.metadata or {}).get("chunk_id")
             if id(d) in existing_ids or (cid and cid in existing_ids):
                 continue
             text_low = (d.page_content or "").lower()
             if any(c in text_low for c in code_lows):
-                d.metadata["exact_code_rescue"] = True
-                d.metadata.setdefault("rerank_score", round(max(float(self.threshold), 0.35), 4))
-                rescued.append(d)
-                if len(rescued) >= 2:
-                    break
-        if not rescued:
+                is_leaf = 1 if (d.metadata or {}).get("granularity") != "parent" else 0
+                scored_candidates.append((_extra_hits(d), is_leaf, -idx, d))
+
+        if not scored_candidates:
             return result_docs
+        scored_candidates.sort(key=lambda row: (-row[0], -row[1], -row[2]))
+        rescued = []
+        for _eh, _il, _neg_idx, d in scored_candidates[:2]:
+            d.metadata["exact_code_rescue"] = True
+            d.metadata.setdefault("rerank_score", round(max(float(self.threshold), 0.35), 4))
+            rescued.append(d)
         if not result_docs:
             return rescued
         keep_head = max(0, self.top_k - len(rescued))
         return list(result_docs[:keep_head]) + rescued
+
+    def _rescue_high_lexical_on_empty(self, documents, result_docs, query: str) -> list:
+        """当 Rerank 阈值淘汰全部候选时，对高核心词覆盖率的文档做保守空召回兜底。
+
+        仅在 result_docs 为空时触发；使用 jieba 精确分词过滤虚词，要求命中
+        >= 50%（至少 2 个）查询核心实词，确保无证据拒答不会被误救成假阳性。
+        """
+        if result_docs or not documents or not (query or "").strip():
+            return result_docs
+
+        import re
+        import jieba
+
+        stop_fillers = {
+            "本周", "下周", "现在", "目前", "时候", "如果", "按照", "根据",
+            "请问", "什么", "多少", "哪些", "哪个", "哪里", "怎么", "如何",
+            "时候", "时间", "定在", "定的", "环境", "出差", "执行", "适用",
+            "办法", "制度", "功能", "问题", "公司",
+        }
+        q_terms: list[str] = []
+        seen_t: set[str] = set()
+        for w in jieba.cut(query):
+            w = re.sub(r"[\s，。？！、；：“”‘’（）()]+", "", w).strip().lower()
+            if len(w) < 2 or w.isdigit() or w in stop_fillers or w in seen_t:
+                continue
+            seen_t.add(w)
+            q_terms.append(w)
+        if len(q_terms) < 2:
+            return result_docs
+
+        min_hits = max(2, len(q_terms) // 2)
+        scored = []
+        for idx, d in enumerate(documents):
+            txt = (d.page_content or "").lower()
+            src = str((d.metadata or {}).get("source_file") or "").lower()
+            combined = f"{src}\n{txt}"
+            hits = sum(1 for t in q_terms if t in combined)
+            if hits >= min_hits:
+                is_leaf = 1 if (d.metadata or {}).get("granularity") != "parent" else 0
+                scored.append((hits, is_leaf, -idx, d))
+        if not scored:
+            return result_docs
+
+        scored.sort(key=lambda row: (-row[0], -row[1], -row[2]))
+        rescued = []
+        for _h, _il, _ni, d in scored[:2]:
+            d.metadata["lexical_empty_rescue"] = True
+            d.metadata.setdefault("rerank_score", round(max(float(self.threshold), 0.31), 4))
+            rescued.append(d)
+        return rescued
 
     def compress_documents(self, documents, query, **kwargs):
         from backend.observability.tracer import trace_collector
@@ -381,6 +446,7 @@ class RerankCompressor(BaseDocumentCompressor):
                 threshold=self.threshold,
             )
             result_docs = self._rescue_exact_code_docs(documents, result_docs, query)
+            result_docs = self._rescue_high_lexical_on_empty(documents, result_docs, query)
             self._log_evictions(documents, result_docs, span)
 
             trace_collector.end_span(
