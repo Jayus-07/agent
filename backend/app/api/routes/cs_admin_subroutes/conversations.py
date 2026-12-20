@@ -505,6 +505,10 @@ async def get_conversation_traces(conversation_id: str, request: Request):
 
     from backend.observability.trace_store import get_trace_store
     store = get_trace_store()
+    trace_ids = list(dict.fromkeys([
+        *trace_ids,
+        *store.list_ids_by_session_id(conversation_id),
+    ]))
     traces = []
     for tid in trace_ids:
         stored = store.get(tid)

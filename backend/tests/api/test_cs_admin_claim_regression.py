@@ -27,9 +27,11 @@ class _Result:
 
 
 class _FakeDB:
-    def __init__(self):
+    def __init__(self, handoff_row=None):
         self.execute_count = 0
         self.committed = False
+        self.added = []
+        self.handoff_row = handoff_row or _HandoffRow()
 
     async def __aenter__(self):
         return self
@@ -53,7 +55,7 @@ class _FakeDB:
     async def execute(self, query):
         self.execute_count += 1
         if self.execute_count == 1:
-            return _Result(row=_HandoffRow())
+            return _Result(row=self.handoff_row)
         if self.execute_count == 2:
             return _Result(rowcount=1)
         raise AssertionError("认领不应绕过 ConversationManager 再直接写状态")
@@ -61,9 +63,9 @@ class _FakeDB:
     async def commit(self):
         self.committed = True
 
-    def add(self, _entity):
+    def add(self, entity):
         """Outbox 事件由事务统一提交；桩只需接受 session.add。"""
-        return None
+        self.added.append(entity)
 
 
 class _FakeConversationManager:
@@ -121,6 +123,38 @@ async def test_claim_persists_conversation_assignment(monkeypatch):
         ("get_or_create", "conv-1", "user-1", "default"),
         ("escalate_to_human", "conv-1", "agent-1", "agent-1"),
     ]
+    assert db.committed is True
+
+
+@pytest.mark.asyncio
+async def test_replayed_claim_by_same_agent_does_not_write_a_second_event(
+    monkeypatch,
+):
+    class _AlreadyClaimedRow(_HandoffRow):
+        handoff_state = "human_active"
+
+    db = _FakeDB(handoff_row=_AlreadyClaimedRow())
+    monkeypatch.setattr(
+        "backend.memory.database.AsyncSessionLocal", lambda: db,
+    )
+
+    async def already_assigned(*_args, **_kwargs):
+        return "agent-1"
+
+    monkeypatch.setattr(
+        cs_admin,
+        "_load_assigned_agent_id",
+        already_assigned,
+        raising=False,
+    )
+
+    result = await cs_admin._async_claim(
+        "conv-1", "agent-1", "default", None,
+    )
+
+    assert result["already_claimed"] is True
+    assert db.execute_count == 1
+    assert db.added == []
     assert db.committed is True
 
 

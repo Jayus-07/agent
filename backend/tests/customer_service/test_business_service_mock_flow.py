@@ -215,6 +215,7 @@ def test_http_customer_services_complete_refund_flow_and_status_query(
         def __init__(self):
             self.cleared = []
             self.pending = {}
+            self.claimed = set()
 
         def load(self, user_id, session_id, tenant_id=""):
             return self.pending.get((user_id, session_id))
@@ -223,7 +224,11 @@ def test_http_customer_services_complete_refund_flow_and_status_query(
             self.pending[(user_id, session_id)] = pending_action
 
         def claim_for_execution(self, *args, **kwargs):
-            return "claimed"
+            proposal_id = kwargs.get("proposal_id")
+            if not proposal_id or proposal_id in self.claimed:
+                return None
+            self.claimed.add(proposal_id)
+            return proposal_id
 
         def clear(self, user_id, session_id, final_state="cancelled"):
             self.cleared.append((user_id, session_id, final_state))
@@ -364,6 +369,26 @@ def test_http_customer_services_complete_refund_flow_and_status_query(
     request = created_record["request"]
     assert request["status"] == "pending_review"
     assert request["request_no"] in created.answer
+
+    # 刷新后的重试会带新的客户端请求 ID，但同一提案只能登记一张沙箱申请。
+    retried = process_confirmation(
+        pending,
+        "确认",
+        user_id,
+        "cs-conversation-1",
+        tenant_id=tenant_id,
+        proposal_id=pending["action_id"],
+        expected_version=1,
+        client_action_id=str(uuid4()),
+    )
+    assert retried.kind == "duplicate"
+    requests_after_retry = business_client.get(
+        "/business/refund-requests",
+        params={"user_id": user_id, "tenant_id": tenant_id},
+        headers=_HEADERS,
+    ).json()["data"]["requests"]
+    assert len(requests_after_retry) == 1
+    assert requests_after_retry[0]["request_id"] == request["request_id"]
 
     from backend.customer_service.action import build_pending_action
 

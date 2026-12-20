@@ -41,7 +41,11 @@ class TraceStore:
         from backend.observability.trace_store_pg import PostgresTraceStore
         return super().__new__(PostgresTraceStore)
 
-    pass
+    def list_ids_by_session_id(
+        self, session_id: str, *, limit: int = 500,
+    ) -> list[str]:
+        """按稳定会话 ID 列出 Trace ID。"""
+        raise NotImplementedError
 
 
 # 模块级单例

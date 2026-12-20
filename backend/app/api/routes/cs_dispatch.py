@@ -13,6 +13,7 @@ from backend.customer_service.dispatch.service import (
     HandoffResult,
     create_or_reuse_handoff,
 )
+from backend.customer_service.trace import trace_customer_service_action
 from backend.memory.database import AsyncSessionLocal, MemoryDatabaseUnavailable
 
 router = APIRouter(prefix="/cs/conversations", tags=["智能客服-派单"])
@@ -56,13 +57,27 @@ async def request_handoff(
         raise HTTPException(403, detail="缺少可信租户身份")
 
     try:
-        result = await create_or_reuse_handoff(
-            session=session,
-            conversation_id=conversation_id,
-            user_id=identity.user_id,
-            tenant_id=identity.tenant_id,
-            idempotency_key=key,
-        )
+        with trace_customer_service_action(
+            "handoff_request",
+            session_id=conversation_id,
+            rejected_exceptions=(
+                ConversationNotFound,
+                ConversationForbidden,
+                HandoffConflict,
+            ),
+        ) as action_trace:
+            result = await create_or_reuse_handoff(
+                session=session,
+                conversation_id=conversation_id,
+                user_id=identity.user_id,
+                tenant_id=identity.tenant_id,
+                idempotency_key=key,
+            )
+            action_trace.set_output(
+                handoff_id=result.handoff_id,
+                handoff_state=result.handoff_state,
+                reused=result.reused,
+            )
     except ConversationNotFound as exc:
         raise HTTPException(404, detail=str(exc)) from exc
     except ConversationForbidden as exc:
