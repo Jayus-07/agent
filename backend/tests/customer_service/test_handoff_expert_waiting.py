@@ -34,11 +34,22 @@ def test_execute_handoff_enters_waiting_human(monkeypatch):
         lambda: store,
     )
     persisted: list[dict] = []
+    ticket_mirrors: list[dict] = []
+
+    class FakeTicketStore:
+        def create_sync(self, **fields):
+            ticket_mirrors.append(dict(fields))
+
+    monkeypatch.setattr(
+        "backend.customer_service.ticket_store.get_ticket_store",
+        lambda: FakeTicketStore(),
+    )
 
     def _fake_enter(**kwargs):
         persisted.append(dict(kwargs))
         return {
             "handoff_id": "hex-1",
+            "ticket_id": "HANDOFF-1",
             "handoff_state": HandoffState.WAITING_HUMAN.value,
             "updated_at": "2026-10-07T00:00:00+00:00",
         }
@@ -52,7 +63,7 @@ def test_execute_handoff_enters_waiting_human(monkeypatch):
         "user_id": "u-test",
         "session_id": "conv-test",
         "conversation_id": "conv-test",
-        "tenant_id": "default",
+        "tenant_id": "tenant-test",
     })
 
     # 专家返回态即排队中（cs_context 由此取值，拦截语义不变）
@@ -66,6 +77,12 @@ def test_execute_handoff_enters_waiting_human(monkeypatch):
     assert persisted[0]["conversation_id"] == "conv-test"
     assert persisted[0]["user_id"] == "u-test"
     assert persisted[0]["trigger_type"] == "explicit_request"
+    assert len(ticket_mirrors) == 1
+    assert ticket_mirrors[0]["ticket_id"] == "HANDOFF-1"
+    assert ticket_mirrors[0]["tenant_id"] == "tenant-test"
+    assert ticket_mirrors[0]["handoff_id"] == "hex-1"
+    assert ticket_mirrors[0]["conversation_id"] == "conv-test"
+    assert result["data"]["ticket_id"] == "HANDOFF-1"
 
     states = [s["handoff_state"] for s in store.saved]
     assert states == []
