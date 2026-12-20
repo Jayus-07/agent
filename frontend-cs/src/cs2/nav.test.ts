@@ -14,10 +14,10 @@ describe('cs 导航配置（P8 切换后路由）', () => {
     ])
   })
 
-  it('退款审核与数据看板标记为 supervisor 视角', () => {
+  it('只有工单管理和退款审核标记为 supervisor 专属', () => {
     const supervisorOnly = CS2_NAV_ITEMS
       .filter((item) => item.supervisorOnly)
       .map((item) => item.href)
-    expect(supervisorOnly).toEqual(['/cs/tickets', '/cs/refunds', '/cs/dashboard'])
+    expect(supervisorOnly).toEqual(['/cs/tickets', '/cs/refunds'])
   })
 })

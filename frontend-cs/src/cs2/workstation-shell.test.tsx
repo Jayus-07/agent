@@ -38,7 +38,7 @@ function mount() {
 }
 
 describe('WorkstationShell（/cs 工作台壳，P8 切换）', () => {
-  it('普通坐席隐藏工单管理、退款审核和数据看板入口', async () => {
+  it('普通坐席可看个人数据看板，但隐藏工单管理和退款审核', async () => {
     api.getMyStatus.mockResolvedValueOnce({
       agent_id: 'a1', status: 'online', accepting: true,
       presence_online: true, cs_role: 'agent',
@@ -50,6 +50,7 @@ describe('WorkstationShell（/cs 工作台壳，P8 切换）', () => {
       '/cs/workspace',
       '/cs/conversations',
       '/cs/qa',
+      '/cs/dashboard',
       '/cs/knowledge',
     ])
     const active = container.querySelector('a[aria-current="page"]')
@@ -73,6 +74,23 @@ describe('WorkstationShell（/cs 工作台壳，P8 切换）', () => {
       '/cs/dashboard',
       '/cs/knowledge',
     ])
+  })
+
+  it('坐席状态接口失败时继续隐藏主管入口，并明确显示权限暂不可用', async () => {
+    api.getMyStatus.mockRejectedValueOnce(new Error('synthetic status service unavailable'))
+    const container = mount()
+    await act(async () => {})
+
+    const links = Array.from(container.querySelectorAll('nav a'))
+    expect(links.map((a) => a.getAttribute('href'))).toEqual([
+      '/cs/workspace',
+      '/cs/conversations',
+      '/cs/qa',
+      '/cs/dashboard',
+      '/cs/knowledge',
+    ])
+    expect(container.textContent).toContain('客服权限暂不可用')
+    expect(container.textContent).not.toContain('客服坐席')
   })
 
   it('children 渲染在内容区', () => {

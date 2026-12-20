@@ -9,6 +9,7 @@ vi.mock('./api', () => api)
 type ReceivedEvent = {
   type: string
   seq: number | null
+  eventId?: string
   payload: Record<string, unknown>
 }
 
@@ -54,7 +55,12 @@ import { useAgentSocket } from './useAgentSocket'
 function Harness() {
   useAgentSocket(
     (evt) => {
-      events.push({ type: evt.type, seq: evt.seq, payload: evt.payload })
+      events.push({
+        type: evt.type,
+        seq: evt.seq,
+        ...(evt.eventId ? { eventId: evt.eventId } : {}),
+        payload: evt.payload,
+      })
     },
     { onReconnect: () => socketLog.reconnects += 1 },
   )
@@ -99,8 +105,57 @@ describe('useAgentSocket（cs2 坐席 WS）', () => {
     const instances = await mount()
     expect(api.issueWsTicket).toHaveBeenCalled()
     expect(instances[0].url).toContain('/ws/cs/agent?ticket=t-1')
-    instances[0].emit({ type: 'message.created', seq: 5, event_id: 'e5', payload: { conversation_id: 'c1' }, ts: 'x' })
-    expect(events).toEqual([{ type: 'message.created', seq: 5, payload: { conversation_id: 'c1' } }])
+    await act(async () => {
+      instances[0].emit({
+        type: 'message.created',
+        seq: 5,
+        event_id: 'e5',
+        payload: { conversation_id: 'c1' },
+        ts: 'x',
+      })
+    })
+    expect(events).toEqual([{
+      type: 'message.created',
+      seq: 5,
+      eventId: 'e5',
+      payload: { conversation_id: 'c1' },
+    }])
+  })
+
+  it('为合成消息保留 event_id、seq、conversation_id 和 message_id 以便精确对账', async () => {
+    const instances = await mount()
+    await act(async () => {
+      instances[0].emit({
+        type: 'message.created',
+        event_id: 'event-synthetic-17',
+        seq: 17,
+        payload: {
+          conversation_id: 'conversation-synthetic-1',
+          message: {
+            message_id: 'message-synthetic-17',
+            sender_type: 'user',
+            content_type: 'text',
+            content: '',
+          },
+        },
+        ts: 'synthetic-time',
+      })
+    })
+
+    expect(events).toEqual([{
+      type: 'message.created',
+      seq: 17,
+      eventId: 'event-synthetic-17',
+      payload: {
+        conversation_id: 'conversation-synthetic-1',
+        message: {
+          message_id: 'message-synthetic-17',
+          sender_type: 'user',
+          content_type: 'text',
+          content: '',
+        },
+      },
+    }])
   })
 
   it('AgentHub 扁平业务字段会并入事件 payload', async () => {
@@ -116,6 +171,7 @@ describe('useAgentSocket（cs2 坐席 WS）', () => {
     expect(events).toEqual([{
       type: 'assist.suggestion',
       seq: null,
+      eventId: 'assist-1',
       payload: {
         conversation_id: 'c1',
         trigger: 'message',
@@ -126,11 +182,13 @@ describe('useAgentSocket（cs2 坐席 WS）', () => {
 
   it('嵌套 payload 字段覆盖同名的信封字段', async () => {
     const instances = await mount()
-    instances[0].emit({
-      type: 'message.created',
-      seq: 6,
-      conversation_id: 'outer',
-      payload: { conversation_id: 'inner' },
+    await act(async () => {
+      instances[0].emit({
+        type: 'message.created',
+        seq: 6,
+        conversation_id: 'outer',
+        payload: { conversation_id: 'inner' },
+      })
     })
     expect(events[0].payload).toEqual({ conversation_id: 'inner' })
   })
@@ -145,26 +203,28 @@ describe('useAgentSocket（cs2 坐席 WS）', () => {
   it('20s 保活 ping；断线后按 1s 退避重连并换新 ticket，重连触发对账回调', async () => {
     vi.useFakeTimers()
     const instances = await mount()
-    instances[0].open()
+    await act(async () => instances[0].open())
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20_000)
     })
     expect(instances[0].sent).toContain('ping')
 
-    instances[0].drop()
+    await act(async () => instances[0].drop())
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_000)
     })
     expect(api.issueWsTicket).toHaveBeenCalledTimes(2)
     expect(FakeWebSocket.instances.length).toBe(2)
-    FakeWebSocket.instances[1].open()
+    await act(async () => FakeWebSocket.instances[1].open())
     expect(socketLog.reconnects).toBe(1)
   })
 
   it('事件 seq 只前进不回退', async () => {
     const instances = await mount()
-    instances[0].emit({ type: 'message.created', seq: 9, payload: {} })
-    instances[0].emit({ type: 'message.created', seq: 3, payload: {} })
+    await act(async () => {
+      instances[0].emit({ type: 'message.created', seq: 9, payload: {} })
+      instances[0].emit({ type: 'message.created', seq: 3, payload: {} })
+    })
     expect(events.map((e) => e.seq)).toEqual([9, 3])
   })
 
