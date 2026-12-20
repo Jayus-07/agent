@@ -135,7 +135,7 @@ class _FakeService:
 
     async def get_session_messages(
         self, session_id: str, user_id: str | None = None,
-        tenant_id: str | None = None,
+        tenant_id: str | None = None, *, include_failed_attempts: bool = False,
     ) -> dict:
         self.seen_user_id = user_id
         self.seen_tenant_id = tenant_id
