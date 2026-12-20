@@ -191,7 +191,7 @@ describe("SidebarUserMenu", () => {
     expect(navigate).toHaveBeenCalledTimes(1);
   });
 
-  it("collapsed 侧栏移动端裁切、md 以上允许右侧 popover 溢出", () => {
+  it("collapsed 侧栏移动端保留导航入口并裁切、md 以上允许右侧 popover 溢出", () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -201,6 +201,7 @@ describe("SidebarUserMenu", () => {
     mounted.push({ container, root });
 
     const aside = container.querySelector("aside");
+    expect(aside?.className).toContain("w-14");
     expect(aside?.className).toContain("overflow-hidden");
     expect(aside?.className).toContain("md:overflow-visible");
   });

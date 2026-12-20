@@ -32,7 +32,7 @@ export default function Sidebar({ collapsed, onToggle }: Props) {
 
   if (collapsed) {
     return (
-      <aside id="admin-navigation" className="w-0 shrink-0 overflow-hidden md:w-14 md:flex md:flex-col md:items-center md:py-3 md:overflow-visible glass border-r border-black/5 gap-1">
+      <aside id="admin-navigation" className="w-14 shrink-0 flex flex-col items-center py-3 overflow-hidden md:overflow-visible glass border-r border-black/5 gap-1">
         <button type="button" onClick={onToggle} className="min-h-10 min-w-10 p-2 rounded-lg hover:bg-black/5 transition-colors text-text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" aria-label="展开导航" aria-expanded="false" aria-controls="admin-navigation">
           <PanelLeft size={18} />
         </button>
