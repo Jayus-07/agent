@@ -512,4 +512,3 @@ def test_local_oauth_refresh_revocation_locks_the_whole_token_family(monkeypatch
     assert revoked.status_code == 200
     assert db.family_locks == [expected_lock]
     assert all(row["revoked_at"] is not None for row in db.tokens.values())
-
