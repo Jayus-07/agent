@@ -363,3 +363,16 @@
 - 证据归位：`evidence/` 原有 26 张截图；本任务 2026-12-06 的 10 张 `before-*.png` 此前只完整保存在 `mcp-enterprise-hardening` 工作树。已把本目录缺失的 `before-03`、`05`、`06`、`07`、`09`、`10` 共 6 张复制进来；`before-02`、`before-04` 两边内容不同（本目录版本拍摄于 13:18，晚于治理树的 13:09/13:10），保留本目录版本，治理树版本以 `@from-mcp-enterprise-hardening-20261206` 后缀另存，未覆盖任何现有文件；复制后逐字节校验。现共 34 张。
 - 未完成项不变：真实 APISIX/API、数据库、MCP 上游、OAuth/IdP 登录、真实 Trace 落库读回、租户授权和生产部署均未验收；浏览器 OAuth 复验缺"独立临时 profile + profile 级 CA 信任"方案；`readiness.json` 证据仍为 false。`acceptance/` 下的 Keycloak 用户文件与 `*.vars` 含凭据，仓库为公开仓库，这些文件不得原样入库，归档或脱敏方式待维护者决定。
 - 状态：`BLOCKED`（外部阻塞）。离线部分就绪；真实验收待维护者提供获批 IdP 测试身份、管理端测试管理员与隔离服务器；提交与 PR 待维护者确认。
+
+## 接手收尾：提交与 PR（2026-12-20，ZCode）
+
+- 按维护者指示接手旧工作树处理（只保留 `enterprise-p0` 在途树）。本树改动按关注点分为 7 个提交推送到分支 `codex/mcp-admin-ux-acceptance` 并开 PR：https://github.com/Jayus-07/agent/pull/629 。未合并 main、未构建镜像、未启动容器、未连接共享栈、数据库或 IdP。
+- 提交拆分：`1c0681b` 调试调用 Trace 契约与失败反馈；`f0780d5` 授权门禁、Trace 详情终态与窄屏侧栏；`0086315` 凭据页与治理配置合成操作链；`4f1ed31` `tools/call` 脱敏 Trace 与 introspection 指定 CA；`6ce95e1` 启动预热开关；`bf6ef69` 隔离验收前置包；`13551ae` 任务文档与证据。
+- 凭据复核更正：12-19 记录称 `acceptance/` 下 `*.vars` 与 Keycloak 用户文件“含凭据”。本次逐项核对（值掩码显示、不回显）：两个 `*.vars` 的 16 个敏感值全部是 `STATIC_CHECK_ONLY` 占位串；`mcp-acceptance-realm.json` 与 `mcp-acceptance-users-0.json` 的口令分别是 `${MCP_ACCEPTANCE_IDP_CLIENT_SECRET}`、`${MCP_ACCEPTANCE_IDP_TEST_PASSWORD}` 环境变量引用，没有字面值。因此这些文件原样入库，不需要脱敏或删除。
+- 本轮验证（2026-12-20 重跑）：后端 `33 + 17 + 4 + 5 + 37 + 40 = 136 passed`；`acceptance/test_preflight.py` 15 passed；`frontend-admin` 6 个文件 51 passed，`tsc --noEmit --incremental false` 退出码 0；`py_compile`、`node --check`、`git diff --check` 通过。ruff：`backend/app/server.py`（17 条）、`tool_governance/guard.py`（4）、`mcp_servers/protocol_app.py`（1）、`tool_routes.py`（2）与 main 相同，均为既有问题；本次改动在 `tool_routes.py` 引入的 1 处函数内导入顺序已修正，修正后复跑 `test_admin_mcp_api.py` 33 passed。验收脚本与其余新增 Python 文件 ruff 无问题。
+- 证据抽检：查看 `before-02-create-form`、`before-09-grant-ready`、`after-02-debug-failed-trace`、`after-07-agent-grant`、`after-14-failure-diagnostics`、`after-15-failure-trace-diagnostics` 共 6 张，只含合成连接（`ux-synthetic-kb`、`synthetic.example`）、合成 Trace 号与“本地验收管理员 / 合成管理员”等虚构账号，没有凭据或真实地址。其余 28 张未逐张查看，依据本文件上方“所有截图仅包含虚构账号和合成数据”的记录入库。
+- 截图数量更正：现有 34 张 = 修前 15（含 2 张 `@from-mcp-enterprise-hardening-20261206`）+ 修后 19。其中 `before-02-create-form` 与 `before-03-create-filled`、`before-05-tool-pending` 与 `before-07-tool-overview`、`after-06-viewer-denied` 与 `before-12-viewer-denied` 三组内容逐字节相同。`before-03-create-filled` 与空表单截图一致，说明“已填写”状态当时并未实际截到，引用它时不要当作填写态证据。
+- 与 `codex/mcp-prod-idp-source-check`（#615）在 `backend/app/server.py`、`docs/development/tool-skill-guide.md`、`docs/operations/mcp-server-governance.md` 三个文件上都有改动；两个 PR 后合入的一方需要解决这三处冲突。
+- 未完成项（不变）：真实 APISIX/API、数据库、MCP 上游、OAuth/IdP 登录、真实 Trace 落库读回、租户授权和生产部署均未验收；`readiness.json` 证据仍为 false；浏览器 OAuth 复验缺“独立临时 profile + profile 级 CA 信任”方案。
+- 仓库外残留（2026-12-20 只读核对仍在，未清理）：临时目录 `D:\tmp\mcp-acceptance-idp-1796562837556-3n3v3c36`（一次性 CA/私钥、隔离随机凭据、Firefox 临时 profile，此前删除被安全策略拦截）；Docker 项目 `agent-mcp-acceptance` 的 4 个已停止容器、卷 `agent-mcp-acceptance_keycloak_data`、2 个网络，以及 `quay.io/keycloak/keycloak` 镜像（750MB）。这些不属于工作树范围，需维护者用获批方式清理。
+- 状态：`BLOCKED`（外部阻塞不变）。已开 PR，等待评审、与 #615 的合并顺序及合并确认。
