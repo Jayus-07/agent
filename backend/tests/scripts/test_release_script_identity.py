@@ -140,6 +140,9 @@ def _prepare_release_behavior_repo(
     fail_up: bool = False,
     missing_service: str = "",
     gate_exit_code: int = 0,
+    running_mcp_services_after_stop: str = (
+        "mcp-data\nmcp-knowledge\nmcp-results"
+    ),
 ) -> tuple[Path, str, str, dict[str, str]]:
     root, _, bash, env = _prepare_release_repo(tmp_path)
     source_root = Path(__file__).resolve().parents[3]
@@ -155,8 +158,9 @@ def _prepare_release_behavior_repo(
     )
     (root / "backend/scripts/verify_release_gate.py").write_text(
         "import os\n"
+        "import sys\n"
         "with open(os.environ['DOCKER_CALLS'], 'a', encoding='utf-8') as stream:\n"
-        "    stream.write('gate\\n')\n"
+        "    stream.write('gate ' + ' '.join(sys.argv[1:]) + '\\n')\n"
         "raise SystemExit(int(os.getenv('FAKE_GATE_EXIT_CODE', '0')))\n",
         encoding="utf-8",
     )
@@ -190,6 +194,10 @@ case "${1:-}" in
     printf '%s\\n' apisix app rag-service mcp-service mcp-knowledge mcp-data mcp-results db-migrate
     ;;
   ps)
+    if [[ "${2:-}" == "--services" && "${3:-}" == "--status" && "${4:-}" == "running" ]]; then
+      printf '%s\n' "$FAKE_RUNNING_MCP_SERVICES_AFTER_STOP"
+      exit 0
+    fi
     if [[ "${2:-}" == "-q" ]]; then
       [[ "${3:-}" != "${MISSING_SERVICE:-}" ]] || exit 0
       case "${3:-}" in
@@ -199,6 +207,8 @@ case "${1:-}" in
         mcp-results) echo results-mcp-container ;;
       esac
     fi
+    ;;
+  stop)
     ;;
 esac
 """
@@ -218,6 +228,7 @@ esac
     env["FAKE_FAIL_UP"] = "1" if fail_up else "0"
     env["MISSING_SERVICE"] = missing_service
     env["FAKE_GATE_EXIT_CODE"] = str(gate_exit_code)
+    env["FAKE_RUNNING_MCP_SERVICES_AFTER_STOP"] = running_mcp_services_after_stop
     env["BASH_ENV"] = _bash_path(str(bash_env))
     env["COMPOSE_PROFILES"] = "mcp-domains"
     env["RELEASE_PASSWORD"] = "release-test-password"
@@ -299,6 +310,25 @@ def test_release_script_stops_old_mcp_only_after_domains_are_healthy(tmp_path: P
     assert calls.index("docker inspect --format {{.State.Health.Status}} data-mcp-container") < apisix_index
     assert calls.index("docker inspect --format {{.State.Health.Status}} results-mcp-container") < apisix_index
     assert calls.index("gate") < stop_index
+    assert "--allow-legacy-mcp-during-transition" in calls
+    assert calls.index("docker compose ps --services --status running") > stop_index
+
+
+def test_release_script_restores_compat_service_if_final_topology_is_wrong(
+    tmp_path: Path,
+):
+    root, full_sha, bash, env = _prepare_release_behavior_repo(
+        tmp_path,
+        health_status="healthy",
+        running_mcp_services_after_stop="mcp-data\nmcp-knowledge",
+    )
+
+    result = _run_release(root, bash, env, full_sha[:7])
+    calls = Path(tmp_path / "docker-calls.log").read_text(encoding="utf-8")
+
+    assert result.returncode != 0
+    assert "切换后的 MCP 拓扑不符合严格要求" in result.stdout
+    assert "docker compose --profile mcp-domains up -d mcp-service" in calls
 
 
 def test_release_script_keeps_old_mcp_when_release_gate_fails(tmp_path: Path):
