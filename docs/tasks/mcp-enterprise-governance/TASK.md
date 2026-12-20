@@ -3,9 +3,9 @@
 状态：进行中 \
 启动日期：2026-11-30 \
 起始基线：main `d947438adb6d10062e1645131b64261443457154` \
-改造基线：PR #610（核心 MCP 改造）、PR #613（离线基准修复）和 PR #614（生产验收记录）均已合并；当前 `main` 为 `caf452d`（2026-12-04）。
+改造基线：PR #610（核心 MCP 改造）、PR #613（离线基准修复）和 PR #614（生产验收记录）均已合并；本工作树最近同步到 `7d88a9a`，当前 HEAD 为 `34312c79bb8ecf87395917ec26df80969a69a2c3`。远端 `origin/main` 为 `8b8903dcc5952ab503a72231f31bb87ccc707802`，当前分支相对其领先 5、落后 1 个提交；本批次不做同步、提交、推送或合并。
 工作树：`C:\Users\wh\.codex\worktrees\mcp-enterprise-hardening\agent` \
-当前续工分支：`codex/mcp-prod-idp-source-check`（基于最新 `main` `caf452d`，用于记录生产配置核对进展）。
+当前续工分支：`codex/mcp-prod-idp-source-check`（继续完成项目本地 MCP OAuth 授权及后续交付验收）。
 
 ## 目标
 
@@ -13,7 +13,7 @@
 
 本任务包含两条调用方向：
 
-身份提供方沿用公司现有已获批 IdP；本任务不包括新 IdP 选型、采购或建设，只完成 MCP 所需生产参数接入和验证。
+身份来源以本项目为准：复用 Agent Platform 已有本地账号、HttpOnly 登录会话和用户权限，在项目内提供 MCP OAuth 授权端点；不假设公司外部 IdP 存在，也不把 `JWT_SECRET` 当作 OAuth 客户端密钥。
 
 1. 平台把已治理的内部能力通过 MCP 提供给外部 Host/Agent。
 2. 平台把经审核的外部 MCP 能力接入内部 Router/Skill/Tool Runtime。
@@ -32,15 +32,15 @@
 | 承重描述与 Schema | 100% 描述包含动作/对象/适用时机/不适用边界；范围内完整保留 JSON Schema 约束，超大或过深 Schema 在存储前拒绝 | 描述覆盖守卫；源 Schema 与 MCP `tools/list` 结构对账；8 KiB/16 层/2048 节点及发现批次预算测试 |
 | 输出瘦身/分页 | 默认请求 limit=20；服务端按整份结果确定所有页面共用的实际页大小，并统一预留引用元数据空间，使省略后续页 `page_size` 时仍不改变页码偏移；保留字段原值，单条超限时明确失败；最终结果页连同引用元数据或错误说明不超过 16 KiB；文本页按 JSON 编码后的字节数留有安全余量；外部 MCP 与 HTTP API 动态工具响应流均受解压后字节上限保护；大结果走共享持久化、用户/租户绑定的限时结果引用 | 各工具输出边界测试；异构长行全量分页无重复/遗漏、字段值完整；省略 `page_size` 的引用分页完整性；引用/错误包装与控制字符的最终页字节上限；单条超限修复提示；外部 MCP 与 HTTP API 的 Content-Length、chunked 与压缩响应超限拒绝；新进程读取与跨用户/租户拒绝；代表性高结果对照 Token 与数据完整性；调用日志/连接错误不包含渲染 URL 和异常原文 |
 | 自愈错误 | 统一机器可读错误、可修复原因、下一步建议和 trace_id；不泄露异常原文。未分类内部故障固定使用 `internal_error`、禁止盲目重试，并确保能用响应 trace/关联 ID 定位安全日志 | 业务失败、拒绝、重试、超时、输入错误及内部异常脱敏契约测试 |
-| 无状态与幂等 | 服务进程无业务会话状态；所有写操作有幂等键；超时未知结果进入核对，禁止盲重试 | `backend/tests/mcp_registry/test_persistent_state.py` 在隔离 PostgreSQL 上验证跨 Store 实例重放、重复消费和不同参数冲突；未知结果与运维裁决另验 |
+| 无状态与幂等 | 服务进程无业务会话状态；所有写操作有幂等键；超时未知结果进入核对，禁止盲重试。动态 MCP 的子键按请求、工具、操作和参数识别同一写入；结果未知后必须先查上游状态，参数变化视为新操作 | `backend/tests/mcp_registry/test_persistent_state.py` 在隔离 PostgreSQL 上验证跨 Store 实例重放、重复消费和同键不同参数冲突；`backend/tests/mcp_registry/test_runtime_merge.py` 验证动态 MCP 同参重放不重复出网、未知结果阻止原调用重试；业务状态核对需按生产目标验收 |
 | REST MCP 线程池超时 | 调用方超时不能证明工具已停止；响应必须附 `trace_id`、标记 `retryable=false`，提示先核对业务状态再决定后续操作 | `backend/tests/test_mcp_returnfix_acceptance.py` 验证线程在超时响应后仍可完成、响应不建议自动重试且 trace 与日志一致；缺失工具和非法 trace 同样返回可检索的安全关联号 |
 | 对外静态 MCP 写操作 | 当前标准 MCP 目录只开放 R0/R1 只读工具；注册时拒绝写工具。动态 MCP 调入平台的写调用才使用当前持久确认/幂等链。若未来新增对外写工具，必须先把 prepare/confirm、可信 actor/tenant 与幂等链接入 MCP 协议边界 | `backend/tests/test_mcp_server_domains.py` 校验静态写工具启动拒绝；新增写能力需补协议级跨 Worker/重放验收 |
 | 零密钥上下文/OAuth | 凭据不进 Prompt；远程用户调用绑定用户/租户/域级作用域；支持时对上游执行 OBO，且只申请显式最小 scope；长任务用独立密文委托凭证，不写任务输入或图检查点 | knowledge/data/results 各自要求独立 scope；错误 issuer/audience/跨域 scope/tenant 在协议边界拒绝，工具和租户限流均不执行；OBO 只接受 access-token 类型、短期 Bearer 和不宽于申请值的 scope；异步任务凭证绑定 task/user/tenant、最长 JWT 剩余有效期 30 分钟；Worker 和每次 OBO 出站重验 Redis 会话，凭证写入/刷新通过任务行锁与状态变更串行化，终态触发器清理，5 分钟 maintenance 任务清理其余过期密文；暂停任务所有者可携带新有效令牌恢复并更新密文，状态竞争返回 409；跨租户隔离；凭据不出现在 prompt/log/trace；隔离 PostgreSQL 用例验证跨进程读取、错误用户/租户读写拒绝、非 Agent 长任务及终态写入拒绝、刷新和过期清理，以及 SUCCESS/FAILED/CANCELLED 终态触发器清除；真实 Celery Worker 集成测试在任务运行中删除 Redis 会话，随后通过 MCP registry 的 OBO 头解析入口确认在出网前拒绝。 |
 | HITL | 高危、不可逆、外发、配置和计费写操作强制用户确认/管理员审批；低风险例外必须登记审核；审批写入要求持久存储 | 确认绑定 actor/tenant/参数指纹/过期；REST MCP、标准 MCP 与普通/流式聊天均能传递已确认编号；图节点可读取但 checkpoint 不保存编号本身，后台任务移交清除确认引用，过期引用 fail-closed；两个独立 Store 并发消费时仅一个成功，后续重放拒绝；`test_tool_approval.py` 验证持久库故障后重试恢复、内存审批不授权副作用；`test_operator_role_rbac.py` 验证批准/驳回在存储不可用时返回 503；聊天头与 checkpoint 边界由 `test_chat_tool_confirmation.py`、`test_request_context.py` 和 `test_chat_plan_handoff.py` 覆盖 |
-| Gateway/防投毒 | MCP 外部入口集中；Schema/描述变更锁定并重审；生产/预发出站白名单使用精确 Host；SSRF、完整 DNS 地址校验并固定实际 TCP 目标；传输层再次按审核的 `network_scope` 校验拨号 IP；重定向检查 fail-closed；工具返回视为不可信输入；APISIX MCP 调用入口限制请求体为 1 MiB | APISIX 路由、请求体上限与 Compose 不发布 8091 的回归守卫；当前源码经 APISIX 的隔离运行 smoke（默认与 knowledge/data/results 路由，目录数 11/5/5/1，initialize/tools/list 200、匿名 401、错误 Origin 403）；Schema drift、恶意描述/结果注入测试；`test_mcp_pinned_transport.py` 用真实 HTTP 服务验证只连接已校验 IP、私网默认拒绝、显式私网授权、原域名 Host 不变及错误 Host 被拒；`test_mcp_probe_redirect.py` 验证探活不跟随跳转；生产 Release Gate 13 逐项比对运行中 MCP 服务的 OAuth 资源/issuer 元数据，验证匿名拒绝、challenge 主机/路径与 resource URL 一致，并通过无效 Bearer 请求实触发 IdP introspection（IdP 不可用必须 fail-closed）。真实 token 的 scope 与用户/租户授权仍需隔离 IdP 验收 |
+| Gateway/防投毒 | MCP 外部入口集中；Schema/描述变更锁定并重审；生产/预发出站白名单使用精确 Host；SSRF、完整 DNS 地址校验并固定实际 TCP 目标；传输层再次按审核的 `network_scope` 校验拨号 IP；重定向检查 fail-closed；工具返回视为不可信输入；APISIX MCP 调用入口限制请求体为 1 MiB | APISIX 路由、请求体上限与 Compose 不发布 8091 的回归守卫；当前源码经 APISIX 的隔离运行 smoke（默认与 knowledge/data/results 路由，目录数 11/5/5/1，initialize/tools/list 200、匿名 401、错误 Origin 403）；Schema drift、恶意描述/结果注入测试；`test_mcp_pinned_transport.py` 用真实 HTTP 服务验证只连接已校验 IP、私网默认拒绝、显式私网授权、原域名 Host 不变及错误 Host 被拒；`test_mcp_probe_redirect.py` 验证探活不跟随跳转；生产 Release Gate 13 逐项比对运行中 MCP 服务与 Agent Platform 本地 OAuth 授权服务的资源/issuer 元数据，验证授权端点、匿名拒绝和无效 Bearer introspection（授权服务不可用必须 fail-closed）。真实用户/租户授权通过项目本地会话与隔离测试身份验收 |
 | stdio 日志边界（条件适用） | 当前平台 MCP 按 ADR-0011 只提供 Streamable HTTP，不开放 stdio；如未来经需求评审增加 stdio 入口，stdout 仅输出 JSON-RPC、所有日志写入 stderr | 通过 ADR-0011 的传输决策核对当前适用范围；新增 stdio 入口时必须补 stdout/stderr 纯净性测试 |
 | 可观测性 | 统一记录 actor/tenant/client/domain/tool/schema/risk/approval/idempotency/output/latency/trace，不记秘密和敏感原文；租户限额跨域共享 | 工具审计脱敏断言、Trace 响应头、`test_mcp_tenant_rate_limit.py` 验证租户窗口隔离、生产 Redis 故障拒绝，以及 CI 专用 Redis（6380）和显式本机隔离 Redis（6381）上的真实 Lua 跨实例共享；网关 IP 限流与服务租户限流分别验收 |
-| 业务域 Server 集群 | 按当前真实 MCP 能力拆知识检索（RAG）、业务数据（SQL）、结果分页（results）；生产及生产验收必须运行三个独立域服务，兼容单体只用于本地或受控回退；域边界、授权和工具数由代码守卫，未来新能力按真实业务归域 | Compose/APISIX 分域部署拓扑与当前源码运行 smoke 已覆盖各域路由和目录；生产预检拒绝单体拓扑，发布工作流必须拉取并启动三个域服务；发布切换先启动目标服务并等待健康，再停旧拓扑，目标不健康时保留旧 MCP；Gate 13 精确拒绝漏域或混入兼容服务；分域 OAuth 真实用户授权、租户限流、4C8G 资源容量及生产回滚还需按目标环境验收；不复制 Endpoint 或制造工具 |
+| 业务域 Server 集群 | 按当前真实 MCP 能力拆知识检索（RAG）、业务数据（SQL）、结果分页（results）；生产及生产验收必须运行三个独立域服务，兼容单体只用于本地或受控回退；域边界、授权和工具数由代码守卫，未来新能力按真实业务归域 | Compose/APISIX 分域部署拓扑与当前源码运行 smoke 已覆盖各域路由和目录；生产预检拒绝单体拓扑，发布工作流必须拉取并启动三个域服务；发布切换先启动目标服务并逐个等待健康，再更新网关。Gate 默认严格；发布脚本只在切换窗口允许旧兼容服务与三域共存并只检查目标三域，Gate 通过后停止旧服务并二次核对最终拓扑恰好为三域，异常时尝试恢复兼容入口；分域 OAuth 真实用户授权、租户限流、4C8G 资源容量及生产回滚还需按目标环境验收；不复制 Endpoint 或制造工具 |
 
 ### 动态 MCP 数据库 E2E 的 CI 归属
 
@@ -79,10 +79,10 @@
 ### 阶段 3：统一 MCP Gateway 与身份
 
 - 标准 Streamable HTTP 入口经 APISIX；APISIX 做统一路由/IP 级保护，MCP OAuth 资源服务验证用户身份；服务按共享 Redis 租户限流，后端仅内部可达。管理 API 继续独立路由，但沿用平台身份与审计策略。
-- 远程用户使用 OAuth 2.1 资源访问身份，校验 issuer/audience/expiry/scope，可信身份由服务端上下文注入。
+- 远程用户先用 Agent Platform 现有账号登录并明确同意授权，再使用项目本地 OAuth 2.1 授权服务签发的短期令牌；MCP 域校验 issuer/audience/expiry/scope，可信身份由服务端上下文注入。
 - 每个分域入口校验本域 scope，拒绝全域 `mcp:tools` 和其他域的基础/子 scope；生产预检同样拦截错误配置；`all` 兼容入口仍以显式 `mcp:tools` 表示完整工具面。
 - 上游支持时使用 OBO/token exchange；不支持时使用最小权限服务凭据并将执行主体标为服务身份。
-- 动态 MCP OBO 连接必须显式登记最小权限 scope；token exchange 响应必须声明签发类型为 OAuth access token、Bearer 且短期有效，若回传 scope 则不得超出申请范围。
+- 动态 MCP 的 OBO 仅在目标上游授权服务信任平台签发方并支持 Token Exchange 时启用；必须显式登记最小权限 scope，响应必须声明签发类型为 OAuth access token、Bearer 且短期有效，若回传 scope 则不得超出申请范围。没有可用上游授权服务时不冒称用户委托，使用已审核的受限服务凭据。
 - Origin/Host 校验在所有 HTTP 环境开启；生产 allowlist 未配置时 fail-closed。
 - 动态 MCP 出站主机白名单设为生产必需，连接登记和每次调用均检查 URL、DNS 解析及重定向。
 
@@ -113,9 +113,9 @@
 - 旧 API Key 仅作迁移期凭据；客户端迁移完成后撤销，不长期保留远程共享密钥入口。
 - 最终依据本表一次性完成全量验收；所有偏离需要写明代码证据、影响、Owner 和关闭条件。
 
-生产验收单独记录，不以本地或预生产证据替代：获批部署后记录目标 Commit、镜像版本、迁移、Gate 13、knowledge/data/results 三个域服务健康、OAuth issuer/resource、专用测试身份的租户授权、Redis 限流、审计与 Trace，并附 4C8G 峰值负载和宿主余量证据；容量不足时先扩容或迁至专用节点，不能退回单体拓扑后记为通过。另须确认生产/预生产的静态 Bearer 与 OBO 上游目标均使用 HTTPS，并验证明文 HTTP 凭据目标在登记和运行边界都会被拒绝。生产只读 canary 使用专用测试身份和合成/专用数据；生产写 canary 仅在另有明确批准的测试目标时执行，核对用户确认/审批、一次性消费、幂等重放和结果未知裁决。没有获批部署或安全写目标时，对应生产项标记 `UNVERIFIED` 并保留为发布门禁，不得记作通过。
+生产验收单独记录，不以本地或预生产证据替代：获批部署后记录目标 Commit、镜像版本、迁移、Gate 13、knowledge/data/results 三个域服务健康、项目本地 OAuth issuer/resource、现有账号登录后的专用测试用户和租户授权、Redis 限流、审计与 Trace，并附 4C8G 峰值负载和宿主余量证据；容量不足时先扩容或迁至专用节点，不能退回单体拓扑后记为通过。另须确认生产/预生产的静态 Bearer 与 OBO 上游目标均使用 HTTPS，并验证明文 HTTP 凭据目标在登记和运行边界都会被拒绝。生产只读 canary 使用专用测试账号和合成/专用数据；生产写 canary 仅在另有明确批准的测试目标时执行，核对用户确认/审批、一次性消费、幂等重放和结果未知裁决。没有获批部署或安全写目标时，对应生产项标记 `UNVERIFIED` 并保留为发布门禁，不得记作通过。
 
-生产切换顺序要求先启动非网关目标服务并逐个等待 knowledge/data/results MCP 健康，再更新 APISIX 路由；Release Gate 通过后才停止旧 MCP 服务。目标 MCP 不健康时，发布脚本必须在网关切换前退出。
+生产切换顺序要求先启动非网关目标服务并逐个等待 knowledge/data/results MCP 健康，再更新 APISIX 路由；目标 MCP 不健康时，发布脚本必须在网关切换前退出。Gate 默认严格核对拓扑；发布脚本仅在过渡窗口允许旧兼容服务与三个目标域共存并验收目标域，Gate 通过后停旧服务并复核最终拓扑必须恰好为三个域，失败时保留或尝试恢复兼容入口。
 
 ## 总体完成标准
 
