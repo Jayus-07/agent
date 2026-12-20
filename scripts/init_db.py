@@ -399,6 +399,8 @@ MIGRATION_TARGETS: dict[str, str] = {
     "158_mcp_oauth_on_behalf_of.sql": "memory",
     # 超时工单摘要任务持久化，确保 LLM 超时或 worker 重启后可以续跑。
     "159_cs_timeout_ticket_summary_jobs.sql": "memory",
+    # 项目内 MCP OAuth 授权服务器，令牌哈希与用户会话存于 memory.auth。
+    "160_mcp_local_oauth_authorization_server.sql": "memory",
 }
 
 # 数字排序之外需要压到最后执行的（依赖其它迁移先建好的对象）。

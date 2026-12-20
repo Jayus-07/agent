@@ -35,6 +35,8 @@ _SKIP_AUTH_PREFIXES = (
     "/docs",
     "/redoc",
     "/openapi.json",
+    # OAuth AS 发现文档公开；令牌与 introspection 路由各自执行 OAuth 校验。
+    "/.well-known/oauth-authorization-server",
     # 服务间内部端点：不走 API Key，由 internal_ai.py 的
     # verify_internal_token 依赖校验 X-Internal-Token
     "/internal",
