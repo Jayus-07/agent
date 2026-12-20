@@ -169,6 +169,8 @@ exit /b 0
 call :confirm rebuild
 if errorlevel 1 exit /b 0
 if /i "!TARGET!"=="backend" goto rebuild_backend_only
+if /i "!TARGET!"=="eval-worker" goto rebuild_eval_worker
+if /i "!TARGET!"=="eval-runtime" goto rebuild_eval_runtime
 if /i "!TARGET!"=="mcp" goto rebuild_mcp_only
 if /i "!TARGET!"=="admin" goto rebuild_frontend_only
 if /i "!TARGET!"=="web" goto rebuild_frontend_only
@@ -187,6 +189,53 @@ call :rebuild_mcp
 if errorlevel 1 exit /b 1
 call :status_mcp
 exit /b 0
+
+:: Rebuild only the evaluation worker so an evaluation fix does not restart
+:: the shared API, RAG, MCP, or business workers.
+:rebuild_eval_worker
+call :set_build_identity
+if errorlevel 1 exit /b 1
+set "EVAL_PROJECT_DIRECTORY=%DEVCTL_PROJECT_DIRECTORY%"
+if not defined EVAL_PROJECT_DIRECTORY set "EVAL_PROJECT_DIRECTORY=%ROOT%"
+pushd "%ROOT%"
+echo   [evaluation-worker] docker compose build evaluation-worker ...
+docker compose --project-directory "%EVAL_PROJECT_DIRECTORY%" build evaluation-worker
+if errorlevel 1 goto rebuild_eval_worker_fail
+echo   [evaluation-worker] docker compose up -d --no-deps evaluation-worker ...
+docker compose --project-directory "%EVAL_PROJECT_DIRECTORY%" up -d --no-deps evaluation-worker
+if errorlevel 1 goto rebuild_eval_worker_fail
+popd
+exit /b 0
+
+:rebuild_eval_worker_fail
+set "RC=%ERRORLEVEL%"
+popd
+echo   [ERROR] evaluation-worker rebuild failed, rc=%RC%
+exit /b 1
+
+:: Rebuild the shared evaluation image, then recreate only the API and worker.
+:rebuild_eval_runtime
+call :set_build_identity
+if errorlevel 1 exit /b 1
+set "EVAL_PROJECT_DIRECTORY=%DEVCTL_PROJECT_DIRECTORY%"
+if not defined EVAL_PROJECT_DIRECTORY set "EVAL_PROJECT_DIRECTORY=%ROOT%"
+pushd "%ROOT%"
+echo   [evaluation runtime] docker compose build app ...
+docker compose --project-directory "%EVAL_PROJECT_DIRECTORY%" build app
+if errorlevel 1 goto rebuild_eval_runtime_fail
+echo   [evaluation runtime] docker compose up -d --no-deps --force-recreate app evaluation-worker ...
+docker compose --project-directory "%EVAL_PROJECT_DIRECTORY%" up -d --no-deps --force-recreate app evaluation-worker
+if errorlevel 1 goto rebuild_eval_runtime_fail
+popd
+call :wait_http "http://127.0.0.1:%BACKEND_PORT%/health" backend
+if errorlevel 1 exit /b 1
+exit /b 0
+
+:rebuild_eval_runtime_fail
+set "RC=%ERRORLEVEL%"
+popd
+echo   [ERROR] evaluation runtime rebuild failed, rc=%RC%
+exit /b 1
 
 :rebuild_frontend_only
 call :rebuild_frontend
@@ -647,9 +696,11 @@ exit /b 0
 :usage
 echo dev-svc.bat - shared impl of dev-start / dev-stop / dev-restart / dev-rebuild / devctl
 echo.
-echo   dev-svc.bat [status^|start^|stop^|restart^|rebuild] [backend^|mcp^|admin^|cs^|web^|all] [/y]
+echo   dev-svc.bat [status^|start^|stop^|restart^|rebuild] [backend^|eval-worker^|eval-runtime^|mcp^|admin^|cs^|web^|all] [/y]
 echo.
 echo   backend = docker compose app service   127.0.0.1:8000
+echo   eval-worker = rebuild-only target for docker compose evaluation-worker
+echo   eval-runtime = rebuild-only target for evaluation app and worker
 echo   mcp     = rebuild-only target for docker compose mcp-service
 echo   admin   = frontend-admin container     :3200
 echo   cs      = frontend-cs next dev         :3300

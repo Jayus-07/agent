@@ -59,8 +59,8 @@ def compose_worker_queues() -> dict[str, list[str]]:
 
 
 # ── Case A-E：logical→physical mapping（G1）──────────────────
-# 入口口径：interactive_agent/rag_index 有用户 workflow（graph_name=
-# main/rag_index）；maintenance/report 只经 celery task
+# 入口口径：interactive_agent/rag_index/evaluation 有 workflow
+# （graph_name=main/rag_index/rag_eval）；maintenance/report 只经 celery task
 # name 入口——各 workload_class 取其真实代表入口断言物理队列。
 def test_case_a_interactive_agent_to_agent():
     route = resolve_for_workflow("main")
@@ -72,6 +72,12 @@ def test_case_b_rag_index_to_rag_index():
     route = resolve_for_workflow("rag_index")
     assert route.workload_class == "rag_index"
     assert route.physical_queue == tasks_config.CELERY_RAG_INDEX_QUEUE
+
+
+def test_case_c_rag_eval_to_dedicated_evaluation_queue():
+    route = resolve_for_workflow("rag_eval")
+    assert route.workload_class == "evaluation"
+    assert route.physical_queue == tasks_config.CELERY_EVALUATION_QUEUE
 
 
 # P0-3（2026-10-19）：metadata_shadow 队列随级联/影子链退役删除。
@@ -95,6 +101,7 @@ def test_physical_names_come_from_config():
     assert _LOGICAL_QUEUES["rag_index"] == tasks_config.CELERY_RAG_INDEX_QUEUE
     assert _LOGICAL_QUEUES["maintenance"] == tasks_config.CELERY_MAINTENANCE_QUEUE
     assert _LOGICAL_QUEUES["report"] == tasks_config.CELERY_REPORT_QUEUE
+    assert _LOGICAL_QUEUES["evaluation"] == tasks_config.CELERY_EVALUATION_QUEUE
 
 
 # ── Case F/G：beat routing（G12）─────────────────────────────
@@ -236,7 +243,7 @@ def test_case_q_no_cross_workload_consumption(compose_worker_queues):
     # 五 worker 与五 workload 一一对应
     assert set(compose_worker_queues) == {
         "agent-worker", "rag-index-worker",
-        "maintenance-worker", "report-worker"}
+        "maintenance-worker", "report-worker", "evaluation-worker"}
 
 
 def test_case_o_concurrency_explicit_per_worker():

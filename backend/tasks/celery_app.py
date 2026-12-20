@@ -92,8 +92,8 @@ celery_app.conf.update(
     # ── Beat 周期任务（P2.4：客服全局维护，60s 兜底扫描）──
     # 幂等（原子条件 UPDATE）：重复调度/多实例并发安全，无需去重键
     # Step3：每项显式 options.queue（经 QueueRouter beat_queue 解析），
-    # 不再依赖 task_default_queue 隐式决定；maintenance/report 当前
-    # 物理共享 agent worker（Step5 待拆，logical 口径见 queue_router）。
+    # 不再依赖 task_default_queue 隐式决定；维护、报表和评测均走各自
+    # 物理队列与专属 worker（logical 口径见 queue_router）。
     beat_schedule={
         # eval-closure B3（2026-11-04）：在线流量采样评测。每日 09:30
         # Asia/Shanghai（01:30 UTC；Celery app timezone=Asia/Shanghai）

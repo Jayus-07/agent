@@ -129,6 +129,7 @@ async def admin_task_queues(request: Request):
     await require_admin_operator(request)
     from backend.config.tasks import (
         CELERY_AGENT_QUEUE,
+        CELERY_EVALUATION_QUEUE,
         CELERY_MAINTENANCE_QUEUE,
         CELERY_RAG_INDEX_QUEUE,
         CELERY_REPORT_QUEUE,
@@ -139,6 +140,7 @@ async def admin_task_queues(request: Request):
         "agent": CELERY_AGENT_QUEUE,
         "rag_index": CELERY_RAG_INDEX_QUEUE,
         "report": CELERY_REPORT_QUEUE,
+        "evaluation": CELERY_EVALUATION_QUEUE,
         "maintenance": CELERY_MAINTENANCE_QUEUE,
     }
     depths: dict[str, int | None] = {}

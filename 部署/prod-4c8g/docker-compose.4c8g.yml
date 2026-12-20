@@ -23,6 +23,8 @@ services:
     <<: *production
   report-worker:
     <<: *production
+  evaluation-worker:
+    <<: *production
   beat:
     <<: *production
   cs-dispatcher:
