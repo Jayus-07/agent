@@ -471,3 +471,221 @@ v0（2026-11-01）把 Home Hero/快捷查询内嵌/模板照片卡/PlanCard/两�
 
 - **PR #299**（https://github.com/Jayus-07/agent/pull/299）：工作台助手列减法补齐 + 首页下线种子模板区块，已推送待用户确认合并；三条真实行程（北京/西安/厦门）经服务端保存入库，首页截图验证全真实数据。
 - **下一轮需求（用户 2026-11-03 口径，已复述确认后实施）**：恢复上一版首页的「推荐行程」照片卡区块（见会话截图：大图封面+城市+天数/人数/预算+标题摘要形态），数据源改为**服务端真实生成行程**（fetchTravelTripsV2，禁止种子演示数据），并增加「经济 / 风格」维度区分（分类方案待用户确认：建议 档位=brief.tier 经济/舒适 + 风格=brief.preferences 偏好标签聚合，空组合如实空态）。
+
+## P6 交付验收续工（2026-12-06）
+
+- 最新基线核对为 origin/main@8b8903d；旧 HANDOFF-P5 的未提交状态已过期，P5 输入布局与只读咨询修复均已在当前主线。没有重做已合入改动。
+- 在专属隔离工作树 codex/travel-delivery-acceptance-20261206 做只读检查。前端 8 个核心测试文件 89 项通过；入口/旧路由 3 个文件 13 项通过。
+- 后端选中的 4 条只读咨询/请求长度/目的地回归断言通过；但测试器后台尝试默认 PostgreSQL 5432 且认证失败，没有连接成功或写数据。后续数据库测试必须使用隔离库与显式 5433。
+- 浏览器在 390px 视口对一个已存在合成行程做只读打开与 F5 刷新：Trip/Revision/Conversation/messages GET 均 200，刷新仍是 v1，文档宽 386px。正常退出接口 200，账号 active session/refresh token 归零；没有生成、编辑、分享、预订或模型调用。当前共享前端来自客服移动卡片工作树（HEAD 5333463），后端镜像 revision c7d6729，不是本次验收 HEAD。
+- 只读打开/刷新不等于新版验收：当前容器不是 origin/main；P5-A 多消息输入区边界、P5-B 真实 SSE 咨询及 P6 生成/修改/确认/撤销/分享/导出仍 UNVERIFIED。为避免付费模型调用，本轮没有触发任何模型请求。因共享栈和业务数据约束，本轮未 rebuild。详见 [P6-acceptance-20261206.md](P6-acceptance-20261206.md)；下步先准备主线代码的隔离服务与临时账号，再做浏览器全链验收。
+- 5433 的只读 SQL 确认该合成账号有 3 条 active 行程、3 条会话关联、没有有效分享；测试行程 Revision 与版本行数均保持 1。退出后账户 session 与 refresh token 均为 0。
+- 收尾 `worktree_lifecycle.ps1 -Action Audit -RefreshRemote` 已执行，日志在 `D:\tmp\travel-acceptance-audit-end-20261206.log`。本任务 worktree `codex/travel-delivery-acceptance-20261206` 的 HEAD 与 origin/main 均为 `8b8903d`；根目录本地 main `157e24d` 落后 origin/main 11 个提交，且有其他会话未跟踪文件，不能作为构建源。
+- 本轮新增 [P6 接力计划](HANDOFF-P6-20261206.md)，详细列出总阶段状态、工作树、测试证据、验收阻塞及续工步骤。当前 P6 状态仍是 BLOCKED/UNVERIFIED；文档仅在专属工作树未提交，未开 PR/合并/部署。
+
+## P6 合成浏览器续工（2026-12-06）
+
+- 继续使用专属工作树 `codex/travel-delivery-acceptance-20261206`（HEAD/origin/main `8b8903d`）。没有操作共享 Docker、真实数据/模型或用户日常浏览器。
+- 仓库没有安装的 `@playwright/test` 直接依赖；唯一 E2E 是客服场景，不覆盖旅游。没有下载/新增依赖。
+- 静态核对发现当前 V2 助手只有 `pending_resolution` 冲突处理卡提供明确确认；通用草案前后差异面板只存在于无页面引用的旧 `ItineraryView.tsx`。这是待浏览器/契约确认的候选产品缺口，不能只凭源码推断已复现。
+- 本机合成 Node loopback fixture 脚本 `D:\tmp\travel-p6-synthetic-fixture.mjs` 语法检查通过；fixture 进程已停止。启动 Next dev 的命令被执行策略以 `blocked by policy` 拒绝，没有通过其他方式绕过；因此没有运行浏览器、请求计数或 Active/Revision 实测。该项保持 **UNVERIFIED**。下次先在策略允许的环境启动独立本地 app，否则记录阻塞并请求环境支持。
+- 本轮无业务代码和依赖改动，也没有提交/推送/PR/合并/部署；Vitest 临时失败回归及随后两项既有测试结果见下节。接力细节见 [HANDOFF-P6-20261206.md](HANDOFF-P6-20261206.md) §6。
+
+## P6 V2 AI 草案/Revision 契约离线核对（2026-12-06）
+
+- 从 `/travel` 最近行程卡进入 `/travel/itineraries/[id]` 后，普通 AI 修改由助手调用 `POST /travel/v2/trips/{trip_id}/ai-edits`。`TripAIEditService.edit()` 生成和校验候选，得到 `proposed`、`change_summary`、`diff` 后直接调用 `TripEditService.apply_operation()`；API 返回的 diff 属于保存后的回执。只有出现 TripWriteValidator 冲突时，服务才保存 `pending_resolution` 并等待服务端解决选项确认。普通写与冲突卡必须区分。
+- 前端 `TravelAIEditResponseV2` 没有 `diff` 字段；普通 `saved/succeeded` 路径会查操作账本、读取正式 Trip/Revision 并展示“已保存”，不会渲染普通草案差异/二次确认。工作台结构化编辑是用户自己填写后点击“应用并保存”，也不等于 AI 提案。旧 `ItineraryView` 的差异面板不属于当前 V2 路由。
+- 临时失败回归证明：普通对话提交后没有“正式版 v1 → 草案 v2”差异文本或“确认应用”按钮，`applyTravelTripAIEditV2`、`fetchTravelTripV2` 与 `onTripSaved(2)` 已各调用一次。回归用例已撤回，未留失败测试；随后运行原有相关测试，1 文件 2 项通过（普通 AI 写入回执核验、Pending 用户确认）。Vitest 有 `configLoader: 'native'` 警告。
+- 因当前接口没有写入前的持久草案，不能只改前端安全补齐。建议增加独立 `pending_confirmation` 生命周期：持久保存候选 operation/base revision/change summary/before-after diff；普通 edit 不提交；confirm 重新校验 owner、过期与 Revision 并经现有 validator/幂等/CAS 写入；cancel/expire 不写入。同步迁移 request status 约束、仓储、confirm/cancel API、V2 类型与 UI。冲突 `pending_resolution` 保持单独语义。
+- 没有启动服务/浏览器、没有触发模型、没有运行后端/DB 集成测试；这个契约缺口是静态源码 + Vitest DOM 合成响应证据，不代表真实服务器验收。P6 仍 **BLOCKED / UNVERIFIED**。没有业务代码/授权/validator/依赖改动，也没有提交或部署。
+
+## P6 接手实施计划收尾（2026-12-06）
+
+- 对照原总计划核实：D0、T1、P1/P2/P3、P4a/P4b、T2、生成输入修正、P5 均按历史记录完成；#236/#240/#246/#254/#262/#263/#266 已合并。P6 仍未完成，TASK 状态和阶段表已同步，避免把 2026-11-03 旧运行态验收当作当前主线通过。
+- 本轮唯一新增结论是普通 V2 AI 修改当前在明确确认前直接写正式 Revision。静态调用链与临时 DOM 失败回归可复现；该临时回归已撤回，相关原有两项测试随后通过。没有改业务代码，没有新运行测试、重建、数据库/模型操作、提交或推送。
+- 下一会话的实施授权、隔离工作树、后端优先方案、状态机/幂等崩溃窗口、前端草案恢复、测试矩阵和真实验收边界详见 [HANDOFF-P6-NEXT-20261206.md](HANDOFF-P6-NEXT-20261206.md)。该文件优先于旧 HANDOFF-P6 末尾的下一步说明。
+- 当前工作树 branch 为 codex/travel-delivery-acceptance-20261206，检查时 HEAD/origin/main 为 8b8903dcc5952ab503a72231f31bb87ccc707802；只保留任务文档的未提交修改。当前容器来自其他工作树，Next 服务启动被执行策略拒绝，所以新功能真实浏览器、真实后端和数据库验收仍 BLOCKED / UNVERIFIED。
+- 末尾再次执行 scripts/worktree_lifecycle.ps1 -Action Audit -RefreshRemote；日志 D:/tmp/travel-p6-handoff-audit-end-20261206.log 将本任务树列为 DIRTY_OR_IGNORED（TASK/PROGRESS 修改、三份未跟踪任务文档和 55 个 ignored 项）。未清理工作树；origin/main 刷新后仍为 8b8903dcc5952ab503a72231f31bb87ccc707802。
+
+## P6 普通 AI 草案闭环首轮实现（2026-12-06 续工）
+
+- 在既有专属工作树 `C:/Users/wh/.codex/worktrees/travel-delivery-acceptance/agent`、分支 `codex/travel-delivery-acceptance-20261206` 继续施工；本轮开始时 HEAD 为 `8b8903dcc5952ab503a72231f31bb87ccc707802`，没有切换或覆盖其他工作树。
+- 后端普通 AI 修改现在先落入 `travel_v2.ai_edit_requests` 的 `pending_confirmation` 状态，保存服务端 operation、基准 Revision、15 分钟有效期、摘要及最小真实差异；候选校验和草案保存不会调用 `apply_operation`，也不写 Trip/Revision。无实际差异时不创建草案。
+- 新增确认/取消接口。确认时先锁定用户范围内的 Trip 与草案，在同一事务重新校验有效期、基准版本和 `TripWriteValidator`，通过现有 CAS 更新、Revision 与 operation ledger，并用同事务状态转换保证重复确认只写一次；取消/过期/版本冲突不写正式行程。冲突流程仍保留 `pending_resolution` 单独处理；未修改 `trip_write_validator.py`。
+- 新增候选迁移 `160_travel_v2_ai_edit_pending_confirmation.sql` 并登记到 `scripts/init_db.py` 与迁移顺序测试。迁移只写入工作树，未执行。
+- 将新迁移明确归入 RAG smoke 的 non-AI 分类，并把草案生命周期、AI 编辑与迁移登记测试加入 PR 免费定向清单，避免迁移分类守卫漏拦或误触发付费评测。
+- 同步更新 `docs/domains/travel-v2/product-design.md`：普通 AI 持久在线草案和显式确认是本轮确认的新契约；手动保存、选入和冲突 `pending_resolution` 的语义保持区分。
+- V2 助手增加真实差异卡片、应用/取消动作与回执处理；对话已有 `operation_key` 恢复机制可在刷新后重读草案，不重发模型请求。只有确认后查询到成功账本才刷新正式 Trip/Revision；取消不刷新。手动编辑、只读咨询、冲突卡和 `/restore` 未改。
+- 新增服务层内存替身测试，覆盖草案不写正式版本、确认仅写一个 Revision 且重复确认重放、取消/过期不写、旧基准版本拒绝。AI 层新增真实 before/after 回归和 no-op 草案拒绝回归；前端新增首次确认与刷新恢复/取消的 DOM 流程测试。
+- 验证结果：
+  - `D:/Python/python.exe -m py_compile backend/travel_v2/api/trips.py backend/travel_v2/repositories/ai_edit_request_repository.py backend/travel_v2/services/trip_ai_edit_service.py backend/travel_v2/services/trip_edit_service.py scripts/init_db.py .github/scripts/rag_smoke_path_filter.py`：退出码 0。
+  - `D:/Python/python.exe -m pytest backend/tests/travel_v2/test_ai_edit_drafts.py backend/tests/travel_v2/test_trip_ai_edit.py backend/tests/travel_v2/test_migration_registration.py --confcutdir=backend/tests/travel_v2 -q`：50 passed。`--confcutdir` 用于不运行会触发数据库访问的父目录全局收尾钩子；这些是离线测试，不是 PostgreSQL 集成测试。
+  - `D:/Python/python.exe -m pytest tests/test_rag_smoke_path_filter.py tests/evaluation/test_rag_ci_workflow_contracts.py --confcutdir=tests -q`：43 passed，确认迁移分类与 CI 合同。
+  - `npm test -- src/components/travel/v2/TravelV2TripConversation.test.tsx`：22 passed；Vitest 打印既有 Vite `configLoader: 'native'` 警告。
+  - `npx tsc --noEmit`：退出码 0。
+- Ruff 对本轮业务 Python、测试与路径分类脚本检查通过。单独检查 `scripts/init_db.py` 仍报原有 `path_display`、`targets` 两条未使用局部变量警告；本轮只改迁移登记/顺序，没有改这两处，也没有扩大清理范围。
+- 一次未隔离的 no-op 用例初跑让服务默认 helper 尝试连接 `localhost:5432`，因未提供密码认证失败；连接没有建立、没有写库。随后在用例中隔离该 helper，最终定向套件 50 项通过。之后未再触发数据库连接。项目容器 PostgreSQL 仍只使用 5433，当前没有运行数据库集成测试。
+- 本轮未启动服务/浏览器/Docker、未运行迁移、未访问真实 Trip/模型/预订，也未提交、推送、开 PR、合并或部署。完整页面、真实 API/DB、窄屏交互与权限验收仍 **UNVERIFIED**；总体 P6 不能标完成。
+- 下一步：复核本轮 diff 和工作树归属；补足并发/异常回滚、跨 owner/tenant 负向用例及 API 路由级离线测试；获允许且有隔离版本明确环境后再做端到端真实链路。提交与 PR 仍需独立按仓库门禁办理，不能从其他批次的确认推定授权。
+
+## P6 会话收尾与下轮实施顺序（2026-12-06）
+
+- 本会话结束时仍在专属工作树 codex/travel-delivery-acceptance-20261206、起始 HEAD 8b8903dcc5952ab503a72231f31bb87ccc707802；普通 AI 持久草案/确认首轮实现、测试、迁移登记和 CI 定向门禁均为未提交改动。没有新增 commit、PR、push、merge 或 deploy。
+- 已校订 [HANDOFF-P6-NEXT-20261206.md](HANDOFF-P6-NEXT-20261206.md)：区分实现前只读验收史与本轮代码状态；把原始契约缺口标为已实现、运行态未验；列出当前工作树、最新离线回归、环境限制和下一会话执行顺序。
+- 下一会话从该工作树恢复：先重读仓库规则/避坑 Skill、刷新 origin 并审 diff；随后以离线定向方式审查 migration 160、API 范围授权、confirm/cancel 并发与写入中断恢复、回滚，以及前端过期/版本冲突/刷新恢复反馈。只针对发现的缺口补回归并最小修复。
+- 最新授权边界：不要启动任何服务或浏览器，不碰 Docker、数据库或真实数据/模型，不提交、推送、开 PR、合并或部署。真实运行链路与 P6 全量页面/权限验收仍为 BLOCKED / UNVERIFIED；取得安全隔离环境及后续授权前保持该状态。
+- 本节为文档收尾记录，没有改变业务实现；最新离线测试证据见紧邻上节“P6 普通 AI 草案闭环首轮实现”。
+
+## P6 独立复查与定向回归（2026-12-07）
+
+- 继续在原工作树 C:/Users/wh/.codex/worktrees/travel-delivery-acceptance/agent、分支 codex/travel-delivery-acceptance-20261206 工作；HEAD 与刷新后的 origin/main 均为 8b8903dcc5952ab503a72231f31bb87ccc707802。没有改业务服务实现，新增的是独立复查回归：迁移兼容、事务替身并发/回滚、前端版本冲突反馈。
+- migration 095 已先把 ai_edit_requests.status 从 VARCHAR(16) 扩至 VARCHAR(32)；migration 160 将既有合法状态全集保留并加入 pending_confirmation，新增状态长度不超 32。静态回归覆盖状态集包含关系。迁移兼容性源码检查通过，但未在任何数据库执行，DDL 原子性/数据约束兼容仍无真实库证据。
+- 确认与取消实现均先按服务端 owner/tenant/trip 读取并锁 Trip，再锁所属草案；确认在同一连接依次 CAS 更新 Trip、插入 Revision 和 operation ledger、转草案终态；取消只转草案终态。PostgreSQL memory_connection 在异常时 rollback。新增内存事务替身测试覆盖两个 confirm 并发只提交一次、confirm/cancel 只有单一终态胜者，以及终态更新抛错后恢复 Trip/Revision/ledger/draft 原状。它模拟串行事务，不证明 PostgreSQL 锁或数据库故障恢复。
+- 前端新增 Revision 变化回归：confirm 收到冲突后从原操作账本读取失败终态、提示不自动重放并刷新行程，不触发 onTripSaved。原有同文件测试也覆盖草案刷新恢复和过期不显示应用动作。
+- RAG Smoke 检查：160 迁移为 non_ai，且 is_pr_static_only=true；改动 .github/workflows/rag_smoke.yml 本身也触发 PR 静态预检。PR 路径是无付费 API 的静态/离线 job，真实 Provider 评测仍只由 workflow_dispatch 显式 run_live_eval 开启。workflow diff 只增加三条 pytest 路径，没有删测试、降低阈值或改条件；RAG smoke path filter 与 workflow 合同 43 passed。GitHub 远端 CI 尚未运行。
+- 实际验证：backend 3 个定向文件 54 passed；tests/test_rag_smoke_path_filter.py + tests/evaluation/test_rag_ci_workflow_contracts.py 43 passed；TravelV2TripConversation.test.tsx 23 passed；相关 9 个 Python 源/测试/路径过滤文件 Ruff 通过；frontend npx tsc --noEmit 通过。Vitest 有既有 configLoader native 警告。
+- 尚无证据：真实 PostgreSQL migration、confirm/cancel 多连接并发/真实回滚、跨 owner/tenant API 负向请求、真实 HTTP API、真实浏览器、服务重建。后续先补离线路由身份范围测试；任何真实联调都必须有主线版本明确、隔离且无外部费用的数据/服务环境与后续授权。按本轮指令不启动服务或浏览器、不碰 Docker/DB/模型、不提交/推送/PR/合并/部署。
+
+## P6 隔离 PostgreSQL 用例准备（2026-12-07）
+
+- 在原旅游工作树的 `backend/tests/travel_v2/test_trip_ai_edit_postgres.py` 新增 4 条真实数据库集成场景：普通 AI 草案持久化但不写正式 Revision、并发确认只提交一次、确认与取消竞争只产生一个终态、确认中途数据库异常回滚 Trip/Revision/操作账本/草案状态。用例使用合成行程和 monkeypatch 候选生成，不调用模型；普通草案采用独立夹具，与冲突裁决 `pending_resolution` 用例区分。
+- 复用模块 `TRAVEL_V2_TEST_POSTGRES=1` 显式 opt-in 跳过门和 `assert_isolated_travel_postgres()` 连接前保护；启用时还要求 12 位实例 ID、匹配的动态 loopback 端口、实例专属数据库/用户及临时密码。离线验证时显式设为 `0` 并清除实例/端口变量。
+- 实际验证：`pytest ... --collect-only -q` 收集 55 项（新增 4 项均出现）；opt-in 关闭执行为 55 skipped；Ruff、`py_compile`、`git diff --check` 均通过。首次静态复核发现并已修正辅助夹具类型、JSON 路径和确认/取消 HTTP 状态断言后重新验证。
+- **真实 PostgreSQL 用例没有运行，也未探测或连接 localhost/共享数据库**；因此数据库锁行为、并发结果与实际事务回滚仍为 UNVERIFIED。本轮未启动服务、Docker 或模型，未执行迁移，也未提交、推送、开 PR、合并或部署。跨 owner/tenant 路由负向用例已在下节用离线 TestClient 与内存仓储覆盖；真实浏览器/服务器验收仍未完成。
+
+## P6 离线草案 owner/tenant 授权回归（2026-12-07）
+
+- 在 `backend/tests/travel_v2/test_ai_edit_drafts.py` 补真实 Travel V2 API 路由与草案服务的离线授权契约测试；仅把持久层换成按 trip、owner、tenant 过滤的内存仓储。正常 owner 能读出 `pending_confirmation` 草案并确认后只生成一次 Revision；同租户非 owner 和跨租户请求读取/确认均返回 404，且 Active 行程、Revision、operation ledger 和草案状态保持原样。
+- 请求身份由合成 `X-User-Id` / `X-Tenant-Id` 头提供，测试没有运行网关/JWT 验签。测试文档索引已加入 `docs/auth/authorization-standard.md` §4；这组证据说明路由到应用服务的范围传递和拒绝契约，不证明真实 PostgreSQL SQL/RLS 或网关认证。
+- 实际验证：`D:/Python/python.exe -m ruff check backend/tests/travel_v2/test_ai_edit_drafts.py`、`py_compile` 通过；`D:/Python/python.exe -m pytest backend/tests/travel_v2/test_ai_edit_drafts.py --confcutdir=backend/tests/travel_v2 -q`：11 passed。未连接数据库，未启动服务、Docker 或模型。
+- 真实数据库中的 owner/tenant 过滤、API Gateway 身份验证、并发/回滚、真实浏览器和 P6 全链仍为 UNVERIFIED；下一步先在允许且隔离的 PostgreSQL 环境运行 opt-in 集成用例，否则继续保持未验收状态。
+
+## P6 本机隔离 PostgreSQL 联调尝试（2026-12-07）
+
+- 按用户授权做运行前核对：现有 `agent` 栈为 13 个运行容器，Windows 可用内存约 4.15 GiB；本地已有 `postgres:16-alpine`，未拉镜像。相关 schema 依赖已按 084 → 085 → 086 → 094 → 095 → 160 核对。
+- 使用随机 12 位实例、独立 internal 网络、CPU 1 核/内存 384 MiB、无 bind mount、`127.0.0.1` 动态端口发布参数创建了临时容器。Docker 实际状态显示 `5432/tcp: []`，`docker port` 未返回映射端口；隔离守卫要求的可用 loopback 端口无法成立，因此立即停止，未应用任何迁移、未连接数据库、未运行四条 PostgreSQL 用例，也未尝试固定端口或其他替代写法。
+- `postgres:16-alpine` 自动生成了仅由该临时容器挂载的匿名数据卷。核对容器/网络实例标签及该卷唯一消费者后，逐一删除了本次容器、该匿名卷和专属网络；随后核对原有 13 个容器的 ID、名称、镜像和端口映射不变，`docker compose ls` 项目状态不变。清理日志：`D:/tmp/travel-p6-isolated-pg-20261207.log`。
+- **本轮真实 PostgreSQL 验收 BLOCKED / UNVERIFIED**：阻塞点是 Docker 没有生效的动态 loopback 端口发布。当前运行环境未提供满足该隔离守卫的连接端点；本轮按要求停止，不绕过或重试。迁移、数据库级并发/回滚及四个集成场景仍待可用的隔离端点后续验证。
+
+## P6 隔离 PostgreSQL 端口未发布根因（2026-12-07）
+
+- 只读复核上次 PowerShell 参数构造与失败现场：`docker run` 参数数组把 `--publish` 和 `127.0.0.1::5432` 作为两个独立参数传入，Docker CLI 返回容器 ID；随后容器 `NetworkSettings.Ports` 是 `{"5432/tcp":[]}`，`docker port` 无映射。失败后的 PowerShell `.Trim()` 空值异常只是次生错误，不是容器未发布端口的原因。
+- 根因是该容器只连到 `docker network create --internal` 的内部 bridge。Docker 文档说明 internal 网络没有默认路由并阻断网络外流量；Moby 维护者说明端口发布要经默认网关网络，只有 internal 网络时没有网关，因此 Docker 接受配置并启动容器，但不会设置主机端口。Docker 官方文档也明确 `127.0.0.1` 发布仅供 Docker 宿主访问；本次 loopback + 动态端口格式不是应改写或放宽的安全门禁。参考：[Docker internal network](https://docs.docker.com/reference/cli/docker/network/create/)、[Moby 维护者说明](https://github.com/moby/moby/discussions/53256)、[Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)。
+- 没有发现系统策略拒绝证据：CLI 正常创建并启动容器，输出没有 `blocked by policy`/拒绝信息；失败对象状态与 internal 网络语义吻合。保存日志未包含 `HostConfig.PortBindings` 的单独快照，因此参数接受情况以原命令和 Docker 创建成功为据，不声称有该字段的现场证据。没有必要增加离线 CLI 构造测试，也没有重试 Docker、改端口、探测数据库或操作共享栈。
+- **下一会话单一修正方向（尚未实施/验证）**：保留 PostgreSQL 与无外部路由的唯一 `--internal` 网络，不发布任何宿主机端口；把定向 pytest 放进同一临时隔离网络里的短命测试运行器容器，通过该网络内唯一 PostgreSQL 服务名和 5432 连接。对现有 `postgres_test_support.py` 增加显式 runner 模式；仍强制 opt-in、12 位随机实例 ID、实例专属数据库/用户/临时口令。启动包装器须先检查 PG 与 runner 都带本次实例标签、仅加入本次 internal 网络、无 PublishedPorts/共享挂载/共享数据卷，未满足即停止；运行器只读挂载当前工作树测试代码，PG 使用本实例临时数据资源，完成后只回收本实例对象。若无法使用已有离线测试依赖构造运行器，则保持 BLOCKED，不改为非 internal 网络或放开外部访问。
+- 这是一项需要后续代码/运行前授权的测试基础设施调整，不是本轮已验证结果。本次未运行代码测试；真实 PostgreSQL migration、授权 SQL、并发/回滚仍为 UNVERIFIED。
+
+## P6 隔离 runner 离线预检与接手计划（2026-12-07）
+
+- 本节更新上一节当时的建议：为保留 `postgres_test_support.py` 原有 `127.0.0.1 + 随机端口` 守卫，当前候选 runner 使用 `--network=container:<本次 PostgreSQL>` 共享网络命名空间；PG 在该命名空间 loopback 上监听随机端口。PG 加入独立 `--internal` 网络，不发布 host 端口；runner 无网络挂载、数据卷或发布端口。源码通过临时包复制进容器，不使用 bind mount。旧文字“通过服务名连接/只读挂载”已被最新接力计划替代。
+- 新增 `scripts/travel_v2_postgres_runner.py`、`backend/tests/travel_v2/postgres_test_runner.py` 和 `backend/tests/travel_v2/test_postgres_runner_isolation.py`。执行前断网预检仅收集四个固定 PostgreSQL 用例；仅在依赖收集成功后才创建临时 PG、唯一卷和 internal 网络。脚本要求 `TRAVEL_V2_RUN_ISOLATED_POSTGRES=1` 执行 opt-in，且保留原 guard 不变。
+- 验证：新隔离静态回归 15 passed；Ruff、py_compile、`git diff --check` 通过。`--preflight-only` 用本机固定镜像 ID 检查通过：internal=true、host publish=none、runner volume=none、PG 卷唯一。
+- 两次 `--network=none` 依赖预检均自动清理本次临时容器和 staging。第一次发现镜像默认 `appuser` 无权写 `/opt`，已把临时源码包/解压目录改至实例专属 `/tmp`；第二次成功解压，但失败于镜像中 `pytest` 不存在。只读本机 pip wheel cache 仅有 `code_review_graph`、`jieba`，没有 pytest。没有安装或下载依赖，没有创建 PG/network/data volume，没有执行迁移或连接数据库。
+- 本机共享 Compose `agent` 栈核验为 13 个运行容器；本轮未对共享栈执行修改。运行器镜像 `codex-evaluation-v2:test` 默认用户 `appuser`，没有 pytest。没有借用其他 app 镜像或真实凭据。
+- **结果：隔离 PostgreSQL T3 BLOCKED / UNVERIFIED**。下一会话需先取得明确批准、依赖齐全的本地 Linux/Python 3.10 测试镜像或可信完整离线 wheel bundle；没有就停止数据库验收，不联网、不切非 internal 网络、不放宽 guard。详细总计划、工作树、已完成验证与下一步见 [HANDOFF-P6-NEXT-20261207.md](HANDOFF-P6-NEXT-20261207.md)。
+
+## P6 T02/T03/T04 离线场景补齐（2026-12-07）
+
+- 工作树：C:/Users/wh/.codex/worktrees/travel-delivery-acceptance/agent；分支 codex/travel-delivery-acceptance-20261206。开始核对的 HEAD 与 origin/main 为 8b8903dcc5952ab503a72231f31bb87ccc707802。当前所有 P6 修改仍未提交。
+- T02：新增第二天 14:00 改为 15:00 的确认场景；断言第一天、住宿安排保持规范化前置快照，正式 Revision 只新增一次。合成地点夹具遵守 TripDocumentV2 必填字段。
+- T03：取消和过期后比较整份正式 Trip 未变化；前端双击确认只发一次请求，且等权威成功状态后才刷新。旧 Revision 冲突仍提示冲突、刷新正式行程、不触发保存成功回调。
+- T04：恢复 v1 后新增 v3；重挂载模拟刷新后，版本历史显示 v3 当前、恢复摘要正确，并且不显示旧撤销入口。
+- 验证：D:/Python/python.exe -m pytest backend/tests/travel_v2/test_ai_edit_drafts.py --confcutdir=backend/tests/travel_v2 -q，12 passed；在 frontend 目录运行 npm test -- --run src/components/travel/v2/TravelV2TripConversation.test.tsx src/components/travel/v2/TravelV2TripWorkspace.test.tsx，2 files / 61 tests passed；Ruff、py_compile、git diff --check 通过。Vitest 有既有 Vite configLoader native 警告。
+- 本轮只改测试及任务文档，没有改业务服务实现。没有运行 PostgreSQL、HTTP、真实浏览器或候选服务，没有启动 Docker/模型、下载依赖或提交推送。上面是离线内存服务与 DOM 合成 API 证据，不证明真实 DB 并发、网关身份或部署状态。
+- 当前最新接手计划见 HANDOFF-P6-NEXT-20261208.md；本计划优先于较早的 P6 handoff 执行顺序。P6 总验收保持 BLOCKED / UNVERIFIED。
+
+## P6 T05 地图、分享与导出离线验收（2026-12-07）
+
+- 在原旅游 P6 隔离工作树继续；只改 Travel 地图 UI、相关离线测试与任务验收文档。没有操作其它工作树、共享 Docker、数据库、正式行程或外部服务。
+- 检查发现地图空态条件把“整份行程没有有效坐标点”当成“行程没有地点”。带地点但经纬度缺失时，页面确实误显示“这一天还没有行程地点”。先新增回归确认，再改 TravelV2Map 的空态判断：有正式地点但无有效坐标时说明无法定位；确实没有地点时才显示无地点提示。未改变点位生成、保存行程或候选点行为。
+- 分享/导出新增两条访客 DOM 回归：服务端 404（按契约合并表示无效/已撤销/已过期）不泄露快照且不显示 ICS 按钮；匿名访客 ICS 503 显示失败反馈，不执行文件保存。已有用例继续覆盖有效快照/token 清理、地图真正空行程，以及 owner 固定 Revision 分享创建/撤销和 ICS 成功。
+- 验证：frontend 中运行 npm test -- --run src/components/travel/v2/TravelV2Map.test.tsx src/components/travel/v2/TravelV2PublicShare.test.tsx src/components/travel/v2/TravelTripRevisionActions.test.tsx：3 files、12 tests passed。只跑新增地图回归时曾红 1 项，原因如上；修复后同场景通过。frontend 本地 tsc --noEmit --pretty false 退出码 0。Vite 有既有 configLoader native 警告。
+- 用户角色/桌面约 1280px/窄屏约 390px 的应出现/不应出现清单及边界已加到 P6-acceptance-20261206.md。该清单是验收标准；实际窄屏/真实浏览器、瓦片服务、HTTP/API、真实匿名访客和真实分享/导出仍未验。
+- 收尾工作树审计：D:/tmp/travel-p6-audit-end-t05-20261207.log；P6 工作树 DIRTY_OR_IGNORED（22 modified / 10 untracked / 81 ignored），HEAD 和 origin/main 均为 8b8903dcc5952ab503a72231f31bb87ccc707802。根 main 工作树保留原有未跟踪和 ignored 内容，未触碰或清理。
+- 最新接手实施计划见 HANDOFF-P6-NEXT-20261208.md。不要重做 T02–T04 或本轮离线用例；P6 仍为 BLOCKED / UNVERIFIED。
+
+## P6 T05 候选版浏览器条件核对（2026-12-07）
+
+- Playwright MCP 现有页为 `about:blank`；本机未发现候选 Next/Vite 进程或对应监听端口。已查到的 8000/8090 监听者是 Docker Desktop 后端，不能作为候选版本证据。未导航、未发 HTTP/API 请求，未连接用户 Edge 窗口。
+- 既有 Next 启动曾被执行策略拒绝。本轮遵守该限制，没有改用其他工具或 shell 重试，也没有启 Docker、服务、数据库、模型或下载依赖。因此位置无坐标、匿名失效/有效分享、导出失败、刷新、桌面和 390px 都没有真实浏览器证据；该验收保持 **BLOCKED / UNVERIFIED**。
+- 一次性合成 API fixture 保存在 `D:\tmp\travel-p6-synthetic-fixture.mjs`，本轮只确认文件存在、未运行；此前记录有语法检查和停止 fixture 进程的证据。接手流程及 T05 整页应出现/不应出现清单见 HANDOFF-P6-NEXT-20261208.md 与 P6-acceptance-20261206.md。只有获准且能明确归属当前候选代码的隔离前端/API环境可用时才继续；否则停止并保留此阻塞，不绕过启动拒绝。
+- 工作树开始/结束审计日志：`D:\tmp\travel-p6-audit-start-t05-browser-20261207.log`、`D:\tmp\travel-p6-audit-end-t05-browser-20261207.log`。结束时 HEAD 与 origin/main 均为 8b8903dcc595；P6 工作树 22 modified / 10 untracked / 81 ignored，所有修改保留。
+
+## P6 窄屏整页体验与联调准备（2026-12-08）
+
+- 工作树 `C:/Users/wh/.codex/worktrees/travel-delivery-acceptance/agent`，分支 `codex/travel-delivery-acceptance-20261206`，HEAD 为 8b8903dcc5952ab503a72231f31bb87ccc707802。开工时 24 个已跟踪修改、14 个未跟踪文件全部保留；本轮只动 Travel 前端与旅游任务文档，收尾为 25 modified / 15 untracked / 81 ignored。
+- 复现并最小修正两处窄屏误导，均在 `frontend/src/components/travel/v2/TravelV2TripWorkspace.tsx`（改 3 行、加 11 行）：
+  - 时间轴天气位写死「多云 18℃~25℃ · 降水概率 15% · 舒适宜人」。后端 `travel_v2` 没有任何天气数据源，`TripDocumentV2` 也没有预报字段，属于无源假数据，违反设计 §6.3「unavailable 如实说明」与 §11.1「不在正式页面兜底虚假数据」。改为桌面与窄屏共用一个 `DayWeatherNotice`，只显示「天气 · 暂无行程日期的预报数据」。桌面时间轴是同一根因的同一份写死文本，一并替换；如只想动窄屏，回退 `<DayWeatherNotice className="px-3 py-2 …"/>` 那一处即可。
+  - 窄屏摘要卡眉题「正式行程 · 自动保存」是旧 D-03 口径。现行 D-03 为普通 AI 改稿先存 `pending_confirmation` 草案、用户确认后才新增正式 Revision。改为「正式行程 · 修改确认后保存」，与桌面胶囊「V2 正式行程 · vN」口径一致。
+- 新增定向用例 `frontend/src/components/travel/v2/TravelV2TripWorkspace.narrow.test.tsx`（6 条）：天气位不出现固定天气（有 / 无出发日期两例，窄屏块与桌面时间轴分别断言）；摘要卡不声称自动保存；待确认与刷新恢复、应用失败 503 后再成功、刷新后版本已前进按过期收口三个状态下，窄屏摘要卡始终是正式版本。上一轮的 drafts / draftUndo 回归未改动。
+- 验证，均在 `frontend` 目录执行：
+  - 改动前基线：`npm test -- --run src/components/travel/v2/TravelV2TripConversation.test.tsx src/components/travel/v2/TravelV2TripWorkspace.test.tsx src/components/travel/v2/TravelV2TripConversation.drafts.test.tsx src/components/travel/v2/TravelV2TripWorkspace.draftUndo.test.tsx src/components/AuthGate.test.tsx src/components/travel/v2/TravelV2PublicShare.test.tsx src/components/travel/v2/TravelV2PublicShareRoute.test.tsx src/components/travel/v2/TravelV2Map.test.tsx src/components/travel/v2/TravelTripRevisionActions.test.tsx`，9 files / 100 tests passed，exit 0。日志 `D:\tmp\travel-p6-baseline-before-20261208.log`。
+  - 复现：只跑新用例，修正前 6 failed / exit 1；失败输出即窄屏块文本「…🌤️多云 18℃~25℃舒适宜人 · 适宜户外漫步…」与摘要卡「正式行程 · 自动保存…」。日志 `D:\tmp\travel-p6-narrow-red-20261208.log`。修正后 6 passed / exit 0，日志 `D:\tmp\travel-p6-narrow-green-20261208.log`。
+  - 回归：上述 9 个文件加新用例文件，10 files / 106 tests passed，exit 0。日志 `D:\tmp\travel-p6-regression-after-20261208.log`。
+  - 兜底：`npm test -- --run src/components/travel src/app/travel`，36 files / 324 tests passed，exit 0。日志 `D:\tmp\travel-p6-travel-suite-after-20261208.log`。
+  - `node_modules/.bin/tsc --noEmit --pretty false` 退出码 0；`git diff --check` 退出码 0。
+  - 以上均为离线 Vitest（happy-dom）+ 合成接口；Vitest 有既有 Vite configLoader native 警告。不是真实浏览器、HTTP 或数据库证据。
+- 按正常 / 待确认 / 过期 / 失败 / 刷新恢复检视整页后，用临时探针取证三项现存缺陷，均未修、待用户决定：
+  - P1：V2 工作台窄屏底导「我的」点击无反应。`TravelBottomNav` 派发打开事件，但个人侧栏抽屉只随 `TravelTopBar` 挂载，该页不渲染顶栏。对照挂一个顶栏实例后同一按钮可打开抽屉。
+  - P2：草案待确认时同页手动编辑把正式版本从 v7 推到 v8，草案卡仍写「正式行程 v7 尚未改变」、「应用」仍可用，且未重新查询状态。服务端确认时会按版本冲突拒绝（源码推导），数据不受影响，但文案不属实。上一轮只修了「刷新后」。
+  - P3：应用草案遇 503 明确失败后，助手没有 alert、没有「失败 / 未保存 / 重试」字样，卡片原样回到「待你确认」。不报成功，但用户无从得知发生过失败。取消与冲突解决的失败路径是同一写法。
+  - 探针已移出仓库；留证 `D:\tmp\travel-p6-probe-20261208.test.tsx`、`D:\tmp\travel-p6-probe-20261208.log`（3 passed，输出为上述取证）。
+- 验收清单追加到 `P6-acceptance-20261206.md` 的「窄屏整页与双标签草案真浏览器验收准备（2026-12-08）」：1280 / 390px 分视口的该有 / 不该有 / 证据等级；两个标签确认同一份草案与两份草案版本竞争分别列界面、写入、Trace 取证；访问日志不当作管理端业务 Trace；真模型夹具用快照已有地点；过期 POST 重放语义保持不变。相关后端语义只读核对源码（确认 / 取消路由、`confirm_ai_edit_draft`、`_replay`、`_validate_scope`、迁移 094 / 095 / 160、`_error` 映射），未改后端，未做真实 HTTP 验证。
+- 收尾审计：`scripts/worktree_lifecycle.ps1 -Action Audit`，本轮未带 `-RefreshRemote`（会执行 `git fetch`，与「不接网络」冲突），origin/main 为本地引用未刷新。日志 `D:\tmp\travel-p6-audit-end-narrow-20261208.log`，exit 0。
+- 本轮没有启动 Docker、服务或浏览器，没有连接数据库、网络或模型，没有安装依赖，没有读取密钥、.env 或真实行程；没有提交、推送或部署，没有改权限，没有修改其它工作树。P6 仍为 BLOCKED / UNVERIFIED。
+
+## P6 整页验收前修三个卡点（2026-12-08）
+
+- 同一工作树与分支（`codex/travel-delivery-acceptance-20261206`），HEAD 仍为 8b8903dcc5952ab503a72231f31bb87ccc707802。上一条的 25 modified / 15 untracked 全部保留，本轮收尾 27 modified / 19 untracked / 81 ignored。只动旅游前端、一个只有旅游在用的共用布局组件（`MobileAssistantDrawer`）和旅游任务文档；后端、SQL、迁移未改。
+- P1 窄屏底导「我的」无反应：已修。V2 工作台不渲染顶栏，页面里没有抽屉实例。工作台现在自己挂一份旅游个人侧栏（新增 `TravelPersonalDrawer.tsx`，顶栏与工作台共用同一组件和同一份导航，工作台不渲染默认头像按钮）；底导「我的」派发开门事件时带上自己，抽屉关闭后把焦点还给它。没有新增顶栏或第二个入口。个人侧栏内的 Tab 焦点循环原本就没有，未改。
+- P2 同页正式版本前进后草案不失效：已修。助手监听页面行程的 Revision，越过草案的 `base_revision` 时立即按过期收口（依据正式版本，不重新查询）。确认进行中、回执待核实两种过渡不判过期，交给权威状态查询收口。
+- P3 应用 / 取消 / 冲突处理失败没有反馈：已修。动作回执不能证明结果时只读一次权威状态再收口，不重发写请求：条目仍未提交则保留并写明「这次「…」没有成功（后端文案）」与下一步；权威状态也读不到则显示「结果待核实」、保留草案或冲突内容、不给任何提交入口、只有「继续查询原操作」；过期、被拒绝、已取消按后端契约说明并给下一步；成功仍只在权威状态证明后显示。
+  - 文案沿用既有标签「结果待核实」，没有改成字面的「结果待确认」：产品设计 §3.2 把「待确认」留给草案状态，上一轮 drafts 用例也断言这个标签。
+  - 这条路径不再自动触发「状态查询 404 时同键重放 POST」；重放只保留在提交通道轮询和用户显式点「继续查询原操作」之后。服务端重放语义未动。
+- 新增用例三个文件：`TravelV2TripWorkspace.personalDrawer.test.tsx`（3 条）、`TravelV2TripConversation.staleDraft.test.tsx`（3 条）、`TravelV2TripConversation.actionFailures.test.tsx`（13 条）。既有测试文件未改。
+- 验证，均在 `frontend` 目录执行，全部为离线 Vitest（happy-dom）+ 合成接口：
+  - 修复前复现：`npm test -- --run` 上述三个文件，11 failed / 1 passed，日志 `D:\tmp\travel-p6-fix3-red-20261208.log`。P1 的 3 条当时因夹具把会话设成未关联而没进到断言；修正夹具并临时撤掉修复后重跑，3 failed、dialog 数量为 0，日志 `D:\tmp\travel-p6-fix3-p1-red-20261208.log`。
+  - P2 在不加保护的版本判定下，「确认成功的过渡」用例失败，日志 `D:\tmp\travel-p6-fix3-naive-guard-20261208.log`；放开「回执待核实」的判定后另一条用例失败，恢复后通过，日志 `D:\tmp\travel-p6-fix3-mutation-unknown-expire-20261208.log`。
+  - 最终回归：`npm test -- --run src/components/AuthGate.test.tsx src/components/travel/v2/TravelV2Map.test.tsx src/components/travel/v2/TravelV2PublicShareRoute.test.tsx src/components/travel/v2/TravelTripRevisionActions.test.tsx src/components/travel/v2/TravelV2PublicShare.test.tsx src/components/travel/v2/TravelV2TripConversation.drafts.test.tsx src/components/travel/v2/TravelV2TripConversation.test.tsx src/components/travel/v2/TravelV2TripWorkspace.narrow.test.tsx src/components/travel/v2/TravelV2TripWorkspace.draftUndo.test.tsx src/components/travel/v2/TravelV2TripWorkspace.test.tsx src/components/travel/v2/TravelV2Frame.test.tsx` 加三个新文件，14 files / 130 tests passed，日志 `D:\tmp\travel-p6-fix3-final-regression-20261208.log`。
+  - 兜底：`npm test -- --run src/components/travel src/app/travel`，39 files / 343 tests passed，日志 `D:\tmp\travel-p6-fix3-travel-suite-20261208.log`。
+  - `node_modules/.bin/tsc --noEmit --pretty false` 退出码 0；`git diff --check` 退出码 0。
+- 文档：`P6-acceptance-20261206.md` 的助手表与 390px 表按修正后的行为重写；原「双标签 / 刷新 / 撤销」检查项改写为 U1–U5 逐步用例（谁 / 动作 / 期望界面 / 请求与写入 / Trace），原矩阵保留作对照；「检视发现（未修，待决）」改为「检视发现与修正」。
+  - 更正一处前提：`sessionStorage` 是本地会话缓存，但同一 Trip 的稳定 conversation ID 在服务端会话关联验证后会通过 `getTravelConversationMessages` 拉取服务端历史；源码注释将其作为跨设备历史权威来源。复制标签仍适用于同草案双标签测试，全新浏览器上下文也应能从同一 Trip 的服务端历史恢复原 operation key。无关联的新 conversation ID 不自动搜索旧草案。此前“全新上下文不会出现草案卡”的描述已被当前源码和本轮合成回归证伪，真实浏览器/API/DB 仍待验。
+- 收尾审计：`scripts/worktree_lifecycle.ps1 -Action Audit`，未带 `-RefreshRemote`（会执行 `git fetch`）；origin/main 本地引用仍为 8b8903d。日志 `D:\tmp\travel-p6-audit-end-fix3-20261208.log`，exit 0。
+- 本轮没有占 Docker，没有读取真实数据、凭据或 .env，没有安装依赖、联网、提交、推送或部署，没有修改其它工作树。真实浏览器与数据库验收仍待用户安排，P6 保持 BLOCKED / UNVERIFIED。
+
+## P6 本会话收尾：隔离真库证据与 Next 启动烟测（2026-12-08）
+
+- 补正较早“pytest 镜像缺失、PostgreSQL 未运行”的历史状态：后续已用既有镜像、隔离临时 PostgreSQL 和候选应用代码应用 migration 160，四个真库场景通过。证据：D:\tmp\travel-v2-realdb-qa-20261208\evidence\real-flow-verification-20261208.json。测试级别为 FastAPI TestClient + 真实隔离 PG，不含 APISIX、真实 HTTP 或浏览器；场景为草案未确认不写正式版、并行/重试确认只写一次、恢复刷新一致、旧版本草案冲突不写入。
+- 数据库计数为 trips=3、revisions=6、edit_operations=3、ai_edit_requests=3、trace_records=0；当前没有业务 Trace 证据。
+- 临时 PG 资源已清理。before/after 容器快照均 44 条、增减 0；共享栈 13 个运行容器、网络和卷均未变。新会话仍须重新检查当前 Docker 归属，不可照搬旧快照。
+- 候选前端白名单 242 文件哈希对账后，在 D:\tmp\travel-v2-frontend-qa-server-20261208 完成 Next 15.5.28 普通生产构建。仅临时 QA 配置去掉 output:standalone；package-lock SHA256 为 342FA6C6B586E132EE97F8FADD17A9F1044F663A226E5A2DCD7EF6AD2AE0CDC3；BUILD_ID=8ZqUrOqzUDEPk-U-h0PBV。
+- next start 绑定 127.0.0.1:65344 后，/travel、/travel/itineraries/new、build manifest 和静态 JS 返回 200。PID 14808 已停、端口无 listener；证据 D:\tmp\travel-v2-frontend-qa-server-20261208\start-smoke.json。这是 Next 启动/HTTP smoke，不是 Playwright 或业务链路通过。
+- 源码 auth_local._trusted_tenant_id 要求网关注入合法 X-Tenant-ID；缺失时拒绝登录/注册。隔离 APISIX 如何安全注入合成租户头、正常登录是否可走通仍未实测；禁止客户端伪造头、直连后端或关闭守卫。
+- 详细总计划、工作树、测试边界、下一步真实整页流程见 [P6 会话收尾接手计划](HANDOFF-P6-CLOSEOUT-20261208.md)。P6 仍 BLOCKED / UNVERIFIED；未提交、推送、开 PR、合并或部署。
+
+## TRV-09b/09c/11a/11b 定向候选复核（2026-12-08）
+
+- 候选仍为 `C:/Users/wh/.codex/worktrees/travel-delivery-acceptance/agent`，branch `codex/travel-delivery-acceptance-20261206`，HEAD `8b8903dcc5952ab503a72231f31bb87ccc707802`。保留既有未提交改动；本轮仅增补前端回归与接力记录，没改产品实现、远端或共享数据。
+- 09b 两标签回归改为先建立同一 pending 记录，再模拟复制两份消息快照；断言同一 operation key/pending ID/diff、确认前正式 Revision 仍为 `r`。离线 1 passed。
+- 09c 当前源码保证在同 Trip conversation 关联验证后读取服务端对话历史；空 `sessionStorage` 新上下文可恢复操作标记、再以状态 GET 恢复相同差异，不重发生成请求、正式 Revision 未变。合成回归 1 passed。产品未承诺新建另一 conversation ID 时自动找回草案。
+- 11a 手工把蓝窗馆从 14:00 改到 16:00，UI 收起旧确认草案；正式版本只到 `r+1`。stale-draft 文件 3 passed；补入页面 16:00 断言后受影响用例单独再过 1 次。
+- 11b A 仍在 `r` 且按钮可点，B 已保存 `r+1` / 16:00；模拟 409 + `VERSION_CONFLICT` 后刷新至唯一 `r+1`，不报成功/不写第二版。离线 1 passed。
+- `frontend/node_modules/.bin/tsc --noEmit --pretty false` 退出码 0。所有新增结论为 Vitest/happy-dom 合成回归；没有重复 TRV-09a，没有真浏览器、真实 HTTP、PG 并发或业务 Trace 验收。下一步按 HANDOFF-P6-CLOSEOUT-20261208.md §5 开真实同版环境，优先跑 09c 新上下文和 11b 真实服务端冲突。
+
+## P6 本机真实验收运行时门禁（2026-12-09）
+
+- 候选工作树 `C:/Users/wh/.codex/worktrees/travel-delivery-acceptance/agent`，分支 `codex/travel-delivery-acceptance-20261206`，HEAD `8b8903dcc5952ab503a72231f31bb87ccc707802`；工作树保留既有未提交改动。本地 `.next/BUILD_ID` 不存在，候选前后端代码改动尚无对应共享运行版本。
+- 只读运行时检查：Compose `agent` 当前 15 个容器运行，用户前端 `GET /travel` 为 HTTP 200，容器 BUILD_ID=`wBKu0T1DZsn3ZbFiVTGkR`，镜像 revision 是干净的 `8b8903d`。后端健康接口为 HTTP 200，镜像 revision=`8b8903d`、`dirty=false`，迁移最高 `159_cs_timeout_ticket_summary_jobs.sql`；候选带迁移 160。因此实际前后端不是本次未提交候选版本，schema 也未到候选迁移状态。健康与 OpenAPI GET 200 只证明服务响应，不是旅游业务验收。
+- Docker 另有 7 个 `eval-acc-b1` 容器运行及评测候选 `agent-frontend-admin-1`；本机可用内存约 1.66 GiB。本轮未构建/替换共享容器、未接触评测管理端、未向共享库迁移 160。
+- 正式台账 `C:\Users\wh\Documents\Agent Platform 验收台账.xlsx` 以只读方式核对：28 项中 TRV-09a/10/11b 当前为“受阻”，TRV-11a 与 TRV-23a 为“待复验”，其余为“待验”；没有改台账。第 70 行 TRV-09c 要求全新会话确认前正式版仍为 `r`、蓝窗馆仍为 14:00；仅在另有明确产品契约承诺跨会话找回草案时，才把草案恢复纳入通过判据。这条正式台账标准覆盖本进度较早记录的更强恢复预期；源码支持恢复不等于验收承诺。
+- 本轮真实业务测试停在候选版本/迁移门禁：没有打开旅游业务页、登录、确认角色、发业务请求、读写行程/数据库或产生 Trace。浏览器清单中的 Edge 为评测管理页，Chrome for Testing 为 `about:blank`，都未操作。台账仍由其既定 Dot 审核流程写入。
+- 恢复下一轮的条件：共享服务窗口无并行变更、资源达到安全构建门槛、同版旅游前后端可由本候选构建；另需明确获准的迁移/数据库目标（当前 `devctl rebuild backend` 会重建多项后端服务并通过依赖链运行 `db-migrate`，不是单独重建 app）、正常合成 owner 会话、可丢弃 F1 Trip 及无账单模型。前置满足后先从 TRV-01 开始，逐项按台账留整页、请求/操作 ID、正式版本、必要数据库读回及适用 Trace。P6 当前 `BLOCKED / UNVERIFIED`，未产生任何新用例通过结论。
+
+## 接手复核：离线回归重跑（2026-12-19，ZCode）
+
+- 按 AGENTS.md 长任务续工规则恢复。分支 `codex/travel-delivery-acceptance-20261206`，HEAD `8b8903d`（2026-12-19 核对仍等于远端 main）；工作区保持未提交，没有推送、合并、构建镜像或部署，没有连接 Docker、数据库、服务器或模型。
+- 后端重跑（主仓库 `.venv`；进程内设 `PGHOST=127.0.0.1 PGPORT=1 REDIS_URL=redis://127.0.0.1:1/0`，沿用 `--confcutdir`）：`backend/tests/travel_v2/test_ai_edit_drafts.py`、`test_trip_ai_edit.py`、`test_migration_registration.py` 共 `58 passed`（12-07 记录为 54，其后追加的用例一并通过）；`tests/test_rag_smoke_path_filter.py` 与 `tests/evaluation/test_rag_ci_workflow_contracts.py` `43 passed`（与记录一致）；`backend/tests/travel_v2/test_trip_ai_edit_postgres.py` 在 `TRAVEL_V2_TEST_POSTGRES` 未启用时 `55 skipped`（与记录一致；真实库场景本轮未运行，12-08 的隔离真库四场景证据不在本轮重跑范围）。
+- 前端重跑（`frontend`）：`npx vitest run src/components/travel src/app/travel` 为 `39 files / 344 tests passed`（12-08 记录 343，含其后 11b 追加用例）；`tsc --noEmit --pretty false` 退出码 0。已改 Python 文件 `py_compile` 与 `git diff --check` 通过。Ruff 对改动文件报 2 条 F841，均位于 `scripts/init_db.py`（781、1155 行），在干净 main 上同样存在，不是本候选引入。本轮未修改任何源码或测试。`frontend/node_modules` 为指向主仓库的目录联接，属忽略文件，不作为版本证据。
+- 未完成项不变：迁移 160 与另外两个候选任务的迁移编号冲突（`mcp-enterprise-hardening` 的 `160_mcp_local_oauth_authorization_server.sql`、`agent-enterprise-fullpage-qa` 的 `161_agent_failed_attempt_history.sql`），进 main 前须由维护者确定编号顺序并同步 `scripts/init_db.py` 登记与迁移顺序测试；真实浏览器经 APISIX 鉴权的整页链路、游客分享、1280/390px 角色验收与业务 Trace 对账均未执行，需隔离候选链路。
+- 状态：`BLOCKED`（外部阻塞：P6 总验收需隔离候选链路与获准的迁移落库目标）。离线部分就绪，等待维护者确认迁移编号、提交与 PR。
