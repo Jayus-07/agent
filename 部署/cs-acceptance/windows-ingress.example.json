@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "listener": {
+    "bindAddress": "127.0.0.1",
+    "port": 443
+  },
+  "forwards": [
+    {
+      "name": "customer",
+      "hostname": "customer.cs-e2e.example.invalid",
+      "service": "frontend",
+      "localBindAddress": "127.0.0.1",
+      "localPort": 14310,
+      "remoteAddress": "127.0.0.1",
+      "remotePort": 4310
+    },
+    {
+      "name": "admin",
+      "hostname": "admin.cs-e2e.example.invalid",
+      "service": "frontend-admin",
+      "localBindAddress": "127.0.0.1",
+      "localPort": 14320,
+      "remoteAddress": "127.0.0.1",
+      "remotePort": 4320
+    },
+    {
+      "name": "agent",
+      "hostname": "agent.cs-e2e.example.invalid",
+      "service": "frontend-cs",
+      "localBindAddress": "127.0.0.1",
+      "localPort": 14330,
+      "remoteAddress": "127.0.0.1",
+      "remotePort": 4330
+    },
+    {
+      "name": "gateway",
+      "hostname": "api.cs-e2e.example.invalid",
+      "service": "apisix",
+      "localBindAddress": "127.0.0.1",
+      "localPort": 14380,
+      "remoteAddress": "127.0.0.1",
+      "remotePort": 4380
+    }
+  ],
+  "tls": {
+    "certificateFile": null,
+    "intermediatesFile": null,
+    "trustBundleFile": null
+  },
+  "wssProbe": {
+    "path": "/ws/cs/agent",
+    "evidence": null
+  }
+}
