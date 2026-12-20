@@ -2,16 +2,16 @@
 
 ## 当前状态
 
-- 状态：进行中
+- 状态：`PAUSED`（代码已提交并推送至 PR #615；实机验收与生产发布未完成，见文末 2026-12-20 接手收尾）
 - 范围收敛：项目现行 ADR-0011 规定平台 MCP 只提供 Streamable HTTP、不开放 stdio；因此未把图片中“若使用 stdio 则日志必须走 stderr”的条件规则扩展成额外客户端桥。该规则已在 ADR-0016 和安全数据处理规范中保留为未来新增 stdio 时的强制要求。
-- 日期：2026-12-06（最新复核）
+- 日期：2026-12-20（接手收尾；上一次实质复核为 2026-12-06）
 - 工作树：`C:\Users\wh\.codex\worktrees\mcp-enterprise-hardening\agent`
 - 分支：`codex/mcp-prod-idp-source-check`
-- 起始基线：`d947438adb6d10062e1645131b64261443457154`；当前 HEAD 为 `34312c79bb8ecf87395917ec26df80969a69a2c3`。远端 `origin/main=8b8903dcc5952ab503a72231f31bb87ccc707802`；本分支领先 5、落后 1 个提交。
-- 主工作树状态：`D:\Program Files\workplace\agent` 上有 27 项未跟踪内容；本任务未移动、清理或修改这些内容。
-- Docker：共享 `agent` 项目有 13 个运行容器，Compose 配置混用了本任务和其他活动工作树的文件；本次只读检查时 Windows 可用内存约 3.49 GiB。本批次未启动隔离或共享容器，也未连接数据库；共享服务仍由其他工作树共同使用，未重建或重启。
-- Worktree 生命周期审计：不刷新远端的 `scripts/worktree_lifecycle.ps1 -Action Audit` 退出 0；目标工作树为 `[DIRTY_OR_IGNORED]`，含 40 个已修改文件、5 个未跟踪文件和 169 个忽略文件。结束时带 `-RefreshRemote` 的审计因 GitHub 连接重置而 `BLOCKED`（HTTP/1.1 重试仍失败），使用的是上次成功刷新到的远端引用。其他工作树和主工作树均未清理或修改。
-- 本任务工作树 branch/HEAD：`codex/mcp-prod-idp-source-check` / `94e4b76490e5f5045941d11270ee2a52a66543cf`。PR #615 标题仍是旧的 IdP 配置源盘点；当前本地代码、配置和文档未提交，也未部署。
+- 起始基线：`d947438adb6d10062e1645131b64261443457154`；分支已于 2026-12-20 合入远端 `origin/main=8b8903dcc5952ab503a72231f31bb87ccc707802`（合并提交 `3d39aca`，不含收尾记录提交时领先 15、落后 0；合入前 HEAD 为 `34312c79bb8ecf87395917ec26df80969a69a2c3`）。
+- 主工作树状态：`D:\Program Files\workplace\agent` 在 2026-12-20 收尾检查时已无未提交或未跟踪内容（2026-12-06 记为 27 项未跟踪）；本任务未移动、清理或修改这些内容。
+- Docker：共享 `agent` 项目在 2026-12-20 只读核对时为 16 个运行容器（2026-12-06 为 13 个），承载 enterprise-p0 与评测候选的服务；宿主可用内存约 2.08 GiB。本批次未启动隔离或共享容器，也未连接数据库；共享服务仍由其他工作树共同使用，未重建或重启。
+- Worktree 生命周期（以下为 2026-12-06 的审计，工作区现状已被文末 2026-12-20 记录取代）：不刷新远端的 `scripts/worktree_lifecycle.ps1 -Action Audit` 退出 0；目标工作树为 `[DIRTY_OR_IGNORED]`，含 40 个已修改文件、5 个未跟踪文件和 169 个忽略文件。结束时带 `-RefreshRemote` 的审计因 GitHub 连接重置而 `BLOCKED`（HTTP/1.1 重试仍失败），使用的是上次成功刷新到的远端引用。其他工作树和主工作树均未清理或修改。
+- 本任务工作树 branch/HEAD：`codex/mcp-prod-idp-source-check` / `d1d05fd`（2026-12-20 推送）。2026-12-20 起：全部改动已提交并推送到 PR #615，标题与说明已更新为实际内容；未合并 main，未部署。
 - 身份范围：用户明确只以本项目为准。仓库有飞书、企业微信、钉钉可选 SSO 接入代码，但本地和项目生产数据库的既有只读记录中配置/启用数均为 0；这表示项目当前没有可用的公司统一登录入口。MCP OAuth 已改为复用项目本地账号和会话；历史记录里的“真实 IdP”是早期待办，现由本地 OAuth 隔离验收与生产专用账号验收取代。没有检索或要求任何项目外系统/凭据。
 
 ## 代码事实盘点
@@ -1317,4 +1317,17 @@ GitHub 生产工作流 #47491173153 已于 2026-12-05 结束为 `cancelled`，�
 - 提交范围提示：本树 175 个未跟踪文件中，159 个是 `.playwright-mcp/` 浏览器会话快照、10 个是上述别任务截图，仅 6 个是本任务代码（`.github/scripts/ensure_mcp_oauth_secret.py`、`.github/workflows/frontend-main.yml`、`backend/app/api/routes/mcp_oauth.py`、`backend/sql/migrations/160_mcp_local_oauth_authorization_server.sql` 及两个测试）。
 - 迁移编号：`160_mcp_local_oauth_authorization_server.sql` 与 `travel-delivery-acceptance` 工作树的 `160_travel_v2_ai_edit_pending_confirmation.sql` 冲突，进 main 前须由维护者确定编号顺序并同步 `scripts/init_db.py` 登记与迁移登记测试。
 - 未完成项不变：正式差异安全扫描（此前工具故障，无 scanId）、actionlint、完整 PR CI、OAuth → APISIX → MCP 实机入口验收、生产受保护预检与发布、三域 Gate 13、容量与回滚均仍为 `UNVERIFIED`；生产 `.env.production` 缺 OAuth issuer、resource URL 与出站白名单，须由发布环境补齐。
-- 状态：`PAUSED`（离线就绪，等待维护者确认迁移编号、提交、推送并更新 PR #615）。文档头部仍写旧 HEAD `94e4b76`，待提交时一并更正为实际 HEAD。
+- 状态（2026-12-19）：`PAUSED`（离线就绪，等待维护者确认迁移编号、提交、推送并更新 PR #615）。当时文档头部仍写旧 HEAD `94e4b76`，已于下一节更正。
+
+### 2026-12-20：接手收尾——提交、合入主线并更新 PR #615（ZCode）
+
+- 按维护者指示接手旧工作树处理（只保留 `enterprise-p0` 在途树）。本任务改动整理为 9 个提交并合入最新 main，全部推送到分支 `codex/mcp-prod-idp-source-check`，更新到现有 PR https://github.com/Jayus-07/agent/pull/615 （未另开 PR）；PR 标题与说明已由最初的“IdP 配置源盘点”改为实际内容。未合并 main、未构建镜像、未启动容器、未部署，没有访问数据库、外部身份服务或模型。
+- 提交拆分：`596e400` OAuth 授权服务核心与迁移 160；`8d8cfa6` 网关/nginx 直通与认证请求日志脱敏；`21abf6b` 生产预检与 MCP 服务密钥自动生成；`3f96323` Gate 13 元数据契约与切换期拓扑复核；`b6f942d` 前端 OAuth 回跳整页跳转与登录页响应头（含 `frontend-main.yml`）；`01e0251` 知识工具结构化错误契约；`4473cbb` rag-smoke 登记；`d15e941` ADR 与手册、任务记录；`d1d05fd` 去掉测试文件末尾多余空行（`git diff --check` 发现）。
+- 合入主线：`git merge origin/main`（`8b8903d`）生成合并提交 `3d39aca`，零冲突；带入的 8 个文件均为客服域，与本任务无重叠。
+- 迁移编号：`160_mcp_local_oauth_authorization_server.sql` 保持 160。其余两个并行候选已分别定为 161（`codex/enterprise-fullpage-qa-20261206`）与 162（`codex/travel-delivery-acceptance-20261206`，已改号），三者互不冲突。
+- 与 #629 的重叠：`backend/app/server.py`、`docs/development/tool-skill-guide.md`、`docs/operations/mcp-server-governance.md` 在两个 PR 中都有改动，后合入的一方需要解决这三处冲突。
+- 本轮验证（2026-12-20，合入 main 之后重跑，`--noconftest`；进程内 `PYTHON_DOTENV_DISABLED=1 PGHOST=127.0.0.1 PGPORT=1 REDIS_URL=redis://127.0.0.1:1/0`，不加载工作区根目录被忽略的 `.env`）：OAuth + 协议 + 授权服务器 `60 passed`；`test_mcp_output.py` 16；知识错误契约 9；APISIX 路由守卫 9；`test_access_log.py` 8；`test_mcp_dynamic_e2e_guard.py` 7；发布脚本与 Gate 13 就绪 40；`test_mcp_env_documentation.py` 15 passed、2 skipped（Windows 无法建符号链接与 POSIX 权限断言，需 Linux CI 执行）；MCP 迁移登记 2；RAG CI 工作流合同 16；合计 `182 passed`。`mcp_registry/test_persistent_state.py` 6 skipped（需隔离库；2026-12-05 的 `6 passed` 证据不在本轮重跑范围）。前端 `authCredentials.test.ts` 18 passed，`tsc --noEmit --incremental false` 退出码 0。30 个改动的 Python 文件 `py_compile` 通过；ruff 在本任务文件上 21 条，逐文件与基线数量相同（`auth.py` 1、`router.py` 1、`server.py` 17、`scripts/init_db.py` 2，均为既有问题）；5 份工作流与 APISIX YAML 用 PyYAML 解析通过；`git diff --check` 通过。新增内容密钥形态扫描与 GitHub secret scanning 无告警。
+- 未带入提交的内容：`.playwright-mcp/` 下 159 个浏览器会话快照（不入公开仓库）；`docs/tasks/mcp-admin-ux-acceptance/` 是另一任务在本树做浏览器验收时留下的 10 张 `before-*.png` 副本，已逐个核对全部存在于 PR #629（8 张同名同内容，2 张以 `@from-mcp-enterprise-hardening-20261206` 后缀保存），随工作树收尾删除。
+- 文档更正：本文件“当前状态”中 6 条写于 2026-12-06 的过时信息（HEAD、分支领先/落后数、主工作树 27 项未跟踪、13 个容器、工作树审计、PR 标题）已按 2026-12-20 实际情况更正。
+- 未完成项（不变）：正式差异安全扫描（此前工具故障，无 scanId）、actionlint、完整 PR CI、OAuth → APISIX → MCP 实机入口验收、生产受保护预检与发布、三域 Gate 13、容量与回滚均仍为 `UNVERIFIED`。合并前还需确认生产 runner 对 `.env.production` 所在目录有写权限（首次发布会自动生成 `MCP_OAUTH_CLIENT_SECRET` 并收紧文件权限）。
+- 状态：`PAUSED`（代码已在 PR #615，等待评审、与 #629 的合并顺序及合并确认）。
