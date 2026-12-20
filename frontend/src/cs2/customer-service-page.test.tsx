@@ -42,7 +42,7 @@ const cs2Api = vi.hoisted(() => ({
       ],
     },
   ]),
-  fetchMyMessages: vi.fn(async (): Promise<{
+  fetchMyMessages: vi.fn(async (conversationId = 'conv-a'): Promise<{
     conversation_id: string
     handoff_state: string
     last_id: number
@@ -50,7 +50,7 @@ const cs2Api = vi.hoisted(() => ({
     agent_typing: boolean
     handoff_meta?: { handoff_id: string; handoff_state: string; total_deadline_at: string | null; queue_position: number } | null
   }> => ({
-    conversation_id: 'conv-a',
+    conversation_id: conversationId,
     handoff_state: 'none',
     last_id: 2,
     messages: [],
@@ -102,10 +102,20 @@ beforeAll(() => {
 let mounted: { container: HTMLElement; root: Root } | null = null
 
 afterEach(() => {
-  if (!mounted) return
-  act(() => mounted?.root.unmount())
-  mounted.container.remove()
-  mounted = null
+  if (mounted) {
+    act(() => mounted?.root.unmount())
+    mounted.container.remove()
+    mounted = null
+  }
+  vi.useRealTimers()
+  cs2Api.fetchMyMessages.mockImplementation(async (conversationId = 'conv-a') => ({
+    conversation_id: conversationId,
+    handoff_state: 'none',
+    last_id: 2,
+    messages: [],
+    agent_typing: false,
+    handoff_meta: null,
+  }))
   vi.clearAllMocks()
   window.sessionStorage.clear()
 })
@@ -272,7 +282,7 @@ describe('CustomerServicePage（/customer-service，P8 切换）', () => {
     expect(answer?.querySelector('h3')?.textContent).toBe('办理步骤')
     expect(answer?.querySelectorAll('ol li')).toHaveLength(2)
     expect(answer?.querySelector('strong')?.textContent).toBe('核对订单信息')
-    expect(answer?.querySelector('ul')?.textContent).toContain('客服政策_v1.1.md')
+    expect(answer?.querySelector('ul')?.textContent).toContain('制度规范')
     expect(answer?.textContent).toContain('3.5元起收')
     expect(answer?.textContent).not.toContain('3. 5元')
     expect(answer?.textContent).toContain('1.5%的手续费')
@@ -282,7 +292,120 @@ describe('CustomerServicePage（/customer-service，P8 切换）', () => {
     expect(answer?.textContent).not.toContain('相关度')
     expect(answer?.textContent).not.toContain('[已过滤]')
     expect(answer?.textContent).not.toContain('ce62969443')
+    expect(answer?.textContent).not.toContain('客服政策_v1.1.md')
     expect(answer?.textContent).toContain('以上信息仅供参考，如有疑问建议联系人工客服确认')
+  })
+
+  it('单行回答里的检索引用与内部来源信息不会显示给客户', async () => {
+    cs2Api.fetchMyConversations.mockResolvedValueOnce([
+      {
+        conversation_id: 'conv-inline-reference',
+        summary: '单行引用清理验收',
+        conversation_status: 'active',
+        handling_mode: 'ai',
+        created_at: '2026-12-06T10:00:00Z',
+        messages: [
+          {
+            message_id: 'inline-reference-answer',
+            sender_type: 'assistant',
+            content: (
+              '退款申请已进入沙箱人工审核。**当前状态：待人工审核。** '
+              + '下一步：请在下方“我的退款申请”查看结果。[E2] --- ### 参考文献 '
+              + '1. **internal/rag/退款政策_v2.md** (退款制度) — 相关度: 0.94 [已过滤] '
+              + '--- 参考来源: 1. 93fa2ce608'
+            ),
+            content_type: 'text',
+            attachments: null,
+            created_at: '2026-12-06T10:00:05Z',
+          },
+        ],
+      },
+    ])
+
+    const c = await mount()
+    await openConversation(c, '单行引用清理验收')
+
+    const answer = c.querySelector('.cs-answer-markdown')
+    const text = answer?.textContent ?? ''
+    expect(text).toContain('退款申请已进入沙箱人工审核')
+    expect(text).toContain('当前状态：待人工审核')
+    expect(text).toContain('下一步：请在下方“我的退款申请”查看结果')
+    expect(text).not.toContain('internal/rag/退款政策_v2.md')
+    expect(answer?.querySelector('ul')?.textContent).toContain('退款制度')
+    expect(text).not.toContain('相关度')
+    expect(text).not.toContain('[E2]')
+    expect(text).not.toContain('[已过滤]')
+    expect(text).not.toContain('参考文献')
+    expect(text).not.toContain('参考来源')
+    expect(text).not.toContain('93fa2ce608')
+    expect(answer?.querySelector('hr')).toBeNull()
+  })
+
+  it.each([
+    { device: '桌面', width: 1440 },
+    { device: '窄屏手机视口', width: 390 },
+  ])('知识命中答复在$device视口保留列表和可读来源，不露出检索元数据', async ({ width }) => {
+    const originalWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: width })
+    cs2Api.fetchMyConversations.mockResolvedValueOnce([
+      {
+        conversation_id: `conv-wait-time-${width}`,
+        summary: '客服等待时间知识命中验收',
+        conversation_status: 'active',
+        handling_mode: 'ai',
+        created_at: '2026-12-06T10:00:00Z',
+        messages: [
+          {
+            message_id: 'wait-time-question',
+            sender_type: 'user',
+            content: '客服接待的等待时间有明确的固定承诺吗？',
+            content_type: 'text',
+            attachments: null,
+            created_at: '2026-12-06T10:00:00Z',
+          },
+          {
+            message_id: 'wait-time-answer',
+            sender_type: 'assistant',
+            content: (
+              '### 等待时间说明\n目前没有固定的客服接待等待时限，实际接入时间会随排队情况变化。\n\n'
+              + '### 您可以这样做\n1. 保持当前会话页面打开。\n2. 状态更新后，页面会显示最新进度。\n\n'
+              + '---\n\n### 参考文献\n\n'
+              + '1. **private/kb/cs/CS-BASE-002-v1.0.md** (客服服务说明) — 相关度: 0.94 [已过滤]\n\n'
+              + '---\n参考来源:\n1. 8d2a65f789ab'
+            ),
+            content_type: 'text',
+            attachments: null,
+            created_at: '2026-12-06T10:00:05Z',
+          },
+        ],
+      },
+    ])
+
+    try {
+      const c = await mount()
+      await openConversation(c, '客服等待时间知识命中验收')
+
+      expect(window.innerWidth).toBe(width)
+      expect(c.textContent).toContain('客服接待的等待时间有明确的固定承诺吗？')
+      const answer = c.querySelector('.cs-answer-markdown')
+      const text = answer?.textContent ?? ''
+      expect(answer?.querySelector('h3')?.textContent).toBe('等待时间说明')
+      expect(answer?.querySelectorAll('ol li')).toHaveLength(2)
+      expect(answer?.querySelector('ul')?.textContent).toContain('客服服务说明')
+      expect(text).toContain('没有固定的客服接待等待时限')
+      expect(text).not.toContain('**')
+      expect(text).not.toContain('[E')
+      expect(text).not.toContain('private/kb/')
+      expect(text).not.toContain('CS-BASE-002')
+      expect(text).not.toContain('相关度')
+      expect(text).not.toContain('0.94')
+      expect(text).not.toContain('[已过滤]')
+      expect(text).not.toContain('8d2a65f789ab')
+      expect(text).not.toContain('参考文献')
+      expect(text).not.toContain('参考来源')
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
+    }
   })
 
   it('客服助手引导语冒号后的第一条序号也渲染为列表', async () => {
@@ -374,7 +497,8 @@ describe('CustomerServicePage（/customer-service，P8 切换）', () => {
     expect(history?.textContent).toContain('最近对话消息 21')
     expect(history?.textContent).not.toContain('较早对话消息 1')
     expect(history?.querySelector('[aria-label="最近订单卡"]')).not.toBeNull()
-    expect(c.textContent).toContain('确认退款')
+    expect(c.textContent).toContain('提交审核申请')
+    expect(c.textContent).not.toContain('确认退款')
     expect(c.textContent).toContain('我的工单（1）')
 
     const toggle = c.querySelector<HTMLButtonElement>('button[aria-controls="cs2-mobile-history"]')
@@ -475,7 +599,90 @@ describe('CustomerServicePage（/customer-service，P8 切换）', () => {
     const c = await mount()
     await openConversation(c, '退款咨询')
     expect(c.textContent).toContain('审核只更新申请记录，钱包余额不变')
+    expect(c.textContent).toContain('提交审核申请')
+    expect(c.textContent).not.toContain('确认退款')
     expect(c.textContent).not.toContain('货款自动退回账户余额')
+  })
+
+  it('C04：取消退款确认只取消提案，不显示申请成功或已退款', async () => {
+    cs2Api.fetchPendingSnapshot.mockResolvedValueOnce({
+      proposal_id: 'proposal-c04-cancel', version: 3,
+      action_type: 'refund_request', masked_target: '订单 ···C041',
+      summary: '提交退款申请', reason: '合成验收',
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      state: 'pending', confirmable: true, refund_review_mode: 'sandbox',
+    })
+    cs2Api.confirmAction.mockResolvedValueOnce({
+      status: 'cancelled', answer: '本次申请未提交。',
+    })
+    const c = await mount()
+    await openConversation(c, '退款咨询')
+    await act(async () => {})
+
+    const cancel = Array.from(c.querySelectorAll('button'))
+      .find((button) => button.textContent?.trim() === '取消')
+    expect(cancel).toBeDefined()
+    await act(async () => cancel?.click())
+    await act(async () => {})
+
+    expect(cs2Api.confirmAction).toHaveBeenCalledWith(
+      'conv-a', 'cancel', 'proposal-c04-cancel', 3,
+    )
+    expect(c.textContent).toContain('已取消本次操作')
+    expect(c.textContent).not.toContain('退款申请已提交')
+    expect(c.textContent).not.toContain('已退款')
+  })
+
+  it('C04：重复点击确认只发一次；刷新后无待确认卡，页面不声称已退款', async () => {
+    cs2Api.fetchPendingSnapshot
+      .mockResolvedValueOnce({
+        proposal_id: 'proposal-c04-retry', version: 2,
+        action_type: 'refund_request', masked_target: '订单 ···C042',
+        summary: '提交退款申请', reason: '合成验收',
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        state: 'pending', confirmable: true, refund_review_mode: 'sandbox',
+      })
+      .mockResolvedValueOnce(null)
+    let resolveConfirmation: ((result: {
+      status: string
+      answer: string
+    }) => void) | undefined
+    cs2Api.confirmAction.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveConfirmation = resolve
+    }))
+
+    const c = await mount()
+    await openConversation(c, '退款咨询')
+    await act(async () => {})
+    const submit = Array.from(c.querySelectorAll('button'))
+      .find((button) => button.textContent?.trim() === '提交审核申请')
+    expect(submit).toBeDefined()
+
+    await act(async () => {
+      submit?.click()
+      submit?.click()
+    })
+    expect(cs2Api.confirmAction).toHaveBeenCalledTimes(1)
+    expect(submit?.disabled).toBe(true)
+
+    await act(async () => {
+      resolveConfirmation?.({
+        status: 'success',
+        answer: '沙箱申请已登记，等待人工审核；资金未退回。',
+      })
+    })
+    expect(c.textContent).toContain('沙箱申请已登记')
+    expect(c.textContent).not.toContain('已退款')
+
+    act(() => mounted?.root.unmount())
+    mounted?.container.remove()
+    mounted = null
+    const refreshed = await mount()
+    await openConversation(refreshed, '退款咨询')
+    await act(async () => {})
+    expect(refreshed.textContent).not.toContain('提交审核申请')
+    expect(refreshed.textContent).not.toContain('已退款')
+    expect(cs2Api.confirmAction).toHaveBeenCalledTimes(1)
   })
 
   it('「发订单给客服」chip 打开订单抽屉，点发送带结构化文本走既有通道', async () => {
@@ -660,6 +867,68 @@ describe('CustomerServicePage（/customer-service，P8 切换）', () => {
     await openConversation(c, '退款咨询')
     expect(cs2Api.fetchMyMessages).toHaveBeenCalledWith('conv-a', 0, 1)
     expect(c.textContent).toContain('人工客服已接入')
+  })
+
+  it('C05：网络恢复后客户轮询追上坐席接入状态和同一会话消息', async () => {
+    vi.useFakeTimers()
+    let networkAvailable = false
+    cs2Api.fetchMyConversations.mockResolvedValueOnce([
+      {
+        conversation_id: 'conv-q1',
+        summary: '合成断线恢复验收',
+        conversation_status: 'active',
+        handling_mode: 'agent',
+        created_at: '2026-12-07T00:00:00Z',
+        last_activity_at: '2026-12-07T00:00:05Z',
+        messages: [
+          {
+            message_id: 'c05-user-1', sender_type: 'user', content: 'CS_C05_SYNTHETIC_REQUEST',
+            content_type: 'text', attachments: null, created_at: '2026-12-07T00:00:01Z',
+          },
+        ],
+      },
+    ])
+    cs2Api.fetchMyMessages.mockImplementation(async () => {
+      if (!networkAvailable) throw new Error('合成断网')
+      return {
+        conversation_id: 'conv-q1',
+        handoff_state: 'human_active',
+        last_id: 42,
+        messages: [
+          {
+            message_id: '42', sender_type: 'human_agent',
+            content: 'CS_C05_SYNTHETIC_AGENT_REPLY', content_type: 'text',
+            attachments: null, created_at: '2026-12-07T00:00:42Z',
+          },
+        ],
+        agent_typing: false,
+        handoff_meta: {
+          handoff_id: 'handoff-c05-synthetic',
+          handoff_state: 'human_active',
+          total_deadline_at: null,
+          queue_position: 0,
+        },
+      }
+    })
+
+    try {
+      const c = await mount()
+      await openConversation(c, '合成断线恢复验收')
+      expect(c.textContent).toContain('CS_C05_SYNTHETIC_REQUEST')
+      expect(c.textContent).not.toContain('人工客服已接入')
+
+      // 客户端网络恢复后，既有 3 秒轮询从服务端取回同一会话的最新状态和消息。
+      networkAvailable = true
+      await act(async () => vi.advanceTimersByTimeAsync(3_000))
+      await act(async () => {})
+
+      expect(cs2Api.fetchMyMessages).toHaveBeenCalledWith('conv-q1', 0, 1)
+      expect(cs2Api.fetchMyMessages.mock.calls.some(([id]) => id === 'conv-q1')).toBe(true)
+      expect(c.textContent).toContain('人工客服已接入，请直接输入您的问题')
+      expect(c.textContent).toContain('CS_C05_SYNTHETIC_AGENT_REPLY')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('D11：已关单会话恢复时显示结束横幅，满意度卡即时出现（不等下一条消息）', async () => {
