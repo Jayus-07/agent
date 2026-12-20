@@ -299,6 +299,11 @@ describe('连接中心页面（V2：连接为一级资产）', () => {
     expect(container.textContent).toContain('静态 Bearer Token')
     expect(container.textContent).toContain('已配置 ****6789')
     expect(container.textContent).toContain('未配置')
+    expect(container.querySelector('input[type="password"]')).toBeNull()
+    expect(container.textContent).not.toContain('删除连接')
+    expect(createMcpConnection).not.toHaveBeenCalled()
+    expect(updateMcpConnection).not.toHaveBeenCalled()
+    expect(deleteMcpConnection).not.toHaveBeenCalled()
 
     const bindButton = Array.from(container.querySelectorAll('button'))
       .find((b) => b.textContent?.includes('前往绑定'))
