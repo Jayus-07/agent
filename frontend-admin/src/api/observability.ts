@@ -56,6 +56,7 @@ export interface TraceListQuery {
   model?: string;
   kbId?: string;
   query?: string;
+  evalDomain?: 'rag' | 'sql' | 'cs' | 'travel' | 'planner' | 'e2e' | 'agent';
 }
 
 export interface TraceListPage {
@@ -85,6 +86,7 @@ export async function listTracesPage(options: TraceListQuery = {}): Promise<Trac
     ["model", options.model],
     ["kb_id", options.kbId],
     ["query", options.query],
+    ["eval_domain", options.evalDomain],
   ];
   values.forEach(([key, value]) => { if (value) params.set(key, value) });
   if (options.excludeRunning) params.set("exclude_running", "true");

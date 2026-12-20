@@ -8,6 +8,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { Download, Pencil, Play, Plus, Search, Sparkles, Upload } from 'lucide-react'
 import {
   evaluationService,
@@ -28,22 +29,31 @@ import {
   type FeedbackCandidate,
 } from '@/api/feedbackCandidates'
 import { listKbAuthority, type KbAuthorityItem } from '@/api/knowledge'
+import { atLeast } from '@/lib/auth'
 import { Badge, Card, ctl, ctlGhost, ctlPrimary, Drawer, Empty, Pagination, StatusBadge, TableWrap, Td, Th, timeShort } from './evalUi'
 import EvidenceSearchPicker from './EvidenceSearchPicker'
 import FileSuitesPanel from './FileSuitesPanel'
+import { moduleToDomain, type DomainFilter } from '../domains'
+import { isTraceCandidate } from '../candidateSources'
 
 type View = { kind: 'list' } | { kind: 'edit'; dataset: EvaluationV2Dataset } | { kind: 'history'; dataset: EvaluationV2Dataset }
 
 const MODULE_FILTERS = ['all', 'rag', 'cs', 'sql', 'planner', 'travel'] as const
-const MODULE_LABELS: Record<string, string> = { all: '全部模块', rag: 'RAG', cs: '客服', sql: 'SQL', planner: '路由', travel: '旅游' }
-const V2_RUNNER_MODULES = new Set(['rag', 'cs', 'sql', 'e2e', 'travel', 'travel-provider'])
+const MODULE_LABELS: Record<string, string> = { all: '全部模块', rag: 'RAG', cs: '客服', sql: 'SQL', planner: '编排智能体', travel: '旅游' }
+const V2_RUNNER_MODULES = new Set(['rag', 'cs', 'sql', 'e2e', 'travel', 'travel-provider', 'planner'])
 const CONTRACT_ONLY_MODULES = new Set(['sql', 'cs', 'e2e'])
 const RUNNER_SCOPE_WARNINGS: Record<string, string> = {
   travel: '当前 V2 旅游 Runner 按离线模式执行，不调用真实地图或预订供应商；通过只说明离线评测通过。',
   'travel-provider': '当前仅执行 fake Provider 探针，不触发真实第三方请求；通过不代表真实供应商链路已验收。',
+  planner: 'Planner 使用内置计划结构评分。在线模式会调用模型，但只产出计划，不执行计划中的工具或业务动作。',
 }
 const DATASET_PAGE_SIZE = 10
 const CANDIDATE_PAGE_SIZE = 10
+
+function parseDatasetPage(value: string | null): number {
+  const page = Number(value || '0')
+  return Number.isSafeInteger(page) && page >= 0 && page <= 10000 ? page : 0
+}
 
 interface EvidenceClaimLike { kb_id?: string; doc_id?: string; doc_version?: string; quote?: string }
 
@@ -94,19 +104,19 @@ function promotedCaseRevision(candidate: EvaluationV2Candidate): number | null {
   return Number.isInteger(value) && value > 0 ? value : null
 }
 
-function isTraceCandidate(candidate: EvaluationV2Candidate): boolean {
-  const payload = candidate.payload_json as Record<string, Record<string, unknown>> | null
-  const metadata = (payload?.metadata || {}) as Record<string, unknown>
-  const sourceRef = (payload?.source_ref || {}) as Record<string, unknown>
-  return candidate.source_kind === 'trace' || metadata.source === 'production_trace' || Boolean(sourceRef.trace_id)
-}
-
-export default function DatasetsTab({ onGoRuns, onGoTraces }: { onGoRuns: (datasetKey?: string) => void; onGoTraces?: () => void }) {
+export default function DatasetsTab({ domain = 'all', onGoRuns, onGoTraces }: { domain?: DomainFilter; onGoRuns: (datasetKey?: string) => void; onGoTraces?: () => void }) {
+  const pathname = usePathname()
+  const router = useRouter()
+  const searchParams = useSearchParams()
+  const searchParamsValue = searchParams.toString()
+  const routeParams = new URLSearchParams(searchParamsValue)
+  const canImportDatasets = atLeast('editor')
+  const canManageDatasets = atLeast('admin')
   const [datasets, setDatasets] = useState<EvaluationV2Dataset[]>([])
   const [candidates, setCandidates] = useState<EvaluationV2Candidate[]>([])
   const [feedbackCandidates, setFeedbackCandidates] = useState<FeedbackCandidate[]>([])
   const [feedbackStatusFilter, setFeedbackStatusFilter] = useState<CandidateStatus | 'all'>('pending')
-  const [datasetPage, setDatasetPage] = useState(0)
+  const [datasetPage, setDatasetPage] = useState(() => parseDatasetPage(routeParams.get('dataset_page')))
   const [feedbackPage, setFeedbackPage] = useState(0)
   const [traceCandidatePage, setTraceCandidatePage] = useState(0)
   const [feedbackNotes, setFeedbackNotes] = useState<Record<string, string>>({})
@@ -115,8 +125,7 @@ export default function DatasetsTab({ onGoRuns, onGoTraces }: { onGoRuns: (datas
   const [feedbackError, setFeedbackError] = useState('')
   const [feedbackMessage, setFeedbackMessage] = useState('')
   const [kbs, setKbs] = useState<KbAuthorityItem[]>([])
-  const [search, setSearch] = useState('')
-  const [moduleFilter, setModuleFilter] = useState<string>('all')
+  const [search, setSearch] = useState(() => routeParams.get('dataset_q') || '')
   const [genOpen, setGenOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [newOpen, setNewOpen] = useState(false)
@@ -127,33 +136,70 @@ export default function DatasetsTab({ onGoRuns, onGoTraces }: { onGoRuns: (datas
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
 
+  const replaceDatasetListLocation = useCallback((next: { search: string; page: number }) => {
+    const params = new URLSearchParams(searchParamsValue)
+    if (next.search) params.set('dataset_q', next.search)
+    else params.delete('dataset_q')
+    if (next.page > 0) params.set('dataset_page', String(next.page))
+    else params.delete('dataset_page')
+    const query = params.toString()
+    router.replace(pathname + (query ? `?${query}` : ''), { scroll: false })
+  }, [pathname, router, searchParamsValue])
+
   const load = useCallback(async () => {
     setLoading(true); setError('')
     try {
       const [ds, pending, kbCatalog] = await Promise.all([
         evaluationService.listV2Datasets(100),
-        evaluationService.listV2Candidates('in_review', 200).catch(() => [] as EvaluationV2Candidate[]),
-        listKbAuthority().catch(() => ({ knowledge_bases: [] as KbAuthorityItem[] })),
+        canManageDatasets
+          ? evaluationService.listV2Candidates('in_review', 200).catch(() => [] as EvaluationV2Candidate[])
+          : Promise.resolve([] as EvaluationV2Candidate[]),
+        canManageDatasets
+          ? listKbAuthority().catch(() => ({ knowledge_bases: [] as KbAuthorityItem[] }))
+          : Promise.resolve({ knowledge_bases: [] as KbAuthorityItem[] }),
       ])
       setDatasets(ds); setCandidates(pending)
       setKbs(kbCatalog.knowledge_bases.filter(item => item.active && item.audience === 'test' && !item.alias_for && !item.deprecated))
     } catch (e) { setError(e instanceof Error ? e.message : '读取数据集失败') }
     finally { setLoading(false) }
-  }, [])
+  }, [canManageDatasets])
   useEffect(() => { void load() }, [load])
 
+  useEffect(() => {
+    const params = new URLSearchParams(searchParamsValue)
+    const nextSearch = params.get('dataset_q') || ''
+    const nextPage = parseDatasetPage(params.get('dataset_page'))
+    setSearch(current => current === nextSearch ? current : nextSearch)
+    setDatasetPage(current => current === nextPage ? current : nextPage)
+  }, [searchParamsValue])
+
   const loadFeedbackCandidates = useCallback(async () => {
+    if (!canManageDatasets) {
+      setFeedbackCandidates([])
+      setFeedbackError('')
+      setFeedbackLoading(false)
+      return
+    }
     setFeedbackLoading(true); setFeedbackError('')
     try { setFeedbackCandidates((await listFeedbackCandidates()).items) }
     catch (cause) { setFeedbackError(cause instanceof Error ? cause.message : '读取反馈候选失败') }
     finally { setFeedbackLoading(false) }
-  }, [])
+  }, [canManageDatasets])
   useEffect(() => { void loadFeedbackCandidates() }, [loadFeedbackCandidates])
 
   const filtered = useMemo(() => datasets.filter(item =>
-    (moduleFilter === 'all' || item.domain === moduleFilter)
+    (domain === 'all' || moduleToDomain(item.domain) === domain)
     && (!search.trim() || item.name.toLowerCase().includes(search.trim().toLowerCase()) || item.dataset_key.toLowerCase().includes(search.trim().toLowerCase()))
-  ), [datasets, moduleFilter, search])
+  ), [datasets, domain, search])
+
+  useEffect(() => {
+    if (loading) return
+    const lastPage = Math.max(0, Math.ceil(filtered.length / DATASET_PAGE_SIZE) - 1)
+    if (datasetPage > lastPage) {
+      setDatasetPage(lastPage)
+      replaceDatasetListLocation({ search, page: lastPage })
+    }
+  }, [datasetPage, filtered.length, loading, replaceDatasetListLocation, search])
 
   const perform = async (fn: () => Promise<void>) => {
     setBusy(true); setError(''); setMessage('')
@@ -196,24 +242,22 @@ export default function DatasetsTab({ onGoRuns, onGoTraces }: { onGoRuns: (datas
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-base p-2.5">
         <label className="flex items-center gap-1.5 rounded-md border border-border-subtle bg-surface-base px-2.5">
           <Search size={14} className="text-text-muted" aria-hidden="true" />
-          <input aria-label="搜索数据集名称" placeholder="搜索数据集名称或标识" value={search} onChange={e => { setSearch(e.target.value); setDatasetPage(0) }} className="h-8 w-52 bg-transparent text-xs text-text-primary outline-none" />
+          <input aria-label="搜索数据集名称" placeholder="搜索数据集名称或标识" value={search} onChange={e => { const value = e.target.value; setSearch(value); setDatasetPage(0); replaceDatasetListLocation({ search: value, page: 0 }) }} className="h-8 w-52 bg-transparent text-xs text-text-primary outline-none" />
         </label>
-        <select aria-label="按模块筛选" value={moduleFilter} onChange={e => { setModuleFilter(e.target.value); setDatasetPage(0) }} className={ctl}>
-          {MODULE_FILTERS.map(m => <option key={m} value={m}>{MODULE_LABELS[m]}</option>)}
-        </select>
         <span className="flex-1" />
-        <button type="button" className={ctl} onClick={() => setGenOpen(true)}><Sparkles size={13} className="mr-1 inline" aria-hidden="true" />从知识库生成</button>
-        <button type="button" className={ctl} onClick={() => setImportOpen(true)}><Upload size={13} className="mr-1 inline" aria-hidden="true" />导入数据集</button>
-        <button type="button" className={ctl} onClick={onGoTraces}><Plus size={13} className="mr-1 inline" aria-hidden="true" />失败 Trace 回流</button>
-        <button type="button" className={ctlPrimary} onClick={() => setNewOpen(true)}><Plus size={13} className="mr-1 inline" aria-hidden="true" />新建数据集</button>
+        {canManageDatasets && <button type="button" className={ctl} onClick={() => setGenOpen(true)}><Sparkles size={13} className="mr-1 inline" aria-hidden="true" />从知识库生成</button>}
+        {canImportDatasets && <button type="button" className={ctl} onClick={() => setImportOpen(true)}><Upload size={13} className="mr-1 inline" aria-hidden="true" />导入数据集</button>}
+        {canImportDatasets && <button type="button" className={ctl} onClick={onGoTraces}><Plus size={13} className="mr-1 inline" aria-hidden="true" />失败 Trace 回流</button>}
+        {canManageDatasets && <button type="button" className={ctlPrimary} onClick={() => setNewOpen(true)}><Plus size={13} className="mr-1 inline" aria-hidden="true" />新建数据集</button>}
       </div>
+      {!canManageDatasets && <p role="status" className="text-xs text-text-muted">{canImportDatasets ? '当前角色可导入题集；新建、生成、审核、发布和方案配置需要管理员。' : '当前角色可查看已发布题集；导入需要编辑者，生成、审核、发布和方案配置需要管理员。'}</p>}
 
       {error && <p role="alert" className="rounded-md border border-red-200 p-2.5 text-xs text-red-700">{error}</p>}
       {message && <p role="status" className="text-xs text-text-secondary">{message}</p>}
 
       {/* 批次 1.1：仓库治理的文件评测集（各智能体"测什么题"的权威视图），
           先于 V2 数据集方案区块展示；样例脱敏只读。 */}
-      <FileSuitesPanel />
+      <FileSuitesPanel domain={domain} />
 
       <Card title="评测数据集" subtitle="发布后用于配置评测方案；已发布版本不可变，编辑会生成新版本。">
         {loading ? <Empty text="正在读取数据集…" /> : filtered.length === 0
@@ -231,16 +275,21 @@ export default function DatasetsTab({ onGoRuns, onGoTraces }: { onGoRuns: (datas
                 <Td><StatusBadge status={item.latest_status === 'draft' ? 'draft' : item.version_count ? 'published' : 'draft'} /></Td>
                 <Td>{timeShort(item.updated_at)}</Td>
                 <Td end>
-                  <button type="button" className={`${ctlGhost} mr-1`} onClick={() => setView({ kind: 'edit', dataset: item })}><Pencil size={12} className="mr-1 inline" aria-hidden="true" />编辑</button>
-                  <button type="button" className={ctl} onClick={() => setConfigureDataset(item)}><Play size={12} className="mr-1 inline" aria-hidden="true" />配置评测</button>
+                  {canManageDatasets
+                    ? <>
+                      <button type="button" className={`${ctlGhost} mr-1`} onClick={() => setView({ kind: 'edit', dataset: item })}><Pencil size={12} className="mr-1 inline" aria-hidden="true" />编辑</button>
+                      <button type="button" className={ctl} onClick={() => setConfigureDataset(item)}><Play size={12} className="mr-1 inline" aria-hidden="true" />配置评测</button>
+                    </>
+                    : <span className="text-[11px] text-text-muted">只读</span>}
                 </Td>
               </tr>)}
             </tbody>
           </TableWrap>}
-        <Pagination page={datasetPage} pageSize={DATASET_PAGE_SIZE} total={filtered.length} onPageChange={setDatasetPage} />
+        <Pagination page={datasetPage} pageSize={DATASET_PAGE_SIZE} total={filtered.length} onPageChange={page => { setDatasetPage(page); replaceDatasetListLocation({ search, page }) }} />
       </Card>
 
       <Card title="反馈候选" subtitle="审核通过后才能晋升为评测用例；重复晋升由服务端幂等处理。">
+        {!canManageDatasets ? <Empty text="反馈候选仅管理员可查看和审核。" /> : <>
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <Badge text="source=feedback" tone="accent" />
           <label className="flex items-center gap-2 text-xs text-text-secondary">状态筛选
@@ -278,9 +327,11 @@ export default function DatasetsTab({ onGoRuns, onGoTraces }: { onGoRuns: (datas
             </article>)}
           </div>}
         <Pagination page={feedbackPage} pageSize={CANDIDATE_PAGE_SIZE} total={visibleFeedbackCandidates.length} onPageChange={setFeedbackPage} />
+        </>}
       </Card>
 
       <Card title="Trace 回流候选" subtitle="Trace 原始回答只是问题线索；人工核验参考答案与证据后，才能进入数据集新版本。">
+        {!canManageDatasets ? <Empty text="Trace 候选仅管理员可查看和核验；Trace 原始回答不会作为标准答案。" /> : <>
         {candidates.filter(isTraceCandidate).length === 0 ? <Empty text="暂无 Trace 回流候选；可从“失败 Trace”页选择一条服务端异常记录收录。" />
           : <TableWrap minWidth={780}>
             <thead className="bg-bg-elevated"><tr><Th>Trace / 候选</Th><Th>用户问题</Th><Th>目标数据集</Th><Th>状态</Th><Th end>操作</Th></tr></thead>
@@ -302,6 +353,7 @@ export default function DatasetsTab({ onGoRuns, onGoTraces }: { onGoRuns: (datas
           </TableWrap>}
         <Pagination page={traceCandidatePage} pageSize={CANDIDATE_PAGE_SIZE} total={traceCandidates.length} onPageChange={setTraceCandidatePage} />
         <p className="mt-2 text-[11px] text-text-muted">待审核候选最多读取最近 200 条；候选仍保存在服务端，已批准/已拒绝记录不计入此列表。</p>
+        </>}
       </Card>
 
       {genOpen && <Drawer open title="从知识库生成评测题" subtitle="自动冻结知识库快照，生成结果先进入候选池待核验。" onClose={() => setGenOpen(false)} width="max-w-4xl"><GeneratePanel kbs={kbs} onDone={() => void load()} /></Drawer>}
@@ -415,8 +467,9 @@ function ConfigureSuitePanel({ dataset, onDone }: { dataset: EvaluationV2Dataset
   const evidenceOptions = evaluators.filter(item => compatibleEvaluator(item, 'evidence_quality', dataset.domain))
   const moduleSupported = V2_RUNNER_MODULES.has(dataset.domain)
   const isRag = dataset.domain === 'rag'
+  const isPlanner = dataset.domain === 'planner'
   const minimumPassRateNumber = Number(minimumPassRate)
-  const ready = moduleSupported && Boolean(selectedVersion) && Boolean(answerEvaluatorId)
+  const ready = moduleSupported && Boolean(selectedVersion) && (isPlanner || Boolean(answerEvaluatorId))
     && (!isRag || Boolean(evidenceEvaluatorId))
     && suiteName.trim().length > 0 && /^\d+\.\d+\.\d+$/.test(suiteVersion)
     && Number.isInteger(minimumValidSamples) && minimumValidSamples >= 1
@@ -434,7 +487,7 @@ function ConfigureSuitePanel({ dataset, onDone }: { dataset: EvaluationV2Dataset
     try {
       const safeKey = dataset.dataset_key.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^[^a-z]+/, '').slice(0, 36) || 'dataset'
       const suiteKey = `eval_${safeKey}_${Date.now().toString(36)}`.slice(0, 64)
-      const evaluatorVersions = [
+      const evaluatorVersions = isPlanner ? [] : [
         { evaluator_version_id: answerEvaluatorId, binding: 'answer_quality' },
         ...(isRag ? [{ evaluator_version_id: evidenceEvaluatorId, binding: 'evidence_quality' }] : []),
       ]
@@ -467,7 +520,7 @@ function ConfigureSuitePanel({ dataset, onDone }: { dataset: EvaluationV2Dataset
 
   return <div className="space-y-4">
     {loading ? <Empty text="正在读取数据集发布版本和兼容评分器…" /> : <>
-      {!moduleSupported && <p role="alert" className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">{dataset.domain === 'planner' ? 'Planner 尚未接入 V2 Runner，当前不能创建可运行方案。' : `模块 ${dataset.domain} 尚未接入 V2 Runner。`}</p>}
+      {!moduleSupported && <p role="alert" className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">{dataset.domain === 'planner' ? '编排智能体（Planner）尚未接入 V2 执行器，当前不能创建可运行方案。' : `模块 ${dataset.domain} 尚未接入 V2 执行器。`}</p>}
       {CONTRACT_ONLY_MODULES.has(dataset.domain) && <p className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">当前模块只能做契约检查；运行 Gate 会是 INVALID，不可作为业务质量基线。</p>}
       {RUNNER_SCOPE_WARNINGS[dataset.domain] && <p role="alert" className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">{RUNNER_SCOPE_WARNINGS[dataset.domain]}</p>}
       {versions.length === 0
@@ -500,7 +553,7 @@ function ConfigureSuitePanel({ dataset, onDone }: { dataset: EvaluationV2Dataset
               <input aria-label="最低通过率" type="number" min={0} max={1} step={0.01} value={minimumPassRate} onChange={event => setMinimumPassRate(event.target.value)} className={`${ctl} mt-1 w-full`} />
             </label>
           </div>
-          <div className={`grid gap-3 ${isRag ? 'sm:grid-cols-2' : 'sm:grid-cols-1'}`}>
+          {!isPlanner && <div className={isRag ? 'grid gap-3 sm:grid-cols-2' : 'grid gap-3 sm:grid-cols-1'}>
             <label className="block text-xs text-text-secondary">答案质量评分器
               <select aria-label="答案质量评分器" value={answerEvaluatorId} onChange={event => setAnswerEvaluatorId(event.target.value)} className={`${ctl} mt-1 w-full`}>
                 <option value="">选择已发布的确定性评分器</option>
@@ -513,8 +566,9 @@ function ConfigureSuitePanel({ dataset, onDone }: { dataset: EvaluationV2Dataset
                 {evidenceOptions.map(item => <option key={item.evaluator_version_id} value={item.evaluator_version_id}>{item.evaluator_key}@{item.version}</option>)}
               </select>
             </label>}
-          </div>
-          {moduleSupported && !answerOptions.length && <p role="alert" className="text-xs text-amber-800">没有兼容的已发布答案评分器，需先在 V2 评分器管理中发布 deterministic 版本。</p>}
+          </div>}
+          {isPlanner && <p className="rounded-md bg-bg-elevated p-3 text-xs text-text-secondary">评分方式：Planner 内置计划契约评分器，会检查能力选择、步骤范围、依赖关系和关键参数；无需绑定通用答案评分器。</p>}
+          {moduleSupported && !isPlanner && !answerOptions.length && <p role="alert" className="text-xs text-amber-800">没有兼容的已发布答案评分器，需先在 V2 评分器管理中发布 deterministic 版本。</p>}
           {isRag && !evidenceOptions.length && <p role="alert" className="text-xs text-amber-800">RAG 还需要已发布的 evidence 评分器，确保检索证据质量单独计分。</p>}
           <p className="text-[11px] leading-5 text-text-muted">发布会固定数据集哈希、全部用例修订、评分器版本和门槛。RAG 的检索证据评分与答案质量评分分别绑定；发布后不可编辑，调整配置需创建新方案版本。</p>
         </>}
@@ -1023,16 +1077,34 @@ interface VersionRow {
   behavior: 'answer' | 'refuse'
   reason?: string
   evidence: EvidenceClaimLike[]
+  goldSql: string
+  expectedTables: string
+  shouldReject: boolean
+  expectedStatus: string
   /** 原始内容快照：保存时用它判断该行是否需要派生修订 */
   orig: string
   deleted: boolean
 }
 
-function rowSnapshot(row: Omit<VersionRow, 'orig' | 'deleted'>): string {
-  return JSON.stringify([row.question, row.reference, row.facts, row.behavior, row.reason || '', row.evidence])
+interface CandidateReviewEdit {
+  question: string
+  reference: string
+  facts: string
+  snapshotId: string
+  goldSql: string
+  expectedTables: string
+  shouldReject: boolean
+  expectedStatus: string
 }
 
-function parseExportRows(blobText: string): VersionRow[] {
+function rowSnapshot(row: Omit<VersionRow, 'orig' | 'deleted'>): string {
+  return JSON.stringify([
+    row.question, row.reference, row.facts, row.behavior, row.reason || '', row.evidence,
+    row.goldSql, row.expectedTables, row.shouldReject, row.expectedStatus,
+  ])
+}
+
+function parseExportRows(blobText: string, isSql: boolean): VersionRow[] {
   const lines = blobText.split('\n').filter(line => line.trim())
   const rows: VersionRow[] = []
   for (const line of lines.slice(1)) {
@@ -1052,16 +1124,37 @@ function parseExportRows(blobText: string): VersionRow[] {
       behavior,
       reason: String(expected.reason || '') || undefined,
       evidence,
+      goldSql: String(expected.gold_sql || ''),
+      expectedTables: (Array.isArray(expected.expected_tables) ? expected.expected_tables : []).join('\n'),
+      shouldReject: expected.should_reject === true,
+      expectedStatus: (Array.isArray(expected.expected_status) ? expected.expected_status : []).join(', '),
+    }
+    if (!isSql) {
+      base.goldSql = ''
+      base.expectedTables = ''
+      base.shouldReject = false
+      base.expectedStatus = ''
     }
     rows.push({ ...base, orig: rowSnapshot(base), deleted: false })
   }
   return rows
 }
 
-function buildExpected(row: Omit<VersionRow, 'orig' | 'deleted'>): Record<string, unknown> {
+function buildExpected(row: Omit<VersionRow, 'orig' | 'deleted'>, isSql: boolean): Record<string, unknown> {
+  if (isSql) {
+    if (row.shouldReject) {
+      const expectedStatus = splitSqlExpectedTables(row.expectedStatus)
+      return { should_reject: true, ...(expectedStatus.length ? { expected_status: expectedStatus } : {}) }
+    }
+    return { gold_sql: row.goldSql.trim(), expected_tables: splitSqlExpectedTables(row.expectedTables) }
+  }
   const facts = row.facts.split(/[,，]/).map(item => item.trim()).filter(Boolean)
   if (row.behavior === 'refuse') return { behavior: 'refuse', reason: row.reason || 'no_evidence' }
   return { behavior: 'answer', reference_answer: row.reference.trim(), required_facts: facts }
+}
+
+function splitSqlExpectedTables(value: string): string[] {
+  return value.split(/[\n,，]/).map(item => item.trim()).filter(Boolean)
 }
 
 function buildEvidence(row: Omit<VersionRow, 'orig' | 'deleted'>, isRag: boolean): Array<{ kb_id: string; doc_id: string; doc_version: string; quote: string }> {
@@ -1095,7 +1188,7 @@ function EditView({ dataset, candidates, onBack, onChanged, onOpenHistory, perfo
       ? scopedCandidates.filter(isTraceCandidate)
       : scopedCandidates
   const visibleCandidates = mine.slice(candidatePage * CANDIDATE_PAGE_SIZE, (candidatePage + 1) * CANDIDATE_PAGE_SIZE)
-  const [edits, setEdits] = useState<Record<string, { question: string; reference: string; facts: string; snapshotId: string }>>({})
+  const [edits, setEdits] = useState<Record<string, CandidateReviewEdit>>({})
   const [qualityChecks, setQualityChecks] = useState<Record<string, Partial<Record<RagasReviewCheck, boolean>>>>({})
   const [reviewRationales, setReviewRationales] = useState<Record<string, string>>({})
   const [factEvidenceBindings, setFactEvidenceBindings] = useState<Record<string, FactEvidenceSelection>>({})
@@ -1147,13 +1240,24 @@ function EditView({ dataset, candidates, onBack, onChanged, onOpenHistory, perfo
     setManualMessage('已创建手工候选，批准后可发布。')
     onChanged()
   })
-  const getEdit = (id: string, candidate: EvaluationV2Candidate) => edits[id] || {
-    question: candidateQuery(candidate),
-    reference: String((candidate.payload_json as Record<string, Array<Record<string, unknown>>> | null)?.proposed_facts?.[0]?.reference_answer || ''),
-    facts: ((candidate.payload_json as Record<string, Array<Record<string, unknown>>> | null)?.proposed_facts?.[0]?.required_facts as string[] | undefined || []).join(', '),
-    snapshotId: String((candidate.payload_json as Record<string, Record<string, string>> | null)?.metadata?.snapshot_id || ''),
+  const getEdit = (id: string, candidate: EvaluationV2Candidate): CandidateReviewEdit => {
+    if (edits[id]) return edits[id]
+    const payload = (candidate.payload_json || {}) as Record<string, unknown>
+    const proposedFacts = Array.isArray(payload.proposed_facts) ? payload.proposed_facts : []
+    const proposedExpected = (proposedFacts[0] || {}) as Record<string, unknown>
+    const metadata = (payload.metadata || {}) as Record<string, unknown>
+    return {
+      question: candidateQuery(candidate),
+      reference: String(proposedExpected.reference_answer || ''),
+      facts: (Array.isArray(proposedExpected.required_facts) ? proposedExpected.required_facts : []).join(', '),
+      snapshotId: String(metadata.snapshot_id || ''),
+      goldSql: String(proposedExpected.gold_sql || ''),
+      expectedTables: (Array.isArray(proposedExpected.expected_tables) ? proposedExpected.expected_tables : []).join('\n'),
+      shouldReject: proposedExpected.should_reject === true,
+      expectedStatus: (Array.isArray(proposedExpected.expected_status) ? proposedExpected.expected_status : []).join(', '),
+    }
   }
-  const setEdit = (id: string, patch: Partial<{ question: string; reference: string; facts: string; snapshotId: string }>) =>
+  const setEdit = (id: string, patch: Partial<CandidateReviewEdit>) =>
     setEdits(current => ({ ...current, [id]: { ...getEdit(id, candidates.find(c => c.candidate_id === id)!), ...patch } }))
   const setCandidateFacts = (id: string, value: string) => {
     setEdit(id, { facts: value })
@@ -1165,6 +1269,8 @@ function EditView({ dataset, candidates, onBack, onChanged, onOpenHistory, perfo
     const payload = candidate.payload_json as Record<string, unknown>
     const metadata = (payload.metadata || {}) as Record<string, unknown>
     const isRagasGenerated = metadata.generation_method === 'ragas_mixed'
+    const isSql = dataset.domain === 'sql'
+    const expectedStatus = splitSqlExpectedTables(edit.expectedStatus)
     // 与展示同源：优先用户经选择器追加的锚点，否则用生成/导入自动带出的证据
     const payloadEvidence = (payload.proposed_evidence as Array<Record<string, unknown>> | undefined) || []
     const evidence = (JSON.parse(sessionStorage.getItem(`evidence:${candidate.candidate_id}`) || 'null') || payloadEvidence) as Array<Record<string, unknown>>
@@ -1174,11 +1280,15 @@ function EditView({ dataset, candidates, onBack, onChanged, onOpenHistory, perfo
       rationale: isRagasGenerated
         ? String(reviewRationales[candidate.candidate_id] || '').trim()
         : '编辑器确认：补齐真值与证据后批准',
-      expected: {
-        behavior: 'answer',
-        reference_answer: edit.reference,
-        required_facts: facts,
-      },
+      expected: isSql
+        ? edit.shouldReject
+          ? { should_reject: true, ...(expectedStatus.length ? { expected_status: expectedStatus } : {}) }
+          : { gold_sql: edit.goldSql.trim(), expected_tables: splitSqlExpectedTables(edit.expectedTables) }
+        : {
+          behavior: 'answer',
+          reference_answer: edit.reference,
+          required_facts: facts,
+        },
       ...(isRagasGenerated ? {
         quality_checks: Object.fromEntries(
           RAGAS_REVIEW_CHECKS.map(check => [check.key, qualityChecks[candidate.candidate_id]?.[check.key] === true]),
@@ -1203,11 +1313,10 @@ function EditView({ dataset, candidates, onBack, onChanged, onOpenHistory, perfo
     const payload = candidate.payload_json as Record<string, unknown>
     const metadata = (payload.metadata || {}) as Record<string, unknown>
     const isRagasGenerated = metadata.generation_method === 'ragas_mixed'
-    const rationale = isRagasGenerated
-      ? String(reviewRationales[candidate.candidate_id] || '').trim()
-      : '编辑器中丢弃'
-    if (isRagasGenerated && rationale.length < 20) {
-      throw new Error('Ragas 候选拒绝理由至少填写 20 个字符')
+    const rationale = String(reviewRationales[candidate.candidate_id] || '').trim()
+    const minimumRationaleLength = isRagasGenerated ? 20 : 10
+    if (rationale.length < minimumRationaleLength) {
+      throw new Error(isRagasGenerated ? 'Ragas 候选拒绝理由至少填写 20 个字符' : '拒绝理由至少填写 10 个字符')
     }
     const payloadEvidence = (payload.proposed_evidence as Array<Record<string, unknown>> | undefined) || []
     const evidence = (JSON.parse(sessionStorage.getItem(`evidence:${candidate.candidate_id}`) || 'null') || payloadEvidence) as Array<Record<string, unknown>>
@@ -1246,7 +1355,12 @@ function EditView({ dataset, candidates, onBack, onChanged, onOpenHistory, perfo
         </div>
       </div>
     </Card>}
-    <Card title="待确认候选" subtitle="与导入模板同 schema：问题 / 参考答案 / 必需事实 / 证据引用；批准后到「版本历史」发布新版本。">
+    <Card
+      title="待确认候选"
+      subtitle={dataset.domain === 'sql'
+        ? '核对问题、标准 SQL、期望数据表和拒绝条件；批准后到「版本历史」发布新版本。'
+        : '与导入模板同 schema：问题 / 参考答案 / 必需事实 / 证据引用；批准后到「版本历史」发布新版本。'}
+    >
       <label className="mb-3 flex items-center gap-2 text-xs text-text-secondary">候选来源
         <select aria-label="按候选来源筛选" value={sourceFilter} onChange={event => { setSourceFilter(event.target.value as 'all' | 'feedback' | 'trace'); setCandidatePage(0) }} className={ctl}>
           <option value="all">全部来源</option><option value="feedback">反馈</option><option value="trace">Trace 回流</option>
@@ -1256,7 +1370,11 @@ function EditView({ dataset, candidates, onBack, onChanged, onOpenHistory, perfo
         : <div className="space-y-3">
           {visibleCandidates.map(candidate => {
             const edit = getEdit(candidate.candidate_id, candidate)
-            const complete = edit.reference.trim() !== ''
+            const isSql = dataset.domain === 'sql'
+            const sqlExpectedTables = splitSqlExpectedTables(edit.expectedTables)
+            const complete = isSql
+              ? edit.shouldReject || Boolean(edit.goldSql.trim() && sqlExpectedTables.length)
+              : edit.reference.trim() !== ''
             // 证据 = 生成/导入自动带出的锚点 + 用户经证据选择器追加的锚点（sessionStorage 暂存）
             const baseEvidence = (candidate.payload_json as Record<string, Array<Record<string, unknown>>> | null)?.proposed_evidence || []
             const sessionEvidence = JSON.parse(sessionStorage.getItem(`evidence:${candidate.candidate_id}`) || 'null') as Array<Record<string, unknown>> | null
@@ -1273,6 +1391,7 @@ function EditView({ dataset, candidates, onBack, onChanged, onOpenHistory, perfo
             const requiredFacts = splitRequiredFacts(edit.facts)
             const factEvidenceSelection = factEvidenceBindings[candidate.candidate_id] || {}
             const uniqueEvidenceCount = new Set(evidenceList.map(item => String(item.quote || '').trim()).filter(Boolean)).size
+            const evidenceRequired = dataset.domain === 'rag'
             const qualityChecksComplete = RAGAS_REVIEW_CHECKS.every(check => reviewChecks[check.key] === true)
             const qualityReady = !isRagasGenerated || (
               qualityChecksComplete && reviewRationale.trim().length >= 20 && Boolean(edit.facts.trim()) &&
@@ -1288,17 +1407,36 @@ function EditView({ dataset, candidates, onBack, onChanged, onOpenHistory, perfo
               </div>}
               <div className="grid gap-2 sm:grid-cols-2">
                 <input aria-label="问题" placeholder="问题" value={edit.question} onChange={e => setEdit(candidate.candidate_id, { question: e.target.value })} className={ctl} />
-                <input aria-label="参考答案" placeholder="参考答案 reference_answer" value={edit.reference} onChange={e => setEdit(candidate.candidate_id, { reference: e.target.value })} className={ctl} />
-                <input aria-label="必需事实" placeholder="必需事实（逗号分隔）" value={edit.facts} onChange={e => setCandidateFacts(candidate.candidate_id, e.target.value)} className={ctl} />
+                {isSql ? <>
+                  <label className="space-y-1 text-xs text-text-secondary sm:col-span-2">
+                    <span>标准 SQL（gold_sql）</span>
+                    <textarea aria-label="标准 SQL（gold_sql）" placeholder="填写经人工核对的标准 SQL；系统只做安全校验，不执行 SQL" value={edit.goldSql} disabled={edit.shouldReject} onChange={e => setEdit(candidate.candidate_id, { goldSql: e.target.value })} rows={3} className={`${ctl} w-full font-mono`} />
+                  </label>
+                  <label className="space-y-1 text-xs text-text-secondary sm:col-span-2">
+                    <span>期望数据表（expected_tables）</span>
+                    <textarea aria-label="期望数据表（expected_tables）" placeholder="每行或逗号分隔一个真实表名" value={edit.expectedTables} disabled={edit.shouldReject} onChange={e => setEdit(candidate.candidate_id, { expectedTables: e.target.value })} rows={2} className={`${ctl} w-full font-mono`} />
+                  </label>
+                  <label className="flex items-start gap-2 text-xs text-text-secondary sm:col-span-2">
+                    <input aria-label="此题应拒绝生成 SQL" type="checkbox" checked={edit.shouldReject} onChange={e => setEdit(candidate.candidate_id, { shouldReject: e.target.checked })} />
+                    <span>此题应拒绝生成 SQL（不提交 gold_sql 和期望表）</span>
+                  </label>
+                  {edit.shouldReject && <label className="space-y-1 text-xs text-text-secondary sm:col-span-2">
+                    <span>允许的拒绝状态（可选）</span>
+                    <input aria-label="允许的拒绝状态" placeholder="每行或逗号分隔，如 permission_denied" value={edit.expectedStatus} onChange={e => setEdit(candidate.candidate_id, { expectedStatus: e.target.value })} className={`${ctl} w-full`} />
+                  </label>}
+                </> : <>
+                  <input aria-label="参考答案" placeholder="参考答案 reference_answer" value={edit.reference} onChange={e => setEdit(candidate.candidate_id, { reference: e.target.value })} className={ctl} />
+                  <input aria-label="必需事实" placeholder="必需事实（逗号分隔）" value={edit.facts} onChange={e => setCandidateFacts(candidate.candidate_id, e.target.value)} className={ctl} />
+                </>}
                 <div className="flex items-center gap-2">
-                  <Badge text={complete ? '✓ 可批准' : '⚠ 缺参考答案'} tone={complete ? 'good' : 'warn'} />
+                  <Badge text={complete ? (isSql ? '✓ SQL Golden 可批准' : '✓ 可批准') : (isSql ? '⚠ 缺标准 SQL 或期望表' : '⚠ 缺参考答案')} tone={complete ? 'good' : 'warn'} />
                   <Badge text={isTraceCandidate(candidate) ? 'Trace 回流' : candidate.source_kind || '未知来源'} tone={isTraceCandidate(candidate) || candidate.source_kind === 'feedback' ? 'accent' : 'gray'} />
-                  {!edit.facts.trim() && <Badge text="必需事实待补充" tone="warn" />}
-                  <Badge text={evidenceList.length ? `证据 ${evidenceList.length} 条` : '⚠ 无证据'} tone={evidenceList.length ? 'blue' : 'warn'} />
+                  {!isSql && !edit.facts.trim() && <Badge text="必需事实待补充" tone="warn" />}
+                  {evidenceRequired && <Badge text={evidenceList.length ? `证据 ${evidenceList.length} 条` : '⚠ 无证据'} tone={evidenceList.length ? 'blue' : 'warn'} />}
                   <span className="font-mono text-[11px] text-text-muted">{candidate.candidate_id.slice(0, 8)}</span>
                 </div>
               </div>
-              <div className="mt-2 rounded-md bg-bg-elevated p-2.5">
+              {evidenceRequired && <div className="mt-2 rounded-md bg-bg-elevated p-2.5">
                 <p className="text-[11px] font-medium text-text-muted">自动带出的证据引用</p>
                 {evidenceList.length === 0
                   ? <p className="mt-1 text-xs text-amber-600">无证据引用：生成的候选应自动带出证据；若持续为空，可用下方证据选择器检索快照切片补齐。</p>
@@ -1308,7 +1446,7 @@ function EditView({ dataset, candidates, onBack, onChanged, onOpenHistory, perfo
                       <span className="ml-1.5">{String(item.quote || '').slice(0, 90)}{String(item.quote || '').length > 90 ? '…' : ''}</span>
                     </li>)}
                   </ul>}
-              </div>
+              </div>}
               {isRagasGenerated && <section aria-label="必需事实证据关联" className="mt-2 rounded-md border border-border-subtle p-2.5">
                 <p className="text-xs font-medium text-text-primary">按事实关联原文证据</p>
                 <p className="mt-1 text-[11px] text-text-muted">每条必需事实都要选择能支持它的原文；提交时由服务端核对锚点。多跳题至少要有两条不同事实和两条不同锚点。</p>
@@ -1367,41 +1505,48 @@ function EditView({ dataset, candidates, onBack, onChanged, onOpenHistory, perfo
                     <span>{check.label}</span>
                   </label>)}
                 </div>
-                <textarea
-                  aria-label="人工审核理由（Ragas候选）"
-                  rows={2}
-                  maxLength={2000}
-                  value={reviewRationale}
-                  onChange={event => setReviewRationales(current => ({ ...current, [candidate.candidate_id]: event.target.value }))}
-                  placeholder="批准时说明可判分依据；拒绝时说明题型、重复或证据问题（至少 20 字）"
-                  className={`${ctl} mt-2 w-full`}
-                />
                 <p className="mt-1 text-[11px] text-text-muted">
                   批准时每条必需事实都要关联原文；多跳题至少拆成两条不同事实并覆盖不同锚点。批准或拒绝理由、当次引用都会写入核验记录。
                 </p>
               </section>}
-              <div className="mt-2">
+              <label className="mt-2 block space-y-1 text-xs text-text-secondary">
+                <span>人工审核理由（拒绝必填）</span>
+                <textarea
+                  aria-label="候选审核理由"
+                  rows={2}
+                  maxLength={2000}
+                  value={reviewRationale}
+                  onChange={event => setReviewRationales(current => ({ ...current, [candidate.candidate_id]: event.target.value }))}
+                  placeholder={isRagasGenerated
+                    ? '说明核验结论；拒绝时至少 20 字，写明题型、重复或证据问题'
+                    : '拒绝时至少 10 字，写明具体问题，理由会保存在审核记录中'}
+                  className={`${ctl} w-full`}
+                />
+              </label>
+              {evidenceRequired && <div className="mt-2">
                 <EvidenceSearchPicker defaultSnapshotId={edit.snapshotId} question={edit.question} onInsert={(claim: { kb_id: string; doc_id: string; doc_version: string; quote: string }) => {
                   const payloadEvidence2 = (candidate.payload_json as Record<string, Array<Record<string, unknown>>> | null)?.proposed_evidence || []
                   const current = JSON.parse(sessionStorage.getItem(`evidence:${candidate.candidate_id}`) || JSON.stringify(payloadEvidence2)) as Array<Record<string, unknown>>
                   sessionStorage.setItem(`evidence:${candidate.candidate_id}`, JSON.stringify([...current, claim]))
                   setEdit(candidate.candidate_id, {})
                 }} />
-              </div>
+              </div>}
               <div className="mt-2 flex justify-end gap-2">
                 <button
                   type="button"
                   className={ctlGhost}
-                  disabled={busy || (isRagasGenerated && reviewRationale.trim().length < 20)}
+                  disabled={busy || reviewRationale.trim().length < (isRagasGenerated ? 20 : 10)}
                   onClick={() => discard(candidate)}
-                >{isRagasGenerated ? '拒绝候选' : '丢弃'}</button>
-                <button type="button" className={ctlPrimary} disabled={busy || !complete || evidenceList.length === 0 || !qualityReady} onClick={() => approve(candidate)}>批准进草稿</button>
+                >拒绝候选</button>
+                <button type="button" className={ctlPrimary} disabled={busy || !complete || (evidenceRequired && evidenceList.length === 0) || !qualityReady} onClick={() => approve(candidate)}>批准进草稿</button>
               </div>
             </div>
           })}
         </div>}
       <Pagination page={candidatePage} pageSize={CANDIDATE_PAGE_SIZE} total={mine.length} onPageChange={setCandidatePage} />
-      <p className="mt-2 text-xs text-text-muted">批准 = 完成八道服务端校验（证据锚点逐字核验、四眼原则等）并生成不可变用例修订；随后在「版本历史」中发布新版本。</p>
+      <p className="mt-2 text-xs text-text-muted">{dataset.domain === 'sql'
+        ? '批准时服务端只做 SQL Golden 的离线安全校验，不连接业务库、不执行查询；结果生成不可变用例修订。'
+        : '批准 = 完成八道服务端校验（证据锚点逐字核验、四眼原则等）并生成不可变用例修订；随后在「版本历史」中发布新版本。'}</p>
     </Card>
     <CandidateReviewHistory candidates={reviewedCandidates} loadError={reviewedCandidatesError} />
     <VersionCaseEditor dataset={dataset} perform={perform} busy={busy} onChanged={onChanged} onOpenHistory={onOpenHistory} />
@@ -1534,6 +1679,7 @@ function VersionCaseEditor({ dataset, perform, busy, onChanged, onOpenHistory }:
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
+  const isSql = dataset.domain === 'sql'
   const isRag = dataset.domain === 'rag'
   const publishedVersions = versions.filter(item => item.status === 'published')
 
@@ -1551,10 +1697,10 @@ function VersionCaseEditor({ dataset, perform, busy, onChanged, onOpenHistory }:
     setLoading(true); setError(''); setMessage('')
     evaluationService.exportV2DatasetVersion(dataset.dataset_id, targetId)
       .then(blob => blob.text())
-      .then(text => setRows(parseExportRows(text)))
+      .then(text => setRows(parseExportRows(text, dataset.domain === 'sql')))
       .catch((e: unknown) => setError(e instanceof Error ? e.message : '读取版本用例失败'))
       .finally(() => setLoading(false))
-  }, [dataset.dataset_id])
+  }, [dataset.dataset_id, dataset.domain])
   useEffect(() => { if (versionId) loadVersion(versionId) }, [versionId, loadVersion])
 
   const patchRow = (index: number, patch: Partial<VersionRow>) =>
@@ -1563,6 +1709,8 @@ function VersionCaseEditor({ dataset, perform, busy, onChanged, onOpenHistory }:
   const dirtyRow = (row: VersionRow): Omit<VersionRow, 'orig' | 'deleted'> => ({
     case_id: row.case_id, revision: row.revision, question: row.question, reference: row.reference,
     facts: row.facts, behavior: row.behavior, reason: row.reason, evidence: row.evidence,
+    goldSql: row.goldSql, expectedTables: row.expectedTables,
+    shouldReject: row.shouldReject, expectedStatus: row.expectedStatus,
   })
   const changedRows = rows.filter(row => !row.deleted && row.case_id && rowSnapshot(dirtyRow(row)) !== row.orig)
   const deletedCount = rows.filter(row => row.deleted).length
@@ -1572,6 +1720,9 @@ function VersionCaseEditor({ dataset, perform, busy, onChanged, onOpenHistory }:
     const version = draftVersion.trim()
     if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('新版本号必须是三段式（如 1.3.0）')
     if (addedRows.some(row => !row.question.trim())) throw new Error('新增用例的问题不能为空')
+    if (isSql && rows.some(row => !row.deleted && (
+      !row.question.trim() || (!row.shouldReject && (!row.goldSql.trim() || !splitSqlExpectedTables(row.expectedTables).length))
+    ))) throw new Error('SQL 用例必须填写问题；正向样本还要填写标准 SQL 和期望表')
     const items: Array<{ case_id: string; revision: number }> = []
     for (const row of rows) {
       if (row.deleted) continue
@@ -1589,7 +1740,7 @@ function VersionCaseEditor({ dataset, perform, busy, onChanged, onOpenHistory }:
           expected_revision: candidate.revision,
           verdict: 'approved',
           rationale: '版本编辑器派生修订',
-          expected: buildExpected(current),
+          expected: buildExpected(current, isSql),
           evidence: buildEvidence(current, isRag),
         })
         items.push({ case_id: String(reviewed.promoted_case_id || row.case_id), revision: Number(reviewed.promoted_case_revision || row.revision) })
@@ -1598,7 +1749,7 @@ function VersionCaseEditor({ dataset, perform, busy, onChanged, onOpenHistory }:
           source_kind: 'manual',
           payload: {
             input: { query: current.question.trim() },
-            proposed_facts: [buildExpected(current) as { behavior: string; reference_answer: string; required_facts: string[] }],
+            proposed_facts: [buildExpected(current, isSql)],
             proposed_evidence: isRag ? buildEvidence(current, true) : [],
             metadata: { dataset_key: dataset.dataset_key, dataset_name: dataset.name, tags: ['manual'] },
           },
@@ -1608,7 +1759,7 @@ function VersionCaseEditor({ dataset, perform, busy, onChanged, onOpenHistory }:
           expected_revision: candidate.revision,
           verdict: 'approved',
           rationale: '版本编辑器新增用例',
-          expected: buildExpected(current),
+          expected: buildExpected(current, isSql),
           evidence: buildEvidence(current, isRag),
         })
         items.push({ case_id: String(reviewed.promoted_case_id), revision: Number(reviewed.promoted_case_revision) })
@@ -1625,7 +1776,9 @@ function VersionCaseEditor({ dataset, perform, busy, onChanged, onOpenHistory }:
 
   return <Card
     title="编辑版本用例"
-    subtitle={`已发布版本不可修改：保存时未改动的行原样带入，改动/新增的行走候选审核生成新修订，删除的行不带入新版本${isRag ? '' : '（非 RAG 数据集无证据锚点）'}。`}
+    subtitle={isSql
+      ? '已发布版本不可修改：改动或新增的 SQL 用例要填写标准 SQL 和期望表，经服务端离线安全校验后生成新修订；不会执行查询。'
+      : `已发布版本不可修改：保存时未改动的行原样带入，改动/新增的行走候选审核生成新修订，删除的行不带入新版本${isRag ? '' : '（非 RAG 数据集无证据锚点）'}。`}
     actions={<button type="button" className={ctl} onClick={onOpenHistory}>版本历史</button>}
   >
     {publishedVersions.length === 0
@@ -1639,31 +1792,54 @@ function VersionCaseEditor({ dataset, perform, busy, onChanged, onOpenHistory }:
             <input aria-label="新版本号" value={draftVersion} onChange={e => setDraftVersion(e.target.value)} className={`${ctl} w-24`} placeholder="1.3.0" />
           </label>
           <span className="flex-1" />
-          <button type="button" className={ctl} disabled={busy || loading} onClick={() => setRows(current => [...current, { case_id: '', revision: 0, question: '', reference: '', facts: '', behavior: 'answer', evidence: [], orig: '', deleted: false }])}><Plus size={13} className="mr-1 inline" aria-hidden="true" />添加用例</button>
+          <button type="button" className={ctl} disabled={busy || loading} onClick={() => setRows(current => [...current, { case_id: '', revision: 0, question: '', reference: '', facts: '', behavior: 'answer', evidence: [], goldSql: '', expectedTables: '', shouldReject: false, expectedStatus: '', orig: '', deleted: false }])}><Plus size={13} className="mr-1 inline" aria-hidden="true" />添加用例</button>
           <button type="button" className={ctlPrimary} disabled={busy || loading || rows.length === 0} onClick={() => void save()}>保存（派生新版本）</button>
         </div>
         {message && <p role="status" className="mb-2 rounded-md bg-emerald-50 p-2.5 text-xs text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">{message}</p>}
         {error && <p role="alert" className="mb-2 rounded-md border border-red-200 p-2.5 text-xs text-red-700">{error}</p>}
-        {loading ? <Empty text="正在读取版本用例…" /> : rows.length === 0 ? <Empty text="该版本没有用例。" /> : <TableWrap minWidth={980}>
+        {loading ? <Empty text="正在读取版本用例…" /> : rows.length === 0 ? <Empty text="该版本没有用例。" /> : <TableWrap minWidth={isSql ? 1160 : 980}>
           <thead className="bg-bg-elevated"><tr>
-            <Th>用例</Th><Th>问题</Th><Th>参考答案</Th><Th>必需事实（逗号分隔）</Th><Th>证据（doc · 版本）</Th><Th>校验</Th><Th end>操作</Th>
+            <Th>用例</Th><Th>问题</Th>{isSql
+              ? <><Th>标准 SQL（gold_sql）</Th><Th>期望表（expected_tables）</Th><Th>拒绝条件</Th></>
+              : <><Th>参考答案</Th><Th>必需事实（逗号分隔）</Th><Th>证据（doc · 版本）</Th></>}
+            <Th>校验</Th><Th end>操作</Th>
           </tr></thead>
           <tbody className="divide-y divide-border-subtle">
-            {rows.map((row, index) => {
+          {rows.map((row, index) => {
               const changed = Boolean(row.case_id) && !row.deleted && rowSnapshot(dirtyRow(row)) !== row.orig
+              const sqlMissing = isSql ? [
+                !row.question.trim() ? '问题' : '',
+                !row.shouldReject && !row.goldSql.trim() ? '标准 SQL' : '',
+                !row.shouldReject && !splitSqlExpectedTables(row.expectedTables).length ? '期望表' : '',
+              ].filter(Boolean) : []
               return <tr key={`${row.case_id || 'new'}-${index}`} className={row.deleted ? 'opacity-40' : changed ? 'bg-amber-50/50 dark:bg-amber-950/20' : ''}>
                 <Td className="whitespace-nowrap"><span className="font-mono text-[11px] text-text-muted">{row.case_id ? `${row.case_id.slice(0, 8)} · r${row.revision}` : '（新增）'}</span></Td>
                 <Td><input aria-label="问题" value={row.question} onChange={e => patchRow(index, { question: e.target.value })} className={`${ctl} min-w-[200px]`} disabled={row.deleted} /></Td>
-                <Td><input aria-label="参考答案" value={row.reference} onChange={e => patchRow(index, { reference: e.target.value })} className={`${ctl} min-w-[180px]`} disabled={row.deleted} /></Td>
-                <Td><input aria-label="必需事实" value={row.facts} onChange={e => patchRow(index, { facts: e.target.value })} className={`${ctl} min-w-[140px]`} disabled={row.deleted} /></Td>
-                <Td>{isRag
-                  ? <span className="block max-w-[220px] truncate font-mono text-[11px] text-text-muted" title={row.evidence.map(item => `${item.doc_id || ''} · ${item.doc_version || ''}`).join('；')}>
-                    {row.evidence.length ? row.evidence.map(item => `${item.doc_id || ''} · ${item.doc_version || ''}`).join('；') : '（无证据）'}
-                  </span>
-                  : <span className="text-[11px] text-text-muted">—</span>}</Td>
+                {isSql ? <>
+                  <Td><textarea aria-label="标准 SQL（gold_sql）" value={row.goldSql} onChange={e => patchRow(index, { goldSql: e.target.value })} rows={2} className={`${ctl} min-w-[280px] font-mono`} disabled={row.deleted || row.shouldReject} /></Td>
+                  <Td><textarea aria-label="期望数据表（expected_tables）" value={row.expectedTables} onChange={e => patchRow(index, { expectedTables: e.target.value })} rows={2} className={`${ctl} min-w-[180px] font-mono`} placeholder="每行或逗号分隔一个表名" disabled={row.deleted || row.shouldReject} /></Td>
+                  <Td>
+                    <label className="flex items-center gap-1.5 text-xs text-text-secondary">
+                      <input aria-label="此题应拒绝生成 SQL" type="checkbox" checked={row.shouldReject} onChange={e => patchRow(index, { shouldReject: e.target.checked })} disabled={row.deleted} />拒绝生成
+                    </label>
+                    {row.shouldReject && <input aria-label="允许的拒绝状态（expected_status）" value={row.expectedStatus} onChange={e => patchRow(index, { expectedStatus: e.target.value })} className={`${ctl} mt-1 min-w-[160px]`} placeholder="可选状态" disabled={row.deleted} />}
+                  </Td>
+                </> : <>
+                  <Td><input aria-label="参考答案" value={row.reference} onChange={e => patchRow(index, { reference: e.target.value })} className={`${ctl} min-w-[180px]`} disabled={row.deleted} /></Td>
+                  <Td><input aria-label="必需事实" value={row.facts} onChange={e => patchRow(index, { facts: e.target.value })} className={`${ctl} min-w-[140px]`} disabled={row.deleted} /></Td>
+                  <Td>{isRag
+                    ? <span className="block max-w-[220px] truncate font-mono text-[11px] text-text-muted" title={row.evidence.map(item => `${item.doc_id || ''} · ${item.doc_version || ''}`).join('；')}>
+                      {row.evidence.length ? row.evidence.map(item => `${item.doc_id || ''} · ${item.doc_version || ''}`).join('；') : '（无证据）'}
+                    </span>
+                    : <span className="text-[11px] text-text-muted">—</span>}</Td>
+                </>}
                 <Td>{row.deleted
                   ? <Badge text="将删除" tone="gray" />
-                  : row.behavior === 'refuse'
+                  : isSql && sqlMissing.length > 0
+                    ? <Badge text={`${row.case_id ? '⚠ 缺' : '⚠ 待填'}${sqlMissing.join('/')}`} tone="warn" />
+                    : isSql
+                      ? changed ? <Badge text="已修改" tone="warn" /> : <Badge text="✓ 原样保留" tone="good" />
+                      : row.behavior === 'refuse'
                     ? <Badge text={`拒答样本${row.reason ? ` · ${row.reason}` : ''}`} tone="warn" />
                     : !row.question.trim() || !row.reference.trim()
                       ? <Badge text={row.case_id ? '⚠ 缺问题/答案' : '⚠ 待填写'} tone="warn" />
@@ -1678,7 +1854,7 @@ function VersionCaseEditor({ dataset, perform, busy, onChanged, onOpenHistory }:
           </tbody>
         </TableWrap>}
         <p className="mt-2 text-xs text-text-muted">
-          保存将创建版本 {draftVersion || '（未填写）'}：原样 {rows.length - changedRows.length - deletedCount - addedRows.length} 行 · 修改 {changedRows.length} 行 · 新增 {addedRows.length} 行 · 删除 {deletedCount} 行。修改与新增需通过服务端证据核验；证据已过期时会明确报错，不会静默通过。
+          保存将创建版本 {draftVersion || '（未填写）'}：原样 {rows.length - changedRows.length - deletedCount - addedRows.length} 行 · 修改 {changedRows.length} 行 · 新增 {addedRows.length} 行 · 删除 {deletedCount} 行。{isSql ? 'SQL 样本由服务端做只读安全校验，不执行查询。' : '修改与新增需通过服务端证据核验；证据已过期时会明确报错，不会静默通过。'}
         </p>
       </>}
   </Card>

@@ -43,7 +43,8 @@ export interface RunEvalResult {
   validity?: string;
 }
 
-export type EvaluationMode = 'offline' | 'semantic' | 'ragas' | 'self+ragas'
+export type EvaluationMode = 'offline' | 'semantic' | 'ragas' | 'self+ragas' | 'sql_readonly'
+export type EvaluationV2Mode = EvaluationMode | 'planner_live' | 'cs_full_path_readonly' | 'travel_live'
 
 export interface RunSummary {
   run_id: string;
@@ -109,6 +110,14 @@ export interface DatasetCaseSamples {
     expected_summary: string;
     tier: string;
   }>;
+}
+
+export interface ProjectDatasetSource {
+  dataset_id: string;
+  version: string;
+  content_hash: string;
+  filename: string;
+  content: string;
 }
 
 export interface DatasetCandidate {
@@ -274,6 +283,10 @@ export interface EvaluationV2EvidenceClaim {
   doc_id: string;
   doc_version: string;
   quote: string;
+  anchor_id?: string;
+  snapshot_id?: string;
+  source_file?: string;
+  source_content_hash?: string;
 }
 
 export interface EvaluationV2EvaluatorVersion {
@@ -288,7 +301,18 @@ export interface EvaluationV2EvaluatorVersion {
   published_by?: string;
 }
 
+export interface EvaluationTarget {
+  id: string;
+  type: 'capability' | 'workflow' | 'provider';
+  version: string;
+  assessment_kind: 'contract_check' | 'simulation' | 'runtime';
+}
+
 export interface EvaluationSuite {
+  evaluation_target?: EvaluationTarget | null;
+  dataset_version_id?: string;
+  dataset_name?: string;
+
   name: string;
   module: string;
   version: string;
@@ -311,6 +335,10 @@ export interface EvaluationSuite {
 }
 
 export interface EvaluationV2Run {
+  evaluation_target?: EvaluationTarget | null;
+  dataset_version_id?: string;
+  dataset_name?: string;
+  dataset_version?: string;
   run_id: string;
   suite_version_id: string;
   module?: string;
@@ -347,7 +375,9 @@ export interface DomainOverviewItem {
   source: string | null;
   run_id: string | null;
   total_cases: number;
+  completed_cases?: number;
   passed_cases: number;
+  gate_verdict?: string | null;
   status: string | null;
 }
 
@@ -412,16 +442,28 @@ export interface EvaluationV2RunCaseDetail {
   run_id: string;
   case_id: string;
   case_revision: number;
+  /** true 表示只返回 V2 已落库的结果索引，没有整场报告中的答案和证据。 */
+  partial?: boolean;
+  /** 运行锁定版本中的原题输入与标准依据；无法匹配锁版修订时为空。 */
+  case_snapshot?: {
+    module?: string;
+    input?: Record<string, unknown>;
+    expected?: Record<string, unknown>;
+    evidence?: unknown[];
+  } | null;
+  evaluation_mode?: string | null;
+  execution_semantics?: string | null;
   result: {
     status: string;
-    expected: Record<string, unknown>;
-    actual: Record<string, unknown>;
+    expected?: Record<string, unknown>;
+    actual?: Record<string, unknown>;
     metrics: Record<string, number | null>;
-    duration_ms: number;
+    duration_ms?: number | null;
     error_msg?: string | null;
     error_stage?: string | null;
   };
   trace_id?: string | null;
+  failure_stage?: string | null;
   latency_ms?: number | null;
   cost_amount?: string | number | null;
   cost_currency?: string | null;
@@ -595,6 +637,13 @@ export const evaluationService = {
     );
   },
 
+  getProjectDatasetSource(item: Pick<DatasetCatalogItem, 'dataset_id' | 'dataset_version' | 'content_hash'>): Promise<ProjectDatasetSource> {
+    const query = new URLSearchParams({ version: item.dataset_version, content_hash: item.content_hash });
+    return request<ProjectDatasetSource>(
+      `${BASE}/datasets/${encodeURIComponent(item.dataset_id)}/source?${query.toString()}`,
+    );
+  },
+
   listDatasetCandidates(status?: string): Promise<DatasetCandidate[]> {
     const query = status ? `?status=${encodeURIComponent(status)}` : "";
     return request<{ items: DatasetCandidate[] }>(`${BASE}/dataset-candidates${query}`).then(result => result.items);
@@ -622,12 +671,28 @@ export const evaluationService = {
     return request<{ items: EvaluationSuite[] }>(`${BASE}/suites`).then(result => result.items);
   },
 
-  listV2Datasets(limit: number = 100): Promise<EvaluationV2Dataset[]> {
-    return request<{ items: EvaluationV2Dataset[] }>(`${BASE}/v2/datasets?limit=${limit}`).then(result => result.items);
+  listV2Datasets(limit: number = 100, offset: number = 0): Promise<EvaluationV2Dataset[]> {
+    return request<{ items: EvaluationV2Dataset[] }>(`${BASE}/v2/datasets?limit=${limit}&offset=${offset}`).then(result => result.items);
   },
 
   createV2Dataset(payload: { dataset_key: string; name: string; domain: string; description: string }): Promise<EvaluationV2Dataset> {
     return request<EvaluationV2Dataset>(`${BASE}/v2/datasets`, { method: 'POST', body: payload });
+  },
+
+  deleteV2Dataset(datasetId: string): Promise<{ dataset_id: string; dataset_key: string; deleted: { suites: number; suite_versions: number; candidates: number; cases: number } }> {
+    return request<{ dataset_id: string; dataset_key: string; deleted: { suites: number; suite_versions: number; candidates: number; cases: number } }>(`${BASE}/v2/datasets/${encodeURIComponent(datasetId)}`, { method: 'DELETE' });
+  },
+
+  archiveV2Dataset(datasetId: string): Promise<{ dataset_id: string; dataset_key: string; mode: 'archived'; archived: { suites: number } }> {
+    return request<{ dataset_id: string; dataset_key: string; mode: 'archived'; archived: { suites: number } }>(`${BASE}/v2/datasets/${encodeURIComponent(datasetId)}/archive`, { method: 'POST' });
+  },
+
+  renameV2Dataset(datasetId: string, payload: { name: string; description?: string }): Promise<{ dataset_id: string; dataset_key: string; name: string }> {
+    return request<{ dataset_id: string; dataset_key: string; name: string }>(`${BASE}/v2/datasets/${encodeURIComponent(datasetId)}`, { method: 'PUT', body: payload });
+  },
+
+  syncProjectSuite(payload: { module: string; selection?: string | null; snapshot_id: string; daily_dataset_id: string; manual_dataset_id: string }): Promise<{ module: string; selection: string | null; total: number; auto_approved: number; to_manual: number; published_version: string | null; manual: Array<{ case: string; reason: string }> }> {
+    return request<{ module: string; selection: string | null; total: number; auto_approved: number; to_manual: number; published_version: string | null; manual: Array<{ case: string; reason: string }> }>(`${BASE}/v2/project-suites/sync`, { method: 'POST', body: payload });
   },
 
   listV2DatasetVersions(datasetId: string): Promise<EvaluationV2DatasetVersion[]> {
@@ -687,8 +752,9 @@ export const evaluationService = {
     return request(`${BASE}/v2/suite-versions/${encodeURIComponent(suiteVersionId)}/publish`, { method: 'POST' });
   },
 
-  listV2Runs(limit: number = 100, offset: number = 0): Promise<EvaluationV2Run[]> {
-    return request<EvaluationV2Run[]>(`${BASE}/v2/runs?limit=${limit}&offset=${offset}`);
+  listV2Runs(limit: number = 100, offset: number = 0, targetId?: string): Promise<EvaluationV2Run[]> {
+    const targetFilter = targetId ? "&evaluation_target_id=" + encodeURIComponent(targetId) : "";
+    return request<EvaluationV2Run[]>(`${BASE}/v2/runs?limit=${limit}&offset=${offset}${targetFilter}`);
   },
 
   getDomainOverview(): Promise<DomainOverviewResponse> {
@@ -726,15 +792,34 @@ export const evaluationService = {
     URL.revokeObjectURL(url);
   },
 
-  searchDatasetEvidence(payload: { snapshot_id: string; query: string; top_k?: number }): Promise<{
+  searchDatasetEvidence(payload: {
+    snapshot_id: string;
+    query: string;
+    top_k?: number;
+    source_doc_id?: string;
+    source_file?: string;
+    source_content_hash?: string;
+  }): Promise<{
     snapshot_id: string;
     kb_id: string;
-    items: Array<{ doc_id: string; chunk_id: string; chunk_index: number; title: string; snippet: string; content: string; doc_version?: string; score: number }>;
+    items: Array<{
+      doc_id: string;
+      chunk_id: string;
+      chunk_index: number;
+      title: string;
+      snippet: string;
+      content: string;
+      doc_version?: string;
+      source_file?: string;
+      source_content_hash?: string;
+      snapshot_id?: string;
+      score: number;
+    }>;
   }> {
     return request(`${BASE}/v2/datasets/evidence-search`, { method: 'POST', body: payload });
   },
 
-  createV2Run(payload: { suite_version_id: string; source?: string; evaluation_mode?: string; kb_id?: string; request_id: string; subject_user_id?: number; prompt_versions?: Record<string, number | string | null> }): Promise<{ run: EvaluationV2Run; task: Record<string, unknown>; reused: boolean }> {
+  createV2Run(payload: { suite_version_id: string; evaluation_target_id?: string; dataset_version_id?: string; source?: string; evaluation_mode?: EvaluationV2Mode; sql_target_id?: string; kb_id?: string; request_id: string; subject_user_id?: number; prompt_versions?: Record<string, number | string | null> }): Promise<{ run: EvaluationV2Run; task: Record<string, unknown>; reused: boolean }> {
     return request(`${BASE}/v2/runs`, { method: 'POST', body: payload });
   },
 
@@ -829,7 +914,7 @@ export const evaluationService = {
     return request(`${BASE}/v2/datasets/imports`, { method: 'POST', body });
   },
 
-  createV2Candidate(payload: { source_kind: 'manual'; payload: { input: { query: string }; observed_answer?: string; proposed_facts: Array<{ behavior: string; reference_answer: string; required_facts: string[] }>; proposed_evidence: Array<Record<string, unknown>>; metadata: Record<string, unknown>; source_ref?: Record<string, unknown> }; idempotency_key: string }): Promise<EvaluationV2Candidate> {
+  createV2Candidate(payload: { source_kind: 'manual'; payload: { input: { query: string }; observed_answer?: string; proposed_facts: Array<Record<string, unknown>>; proposed_evidence: Array<Record<string, unknown>>; metadata: Record<string, unknown>; source_ref?: Record<string, unknown> }; idempotency_key: string }): Promise<EvaluationV2Candidate> {
     return request(`${BASE}/v2/candidates`, { method: 'POST', body: payload });
   },
 

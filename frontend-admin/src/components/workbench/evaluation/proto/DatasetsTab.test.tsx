@@ -3,12 +3,20 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import DatasetsTab from './DatasetsTab'
 
+const auth = vi.hoisted(() => ({ role: 'super_admin' }))
+const navigation = vi.hoisted(() => ({
+  pathname: '/evaluations/center',
+  query: '',
+  router: { replace: vi.fn(), push: vi.fn() },
+}))
 const mocks = vi.hoisted(() => ({
   listV2Datasets: vi.fn(),
   listV2Candidates: vi.fn(),
   listV2CandidateReviews: vi.fn(),
   reviewV2Candidate: vi.fn(),
+  createV2CaseRevisionCandidate: vi.fn(),
   listV2DatasetVersions: vi.fn(),
+  exportV2DatasetVersion: vi.fn(),
   publishV2DatasetVersion: vi.fn(),
   listV2Evaluators: vi.fn(),
   createV2Suite: vi.fn(),
@@ -25,12 +33,27 @@ const mocks = vi.hoisted(() => ({
   getDatasetSamples: vi.fn(),
 }))
 
+vi.mock('next/navigation', () => ({
+  usePathname: () => navigation.pathname,
+  useRouter: () => navigation.router,
+  useSearchParams: () => new URLSearchParams(navigation.query),
+}))
+
+vi.mock('@/lib/auth', () => ({
+  atLeast: (minimum: string) => {
+    const rank: Record<string, number> = { viewer: 0, editor: 1, admin: 2, super_admin: 3 }
+    return (rank[auth.role] ?? -1) >= (rank[minimum] ?? 0)
+  },
+}))
+
 vi.mock('@/api/evaluation', () => ({ evaluationService: {
   listV2Datasets: mocks.listV2Datasets,
   listV2Candidates: mocks.listV2Candidates,
   listV2CandidateReviews: mocks.listV2CandidateReviews,
   reviewV2Candidate: mocks.reviewV2Candidate,
+  createV2CaseRevisionCandidate: mocks.createV2CaseRevisionCandidate,
   listV2DatasetVersions: mocks.listV2DatasetVersions,
+  exportV2DatasetVersion: mocks.exportV2DatasetVersion,
   publishV2DatasetVersion: mocks.publishV2DatasetVersion,
   listV2Evaluators: mocks.listV2Evaluators,
   createV2Suite: mocks.createV2Suite,
@@ -77,13 +100,18 @@ function mount() {
 }
 
 beforeEach(() => {
+  auth.role = 'super_admin'
+  navigation.pathname = '/evaluations/center'
+  navigation.query = ''
   mocks.listV2Datasets.mockResolvedValue([dataset])
   mocks.listFileDatasets.mockResolvedValue([])
   mocks.getDatasetSamples.mockResolvedValue({ dataset_id: 'rag', total: 0, samples: [] })
   mocks.listV2Candidates.mockImplementation(async (status: string) => status === 'in_review' ? v2Candidates : [])
   mocks.listV2CandidateReviews.mockResolvedValue([])
   mocks.reviewV2Candidate.mockResolvedValue({ review_status: 'approved' })
+  mocks.createV2CaseRevisionCandidate.mockResolvedValue({ candidate_id: 'revision-candidate-1', revision: 1 })
   mocks.listV2DatasetVersions.mockResolvedValue([])
+  mocks.exportV2DatasetVersion.mockResolvedValue(new Blob(['{"type":"dataset_manifest"}\n']))
   mocks.publishV2DatasetVersion.mockResolvedValue({ dataset_version_id: 'dataset-version-2', version: '1.1.0' })
   mocks.listV2Evaluators.mockResolvedValue([])
   mocks.createV2Suite.mockResolvedValue({ suite_version_id: 'suite-version-1', status: 'draft' })
@@ -104,6 +132,146 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.clearAllMocks()
+})
+
+it('刷新后恢复数据集搜索和页码，并沿用共享域筛选', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  const manyDatasets = Array.from({ length: 12 }, (_, index) => ({
+    ...dataset,
+    dataset_id: `dataset-${index + 1}`,
+    dataset_key: `support-faq-${index + 1}`,
+    name: `客服 FAQ ${index + 1}`,
+    domain: 'cs',
+  }))
+  mocks.listV2Datasets.mockResolvedValue(manyDatasets)
+  navigation.query = 'tab=datasets&domain=cs&dataset_q=FAQ&dataset_page=1'
+
+  const first = mount()
+  try {
+    await act(async () => {
+      first.root.render(<DatasetsTab domain="cs" onGoRuns={() => undefined} />)
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+
+    expect((first.container.querySelector('[aria-label="搜索数据集名称"]') as HTMLInputElement).value).toBe('FAQ')
+    expect(first.container.querySelector('[aria-label="按模块筛选"]')).toBeNull()
+    expect(first.container.textContent).toContain('第 2 / 2 页')
+    expect(first.container.textContent).toContain('客服 FAQ 11')
+
+    // 浏览器刷新会重建组件；地址栏中的状态仍能恢复同一页。
+    await act(async () => first.root.unmount())
+  } finally {
+    first.container.remove()
+  }
+
+  const refreshed = mount()
+  try {
+    await act(async () => {
+      refreshed.root.render(<DatasetsTab domain="cs" onGoRuns={() => undefined} />)
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    expect((refreshed.container.querySelector('[aria-label="搜索数据集名称"]') as HTMLInputElement).value).toBe('FAQ')
+    expect(refreshed.container.querySelector('[aria-label="按模块筛选"]')).toBeNull()
+    expect(refreshed.container.textContent).toContain('第 2 / 2 页')
+    expect(refreshed.container.textContent).toContain('客服 FAQ 11')
+
+    const previousPage = Array.from(refreshed.container.querySelectorAll('button')).find(button => button.textContent?.trim() === '上一页' && !button.disabled)
+    expect(previousPage).toBeDefined()
+    await act(async () => {
+      previousPage?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    const updatedUrl = String(navigation.router.replace.mock.calls.at(-1)?.[0] || '')
+    expect(updatedUrl).toContain('domain=cs')
+    expect(updatedUrl).toContain('dataset_q=FAQ')
+    expect(updatedUrl).not.toContain('dataset_domain=')
+    expect(updatedUrl).not.toContain('dataset_page=')
+
+    navigation.query = updatedUrl.split('?')[1] || ''
+    await act(async () => refreshed.root.render(<DatasetsTab domain="cs" onGoRuns={() => undefined} />))
+    expect(refreshed.container.textContent).toContain('第 1 / 2 页')
+    expect(refreshed.container.textContent).toContain('客服 FAQ 1')
+  } finally {
+    await act(async () => refreshed.root.unmount())
+    refreshed.container.remove()
+  }
+})
+
+it('共享编排域同时筛选仓库题集和管理端数据集', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  mocks.listV2Datasets.mockResolvedValue([
+    { ...dataset, dataset_id: 'planner-v2', dataset_key: 'planner-v2', name: 'Planner V2', domain: 'planner' },
+    { ...dataset, dataset_id: 'travel-v2', dataset_key: 'travel-v2', name: 'Travel V2', domain: 'travel' },
+  ])
+  mocks.listFileDatasets.mockResolvedValue([
+    { dataset_id: 'planner-suite', module: 'planner', kind: 'core', dataset_version: '2.0', owner: 'quality', review_status: 'approved', case_count: 20, content_hash: 'planner-hash', coverage: { tiers: {} }, kb_id: '', fixture_set: '', latest_run: null },
+    { dataset_id: 'travel-suite', module: 'travel', kind: 'core', dataset_version: '1.0', owner: 'quality', review_status: 'approved', case_count: 34, content_hash: 'travel-hash', coverage: { tiers: {} }, kb_id: '', fixture_set: '', latest_run: null },
+  ] as never)
+  const { container, root } = mount()
+  try {
+    await act(async () => {
+      root.render(<DatasetsTab domain="planner" onGoRuns={() => undefined} />)
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    expect(container.textContent).toContain('planner-suite')
+    expect(container.textContent).not.toContain('travel-suite')
+    expect(container.textContent).toContain('Planner V2')
+    expect(container.textContent).not.toContain('Travel V2')
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+  }
+})
+
+it('编辑者只看到可用的导入与 Trace 入口，不显示管理员审核和方案操作', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  auth.role = 'editor'
+  const { container, root } = mount()
+  try {
+    await act(async () => {
+      root.render(<DatasetsTab onGoRuns={() => undefined} onGoTraces={() => undefined} />)
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+
+    const labels = Array.from(container.querySelectorAll('button')).map(button => button.textContent?.trim() || '')
+    expect(labels).toContain('导入数据集')
+    expect(labels).toContain('失败 Trace 回流')
+    expect(labels).not.toContain('从知识库生成')
+    expect(labels).not.toContain('新建数据集')
+    expect(labels.some(label => label.includes('编辑'))).toBe(false)
+    expect(labels.some(label => label.includes('配置评测'))).toBe(false)
+    expect(container.textContent).toContain('反馈候选仅管理员可查看和审核。')
+    expect(mocks.listV2Candidates).not.toHaveBeenCalled()
+    expect(mocks.listFeedbackCandidates).not.toHaveBeenCalled()
+    expect(mocks.listKbAuthority).not.toHaveBeenCalled()
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+  }
+})
+
+it('只读角色看得到题集但没有写入入口', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  auth.role = 'viewer'
+  const { container, root } = mount()
+  try {
+    await act(async () => {
+      root.render(<DatasetsTab onGoRuns={() => undefined} onGoTraces={() => undefined} />)
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+
+    const labels = Array.from(container.querySelectorAll('button')).map(button => button.textContent?.trim() || '')
+    expect(container.textContent).toContain('客服 FAQ')
+    expect(labels).not.toContain('导入数据集')
+    expect(labels).not.toContain('失败 Trace 回流')
+    expect(labels).not.toContain('从知识库生成')
+    expect(labels).not.toContain('新建数据集')
+    expect(labels.some(label => label.includes('编辑'))).toBe(false)
+    expect(labels.some(label => label.includes('配置评测'))).toBe(false)
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+  }
 })
 
 it('只在反馈候选 API 成功后更新状态，并允许 approved 候选晋升', async () => {
@@ -159,6 +327,229 @@ it('数据集编辑视图可按 source_kind=feedback 筛选候选', async () => 
   }
 })
 
+it('SQL 候选审核保留并提交 gold_sql 与 expected_tables，不要求 RAG 证据', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  const sqlDataset = { ...dataset, dataset_key: 'qa-eval-20261208-01', name: 'SQL QA', domain: 'sql' }
+  const sqlCandidate = {
+    candidate_id: 'sql-candidate-1',
+    source_kind: 'import',
+    payload_json: {
+      input: { query: '统计 active 商品数量，不执行 SQL' },
+      proposed_facts: [{
+        gold_sql: "SELECT COUNT(*) AS active_product_count FROM product.products WHERE status = 'active'",
+        should_reject: false,
+        expected_tables: ['product.products'],
+      }],
+      proposed_evidence: [],
+      metadata: { dataset_key: 'qa-eval-20261208-01' },
+    },
+    review_status: 'in_review', revision: 1, created_by: 'importer', created_at: '',
+  }
+  mocks.listV2Datasets.mockResolvedValue([sqlDataset])
+  mocks.listV2Candidates.mockImplementation(async (status: string) => status === 'in_review' ? [sqlCandidate] : [])
+  const { container, root } = mount()
+  try {
+    await act(async () => { root.render(<DatasetsTab onGoRuns={() => undefined} />) })
+    const edit = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('编辑'))
+    expect(edit).toBeDefined()
+    await act(async () => { edit!.click() })
+    for (let index = 0; index < 4; index += 1) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    }
+
+    const goldSql = container.querySelector('[aria-label="标准 SQL（gold_sql）"]') as HTMLTextAreaElement
+    const tables = container.querySelector('[aria-label="期望数据表（expected_tables）"]') as HTMLTextAreaElement
+    expect(goldSql.value).toContain('product.products')
+    expect(tables.value).toBe('product.products')
+    expect(container.querySelector('[aria-label="参考答案"]')).toBeNull()
+    expect(container.textContent).not.toContain('⚠ 无证据')
+    const approve = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === '批准进草稿') as HTMLButtonElement
+    expect(approve.disabled).toBe(false)
+    await act(async () => { approve.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(mocks.reviewV2Candidate).toHaveBeenCalledWith('sql-candidate-1', expect.objectContaining({
+      verdict: 'approved',
+      expected: {
+        gold_sql: "SELECT COUNT(*) AS active_product_count FROM product.products WHERE status = 'active'",
+        expected_tables: ['product.products'],
+      },
+      evidence: [],
+    }))
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+  }
+})
+
+it('拒绝普通 SQL 候选必须填写具体理由并提交到审核记录', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  const sqlDataset = { ...dataset, dataset_key: 'qa-eval-20261208-01', name: 'SQL QA', domain: 'sql' }
+  const sqlCandidate = {
+    candidate_id: 'sql-rejected-candidate-1',
+    source_kind: 'manual',
+    payload_json: {
+      input: { query: 'QA：核对统计查询是否具备标准 SQL' },
+      proposed_facts: [{ gold_sql: 'SELECT 1', expected_tables: ['product.products'] }],
+      proposed_evidence: [],
+      metadata: { dataset_key: 'qa-eval-20261208-01' },
+    },
+    review_status: 'in_review', revision: 3, created_by: 'qa-admin', created_at: '',
+  }
+  mocks.listV2Datasets.mockResolvedValue([sqlDataset])
+  mocks.listV2Candidates.mockImplementation(async (status: string) => status === 'in_review' ? [sqlCandidate] : [])
+  const { container, root } = mount()
+  try {
+    await act(async () => { root.render(<DatasetsTab onGoRuns={() => undefined} />) })
+    const edit = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('编辑'))
+    expect(edit).toBeDefined()
+    await act(async () => { edit!.click() })
+    for (let index = 0; index < 4; index += 1) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    }
+
+    const reject = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === '拒绝候选') as HTMLButtonElement
+    const rationale = container.querySelector('[aria-label="候选审核理由"]') as HTMLTextAreaElement
+    expect(reject.disabled).toBe(true)
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+    await act(async () => {
+      setter?.call(rationale, '标准 SQL 与题目要求不一致，不能作为有效验收真值。')
+      rationale.dispatchEvent(new Event('input', { bubbles: true }))
+      rationale.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(reject.disabled).toBe(false)
+    await act(async () => { reject.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+
+    expect(mocks.reviewV2Candidate).toHaveBeenCalledWith('sql-rejected-candidate-1', expect.objectContaining({
+      expected_revision: 3,
+      verdict: 'rejected',
+      rationale: '标准 SQL 与题目要求不一致，不能作为有效验收真值。',
+    }))
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+  }
+})
+
+it('SQL 候选缺少 gold_sql 或期望表时不显示假真值也不能批准', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  const sqlDataset = { ...dataset, dataset_key: 'qa-eval-20261208-01', name: 'SQL QA', domain: 'sql' }
+  const incompleteCandidate = {
+    candidate_id: 'sql-candidate-incomplete', source_kind: 'import',
+    payload_json: {
+      input: { query: '统计 active 商品数量，不执行 SQL' },
+      proposed_facts: [{}], proposed_evidence: [],
+      metadata: { dataset_key: 'qa-eval-20261208-01' },
+    },
+    review_status: 'in_review', revision: 1, created_by: 'importer', created_at: '',
+  }
+  mocks.listV2Datasets.mockResolvedValue([sqlDataset])
+  mocks.listV2Candidates.mockImplementation(async (status: string) => status === 'in_review' ? [incompleteCandidate] : [])
+  const { container, root } = mount()
+  try {
+    await act(async () => { root.render(<DatasetsTab onGoRuns={() => undefined} />) })
+    const edit = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('编辑'))
+    expect(edit).toBeDefined()
+    await act(async () => { edit!.click() })
+    for (let index = 0; index < 4; index += 1) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    }
+
+    expect((container.querySelector('[aria-label="标准 SQL（gold_sql）"]') as HTMLTextAreaElement).value).toBe('')
+    expect((container.querySelector('[aria-label="期望数据表（expected_tables）"]') as HTMLTextAreaElement).value).toBe('')
+    expect(container.textContent).toContain('缺标准 SQL 或期望表')
+    expect((Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === '批准进草稿') as HTMLButtonElement).disabled).toBe(true)
+    expect(mocks.reviewV2Candidate).not.toHaveBeenCalled()
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+  }
+})
+
+it('SQL 已发布版本编辑器读取并保留 SQL 真值与拒绝条件', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  const sqlDataset = { ...dataset, dataset_key: 'qa-eval-sql-version', name: 'SQL 版本 QA', domain: 'sql' }
+  mocks.listV2Datasets.mockResolvedValue([sqlDataset])
+  mocks.listV2DatasetVersions.mockResolvedValue([{
+    dataset_version_id: 'sql-version-1', dataset_id: sqlDataset.dataset_id, version: '1.0.0', status: 'published',
+    content_hash: 'sql-content-hash', case_count: 2,
+  }])
+  mocks.exportV2DatasetVersion.mockResolvedValue(new Blob([
+    '{"type":"dataset_manifest","schema_version":"evaluation.dataset.v2"}\n',
+    JSON.stringify({
+      type: 'case', case_id: 'sql-case-1', revision: 1,
+      input: { query: '统计 active 商品数' },
+      expected: { gold_sql: 'SELECT COUNT(*) FROM product.products', expected_tables: ['product.products'] },
+      evidence: [], metadata: {},
+    }),
+    '\n',
+    JSON.stringify({
+      type: 'case', case_id: 'sql-case-2', revision: 3,
+      input: { query: '查询无权限访问的数据' },
+      expected: { should_reject: true, expected_status: ['permission_denied'] },
+      evidence: [], metadata: {},
+    }),
+    '\n',
+  ]))
+  mocks.createV2CaseRevisionCandidate.mockImplementation(async (caseId: string) => ({
+    candidate_id: `revision-${caseId}`, revision: 1,
+  }))
+  mocks.reviewV2Candidate.mockImplementation(async (candidateId: string) => ({
+    review_status: 'approved',
+    promoted_case_id: candidateId === 'revision-sql-case-1' ? 'sql-case-1' : 'sql-case-2',
+    promoted_case_revision: candidateId === 'revision-sql-case-1' ? 2 : 4,
+  }))
+
+  const { container, root } = mount()
+  try {
+    await act(async () => { root.render(<DatasetsTab onGoRuns={() => undefined} />) })
+    const edit = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('编辑'))
+    expect(edit).toBeDefined()
+    await act(async () => { edit!.click() })
+    for (let index = 0; index < 4; index += 1) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    }
+
+    const questions = Array.from(container.querySelectorAll('[aria-label="问题"]')) as HTMLInputElement[]
+    const goldSql = Array.from(container.querySelectorAll('[aria-label="标准 SQL（gold_sql）"]')) as HTMLTextAreaElement[]
+    const expectedTables = Array.from(container.querySelectorAll('[aria-label="期望数据表（expected_tables）"]')) as HTMLTextAreaElement[]
+    const reject = Array.from(container.querySelectorAll('[aria-label="此题应拒绝生成 SQL"]')) as HTMLInputElement[]
+    const expectedStatus = container.querySelector('[aria-label="允许的拒绝状态（expected_status）"]') as HTMLInputElement
+    expect(questions).toHaveLength(2)
+    expect(goldSql.map(input => input.value)).toEqual(['SELECT COUNT(*) FROM product.products', ''])
+    expect(expectedTables.map(input => input.value)).toEqual(['product.products', ''])
+    expect(reject.map(input => input.checked)).toEqual([false, true])
+    expect(expectedStatus.value).toBe('permission_denied')
+    expect(container.querySelector('[aria-label="参考答案"]')).toBeNull()
+    expect(container.textContent).toContain('✓ 原样保留')
+
+    const setValue = (element: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(element, value)
+      element.dispatchEvent(new Event('input', { bubbles: true }))
+      element.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    await act(async () => {
+      setValue(questions[0], '统计 active 商品数（已核对）')
+      setValue(questions[1], '查询无权限访问的数据（已核对）')
+    })
+    const save = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('保存（派生新版本）'))
+    expect(save).toBeDefined()
+    await act(async () => { save!.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+
+    expect(mocks.reviewV2Candidate).toHaveBeenCalledWith('revision-sql-case-1', expect.objectContaining({
+      expected: { gold_sql: 'SELECT COUNT(*) FROM product.products', expected_tables: ['product.products'] },
+    }))
+    expect(mocks.reviewV2Candidate).toHaveBeenCalledWith('revision-sql-case-2', expect.objectContaining({
+      expected: { should_reject: true, expected_status: ['permission_denied'] },
+    }))
+    expect(mocks.publishV2DatasetVersion).toHaveBeenCalledWith(sqlDataset.dataset_id, {
+      version: '1.1.0',
+      items: [{ case_id: 'sql-case-1', revision: 2 }, { case_id: 'sql-case-2', revision: 4 }],
+    })
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+  }
+})
+
 it('Ragas候选需完成质量清单、必需事实和人工理由后才能批准', async () => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
   mocks.listV2Datasets.mockResolvedValue([{ ...dataset, domain: 'rag' }])
@@ -206,7 +597,7 @@ it('Ragas候选需完成质量清单、必需事实和人工理由后才能批�
     }
     await act(async () => {
       setValue(facts, '规则甲要求核验资格，规则乙要求提交凭证')
-      const rationale = container.querySelector('[aria-label="人工审核理由（Ragas候选）"]') as HTMLTextAreaElement
+      const rationale = container.querySelector('[aria-label="候选审核理由"]') as HTMLTextAreaElement
       setValue(rationale, '已逐条核对两段原文，问题清楚且不重复，答案中的两项事实都能分别从证据推出。')
       for (const label of [
         '问题清晰、无歧义且与现有题不重复',
@@ -298,7 +689,7 @@ it('拒绝Ragas候选需说明具体理由并保留当次证据引用', async ()
 
     const reject = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === '拒绝候选') as HTMLButtonElement
     expect(reject.disabled).toBe(true)
-    const rationale = container.querySelector('[aria-label="人工审核理由（Ragas候选）"]') as HTMLTextAreaElement
+    const rationale = container.querySelector('[aria-label="候选审核理由"]') as HTMLTextAreaElement
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
     await act(async () => {
       setter?.call(rationale, '该问题可由单条来源直接回答，现有两段证据重复同一事实，不符合多跳题型。')
@@ -433,6 +824,56 @@ it('从数据集配置已发布版本，发布方案后将方案版本带入运�
     }))
     expect(mocks.publishV2Suite).toHaveBeenCalledWith('suite-version-1')
     expect(focusedSuiteVersion).toBe('suite-version-1')
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+  }
+})
+
+it('Planner 方案使用内置计划评分，不要求绑定通用答案评分器', async () => {
+  ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  const plannerDataset = {
+    ...dataset,
+    dataset_id: 'planner-dataset',
+    dataset_key: 'planner-core',
+    name: 'Planner 核心题集',
+    domain: 'planner',
+  }
+  mocks.listV2Datasets.mockResolvedValue([plannerDataset])
+  mocks.listV2DatasetVersions.mockResolvedValue([{
+    dataset_version_id: 'planner-version-2',
+    dataset_id: plannerDataset.dataset_id,
+    version: '2.0',
+    status: 'published',
+    content_hash: 'planner-content-hash',
+    case_count: 20,
+  }])
+  mocks.listV2Evaluators.mockResolvedValue([])
+  const { container, root } = mount()
+  try {
+    await act(async () => {
+      root.render(<DatasetsTab domain="planner" onGoRuns={() => undefined} />)
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    const configure = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('配置评测'))
+    expect(configure).toBeDefined()
+    await act(async () => { configure!.click() })
+    for (let index = 0; index < 3; index += 1) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    }
+    expect(container.textContent).toContain('Planner 内置计划契约评分器')
+    expect(container.querySelector('[aria-label="答案质量评分器"]')).toBeNull()
+
+    const publish = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('创建并发布方案'))
+    expect(publish).toBeDefined()
+    expect((publish as HTMLButtonElement).disabled).toBe(false)
+    await act(async () => { publish!.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(mocks.createV2Suite).toHaveBeenCalledWith(expect.objectContaining({
+      module: 'planner',
+      dataset_version_id: 'planner-version-2',
+      evaluator_versions: [],
+    }))
+    expect(mocks.publishV2Suite).toHaveBeenCalledWith('suite-version-1')
   } finally {
     await act(async () => root.unmount())
     container.remove()

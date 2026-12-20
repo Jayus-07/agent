@@ -16,7 +16,9 @@ import {
 } from '@/api/evaluation'
 import { atLeast } from '@/lib/auth'
 import EvaluationHumanReviewButton from '@/components/workbench/evaluation/EvaluationHumanReviewButton'
-import { Badge, Card, ctl, ctlGhost, Drawer, Empty, modeShort, Pagination, TableWrap, Td, Th, timeShort } from './evalUi'
+import EvaluationV2ComparisonCaseDetailButton from '@/components/workbench/evaluation/EvaluationV2ComparisonCaseDetailButton'
+import { Badge, Card, ctl, ctlGhost, ctlPrimary, Drawer, Empty, modeShort, Pagination, TabHeading, TableWrap, Td, Th, timeShort } from './evalUi'
+import { ALL_DOMAIN, domainLabel, moduleToDomain, type DomainFilter } from '../domains'
 
 const GROUP_LABELS: Array<{ label: string; match: (key: string) => boolean }> = [
   { label: 'RAGAS 指标（LLM Judge 评分）', match: key => key.startsWith('ragas_') },
@@ -36,6 +38,15 @@ const METRIC_LABELS: Record<string, string> = {
 /** 逐题主分数：不同 Runner 的分数键不统一，按优先级取第一个数值分 */
 const PRIMARY_SCORE_KEYS = ['overall', 'score', 'pass_score', 'judge_score', 'total_score']
 const CASE_PAGE_SIZE = 10
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+/** 对比接口只读取已落库的 V2 运行；旧 CLI / 门禁台账不能作为可比较运行。 */
+function isComparableV2Run(run: EvaluationV2Run): boolean {
+  return run.job_status === 'completed'
+    && UUID_PATTERN.test(run.run_id)
+    && UUID_PATTERN.test(run.suite_version_id)
+}
+
 function primaryScore(scores: Record<string, number | null> | undefined): number | null {
   if (!scores) return null
   for (const key of PRIMARY_SCORE_KEYS) {
@@ -49,7 +60,11 @@ function formatScore(value: number | null): string {
   return value === null ? '—' : value.toFixed(2)
 }
 
-export default function CompareTab({ focusRunId }: { focusRunId?: string | null }) {
+function firstText(...values: unknown[]): string {
+  return values.find((value): value is string => typeof value === 'string' && Boolean(value.trim()))?.trim() || '—'
+}
+
+export default function CompareTab({ focusRunId, domain = ALL_DOMAIN }: { focusRunId?: string | null; domain?: DomainFilter }) {
   const [runs, setRuns] = useState<EvaluationV2Run[]>([])
   const [suiteFilter, setSuiteFilter] = useState('all')
   const [baselineId, setBaselineId] = useState('')
@@ -74,7 +89,18 @@ export default function CompareTab({ focusRunId }: { focusRunId?: string | null 
     setCandidateId(focusRunId)
   }, [focusRunId])
 
-  const completed = useMemo(() => runs.filter(run => run.job_status === 'completed'), [runs])
+  const completed = useMemo(() => runs.filter(run => isComparableV2Run(run)
+    && (domain === ALL_DOMAIN || moduleToDomain(run.module) === domain)), [runs, domain])
+  useEffect(() => {
+    const allowedIds = new Set(completed.map(run => run.run_id))
+    if ((baselineId && !allowedIds.has(baselineId)) || (candidateId && !allowedIds.has(candidateId))) {
+      setBaselineId('')
+      setCandidateId('')
+      setComparison(null)
+      setSelectedCaseId('')
+      setCasePage(0)
+    }
+  }, [baselineId, candidateId, completed])
   const suiteNames = useMemo(() => Array.from(new Set(completed.map(run => run.suite_name || run.suite_key || ''))).filter(Boolean), [completed])
   const filtered = useMemo(() => completed.filter(run => suiteFilter === 'all' || (run.suite_name || run.suite_key) === suiteFilter), [completed, suiteFilter])
   const caseDetailQuery = useQuery({
@@ -83,7 +109,31 @@ export default function CompareTab({ focusRunId }: { focusRunId?: string | null 
     enabled: Boolean(candidateId && selectedCaseId),
   })
   const caseDetail: EvaluationV2RunCaseDetail | undefined = caseDetailQuery.data
+  const detailExpected = (caseDetail?.result.expected || {}) as Record<string, unknown>
+  const snapshotExpected = (caseDetail?.case_snapshot?.expected || {}) as Record<string, unknown>
+  const detailActual = (caseDetail?.result.actual || {}) as Record<string, unknown>
+  const snapshotInput = (caseDetail?.case_snapshot?.input || {}) as Record<string, unknown>
+  const detailQuestion = firstText(detailExpected.query, detailActual.question, detailActual.query, snapshotInput.query)
+  const detailReference = firstText(
+    detailExpected.reference_answer,
+    detailExpected.expected_answer,
+    detailExpected.answer,
+    snapshotExpected.reference_answer,
+    snapshotExpected.expected_answer,
+    snapshotExpected.answer,
+  )
+  const detailAnswer = firstText(detailActual.generated_answer, detailActual.final_answer, detailActual.answer, detailActual.output, detailActual.response)
+  const detailRequiredFacts = Array.isArray(detailExpected.required_facts)
+    ? detailExpected.required_facts as string[]
+    : Array.isArray(snapshotExpected.required_facts) ? snapshotExpected.required_facts as string[] : []
   const visibleCases = comparison?.cases.slice(casePage * CASE_PAGE_SIZE, (casePage + 1) * CASE_PAGE_SIZE) || []
+  const compareHint = filtered.length === 1
+    ? '当前评测集只有 1 次已完成运行；至少需要 2 次才能比较。'
+    : !baselineId || !candidateId
+      ? '请选择两次已完成的运行，分别作为基准和对比。'
+      : baselineId === candidateId
+        ? '基准和对比必须选择两次不同的运行。'
+        : '已选两次运行；开始后会先检查题集版本、快照和样本口径。'
 
   const compare = () => {
     if (!baselineId || !candidateId || baselineId === candidateId) return
@@ -107,33 +157,50 @@ export default function CompareTab({ focusRunId }: { focusRunId?: string | null 
   if (!atLeast('super_admin')) return <p className="p-5 text-sm text-text-secondary">结果对比沿用任务授权，仅超级管理员可查看。</p>
 
   return <div className="space-y-4">
+    <TabHeading
+      eyebrow="评测结果分析"
+      title="结果对比"
+      description={domain === 'all' ? '查看整体指标变化，再逐题定位变好或变差的用例。' : `查看${domainLabel(domain)}的整体指标变化，再逐题定位差异。`}
+    />
     {error && <p role="alert" className="rounded-md border border-red-200 p-2.5 text-xs text-red-700">{error}</p>}
 
-    <div className="flex flex-wrap items-center gap-2">
-      <label className="flex items-center gap-2 text-xs text-text-secondary">数据集
-        <select aria-label="切换对比数据集" value={suiteFilter} onChange={e => { setSuiteFilter(e.target.value); setBaselineId(''); setCandidateId(''); setComparison(null); setSelectedCaseId(''); setCasePage(0) }} className={ctl}>
-          <option value="all">全部</option>
-          {suiteNames.map(name => <option key={name} value={name}>{name}</option>)}
-        </select>
-      </label>
-    </div>
-
-    <div className="grid gap-3 sm:grid-cols-2">
-      {[{ label: '基准', value: baselineId, set: setBaselineId }, { label: '对比', value: candidateId, set: setCandidateId }].map(slot => {
-        const run = filtered.find(item => item.run_id === slot.value)
-        return <div key={slot.label} className={`rounded-lg border bg-surface-base p-3.5 ${slot.label === '对比' && slot.value ? 'border-accent' : 'border-border-subtle'}`}>
-          <Badge text={slot.label} tone={slot.label === '对比' ? 'accent' : 'gray'} />
-          <select aria-label={`${slot.label}运行`} value={slot.value} onChange={e => { slot.set(e.target.value); setComparison(null); setSelectedCaseId(''); setCasePage(0) }} className={`${ctl} mt-2 w-full`}>
-            <option value="">选择运行</option>
-            {filtered.map(item => <option key={item.run_id} value={item.run_id}>{item.run_id.slice(0, 8)} · {item.suite_name} · {timeShort(item.finished_at)}</option>)}
-          </select>
-          {run && <p className="mt-2 text-xs text-text-muted">{run.suite_name} · {modeShort(run.evaluation_mode)} · {timeShort(run.finished_at)} · 通过 {run.passed_cases}/{run.total_cases}</p>}
+    {loading ? <Card title="正在读取运行" subtitle="稍后会显示可以对比的已完成记录。"><Empty text="正在加载运行记录…" /></Card>
+      : completed.length === 0 ? <Card
+        title={error ? '运行记录读取失败' : '暂无可对比的运行'}
+        subtitle={error ? '运行记录暂时没有读到，请重试。' : `当前${domain === 'all' ? '' : domainLabel(domain)}没有可用于逐题对比的已完成管理端运行。`}
+        actions={error ? <button type="button" className={ctlGhost} onClick={() => void load()}>重试</button> : undefined}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <Empty text={error ? '读取失败时不会把它当成“没有运行”。' : 'CLI / 发布门禁记录只读展示，不能在这里逐题对比；请先完成一次管理端方案运行。'} />
+          {!error && <a className={`${ctlPrimary} inline-flex items-center`} href={domain === ALL_DOMAIN ? '/evaluations/center?tab=runs' : `/evaluations/center?tab=runs&domain=${encodeURIComponent(domain)}`}>去发起评测</a>}
         </div>
-      })}
-    </div>
-    <div className="flex justify-end">
-      <button type="button" className={ctlGhost} disabled={busy || !baselineId || !candidateId || baselineId === candidateId} onClick={compare}>{busy ? '对比中…' : '开始对比'}</button>
-    </div>
+      </Card> : <Card title="选择比较范围" subtitle="选择同一评测集下两次已完成运行，分别作为基准和对比。">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-2 text-xs text-text-secondary">评测集
+            <select aria-label="切换对比数据集" value={suiteFilter} onChange={e => { setSuiteFilter(e.target.value); setBaselineId(''); setCandidateId(''); setComparison(null); setSelectedCaseId(''); setCasePage(0) }} className={ctl}>
+              <option value="all">全部</option>
+              {suiteNames.map(name => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          {[{ label: '基准', value: baselineId, set: setBaselineId }, { label: '对比', value: candidateId, set: setCandidateId }].map(slot => {
+            const run = filtered.find(item => item.run_id === slot.value)
+            return <div key={slot.label} className={`rounded-lg border bg-surface-base p-3.5 ${slot.label === '对比' && slot.value ? 'border-accent' : 'border-border-subtle'}`}>
+              <Badge text={slot.label} tone={slot.label === '对比' ? 'accent' : 'gray'} />
+              <select aria-label={`${slot.label}运行`} value={slot.value} onChange={e => { slot.set(e.target.value); setComparison(null); setSelectedCaseId(''); setCasePage(0) }} className={`${ctl} mt-2 w-full`}>
+                <option value="">选择运行</option>
+                {filtered.map(item => <option key={item.run_id} value={item.run_id}>{item.run_id.slice(0, 8)} · {item.suite_name} · {timeShort(item.finished_at)}</option>)}
+              </select>
+              {run && <p className="mt-2 text-xs text-text-muted">{run.suite_name} · {modeShort(run.evaluation_mode, run.module)} · {timeShort(run.finished_at)} · 通过 {run.passed_cases}/{run.total_cases}</p>}
+            </div>
+          })}
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p role="status" className="text-xs text-text-muted">{compareHint}</p>
+          <button type="button" className={ctlGhost} disabled={busy || !baselineId || !candidateId || baselineId === candidateId} onClick={compare}>{busy ? '校验中…' : '校验并对比'}</button>
+        </div>
+      </Card>}
 
     {comparison && !comparison.comparable && <Card title="口径校验未通过" subtitle="两次运行不可直接对比的原因：">
       <ul className="list-disc pl-5 text-xs text-text-secondary">{comparison.reasons.map((reason, i) => <li key={i}>{typeof reason === 'string' ? reason : JSON.stringify(reason)}</li>)}</ul>
@@ -178,7 +245,7 @@ export default function CompareTab({ focusRunId }: { focusRunId?: string | null 
                 <Td end className="tabular-nums">{formatScore(baselineScore)}</Td>
                 <Td end className="tabular-nums">{formatScore(candidateScore)}</Td>
                 <Td end><span className={improved ? 'font-medium text-emerald-600' : regressed ? 'font-medium text-red-600' : 'text-text-muted'}>{improved ? '↑ 改善' : regressed ? '↓ 退步' : '→ 持平'}</span></Td>
-                <Td end><button type="button" className={ctlGhost} onClick={() => openCase(item.case_id)}>详情<ArrowRight size={11} className="ml-1 inline" aria-hidden="true" /></button></Td>
+                <Td end><div className="flex flex-wrap justify-end gap-1"><button type="button" className={ctlGhost} onClick={() => openCase(item.case_id)}>对比侧详情<ArrowRight size={11} className="ml-1 inline" aria-hidden="true" /></button><EvaluationV2ComparisonCaseDetailButton baselineRunId={baselineId} candidateRunId={candidateId} caseId={item.case_id} /></div></Td>
               </tr>
             })}
           </tbody>
@@ -194,15 +261,9 @@ export default function CompareTab({ focusRunId }: { focusRunId?: string | null 
           {caseDetail.trace_id && <p>Trace：<code className="rounded bg-bg-elevated px-1 py-0.5 font-mono text-[11px]">{caseDetail.trace_id}</code>
             <a className="ml-2 text-accent hover:underline" href={`/observability/monitoring?tab=traces&q=${encodeURIComponent(caseDetail.trace_id)}`}>查看完整 Trace</a>
             <span className="ml-2">时延 {caseDetail.latency_ms ?? '—'} ms · 费用 {caseDetail.cost_status === 'available' ? `${caseDetail.cost_amount} ${caseDetail.cost_currency || ''}` : '未归因'}</span></p>}
-          <p><b className="text-text-primary">问题：</b>{String((caseDetail.result.expected as Record<string, unknown>).query ?? (caseDetail.result.actual as Record<string, unknown>).query ?? '—')}</p>
-          <p><b className="text-text-primary">期望答案：</b>{(() => {
-            const expected = caseDetail.result.expected as Record<string, unknown> | null
-            const reference = String(expected?.reference_answer ?? expected?.answer ?? '').trim()
-            const facts = (expected?.required_facts as string[] | undefined) || []
-            if (!reference && !facts.length) return '—'
-            return `${reference || '（无参考答案文本）'}${facts.length ? `（必需事实：${facts.join('、')}）` : ''}`
-          })()}</p>
-          <p><b className="text-text-primary">实际回答：</b>{String((caseDetail.result.actual as Record<string, unknown>).answer ?? '—')}</p>
+          <p><b className="text-text-primary">问题：</b>{detailQuestion}</p>
+          <p><b className="text-text-primary">期望答案：</b>{detailReference === '—' && !detailRequiredFacts.length ? '—' : `${detailReference === '—' ? '（无参考答案文本）' : detailReference}${detailRequiredFacts.length ? `（必需事实：${detailRequiredFacts.join('、')}）` : ''}`}</p>
+          <p><b className="text-text-primary">实际回答：</b>{detailAnswer}</p>
           <p><b className="text-text-primary">评分理由：</b>{(() => {
             const actual = caseDetail.result.actual as Record<string, unknown> | null
             const reason = String(actual?.reason ?? actual?.rationale ?? actual?.judge_reason ?? '').trim()

@@ -21,6 +21,25 @@ export function Badge({ text, tone }: { text: string; tone: 'good' | 'bad' | 'wa
   return <span className={`inline-flex items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] leading-4 ${cls}`}>{text}</span>
 }
 
+/** 评测中心各页签共用的标题与说明样式。 */
+export function TabHeading({ eyebrow, title, description, actions }: {
+  eyebrow?: ReactNode
+  title: string
+  description: string
+  actions?: ReactNode
+}) {
+  return <section className="rounded-xl border border-border-subtle bg-surface-base p-4 sm:p-5">
+    <div className="flex flex-wrap items-start justify-between gap-4">
+    <div className="min-w-0">
+      {eyebrow && <div className="text-xs text-text-muted">{eyebrow}</div>}
+      <h2 className="mt-1 text-lg font-semibold text-text-primary">{title}</h2>
+      <p className="mt-1 max-w-3xl text-xs leading-5 text-text-secondary">{description}</p>
+    </div>
+    {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+    </div>
+  </section>
+}
+
 export function StatusBadge({ status }: { status: string }) {
   if (status === 'published' || status === 'completed' || status === 'pass') return <Badge text={status === 'pass' ? '通过' : status === 'completed' ? '完成' : '已发布'} tone="good" />
   if (status === 'draft') return <Badge text="草稿" tone="warn" />
@@ -41,8 +60,10 @@ export const MODE_LABELS: Record<string, string> = {
   'self+ragas': '在线自研 + RAGAS（默认）',
 }
 
-export function modeShort(mode?: string | null): string {
-  return { offline: '离线自研', semantic: '在线自研', ragas: 'RAGAS', 'self+ragas': '自研 + RAGAS' }[mode || ''] || '—'
+export function modeShort(mode?: string | null, module?: string | null): string {
+  if (module === 'planner' && mode === 'offline') return 'Planner 离线契约检查'
+  if (mode === 'planner_live') return 'Planner 模型计划生成'
+  return { offline: '离线自研', semantic: '在线自研', ragas: 'RAGAS', 'self+ragas': '自研 + RAGAS', sql_readonly: 'SQL 合成库只读实跑' }[mode || ''] || '—'
 }
 
 export function Card({ title, subtitle, actions, children, className = '' }: { title?: string; subtitle?: string; actions?: ReactNode; children: ReactNode; className?: string }) {

@@ -67,6 +67,191 @@ it('发起评测默认渲染确认单，数据集方案入口冻结', async () =
   }
 })
 
+it('没有 Planner 管理端方案时提示先发布题集，并给出项目题集入口', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  vi.spyOn(evaluationService, 'listV2Runs').mockResolvedValue([])
+  vi.spyOn(evaluationService, 'listRuns').mockResolvedValue([])
+  vi.spyOn(evaluationService, 'listSuites').mockResolvedValue([] as unknown as Awaited<ReturnType<typeof evaluationService.listSuites>>)
+  const { root, container, queryClient } = await mountRunsTab({ domain: 'planner' })
+  try {
+    expect(container.textContent).toContain('当前没有已发布的 Planner 管理端方案')
+    expect(container.textContent).toContain('先准备并发布 Planner 题集版本')
+    expect(container.textContent).not.toContain('请先到数据集发布方案')
+    expect(container.querySelector('a[href="/evaluations/center?tab=datasets&domain=planner&dataset_view=project"]')?.textContent).toContain('查看仓库里的项目题集')
+  } finally {
+    await cleanup(root, container, queryClient)
+  }
+})
+
+it('Planner 方案可选离线契约或只规划在线模型模式，并锁定准确题集版本', async () => {
+  ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  const suiteId = '7604a82f-14e5-4c47-8c01-edbdf283ace2'
+  const dataId = '8604a82f-14e5-4c47-8c01-edbdf283ace2'
+  vi.spyOn(evaluationService, 'listV2Runs').mockResolvedValue([])
+  vi.spyOn(evaluationService, 'listRuns').mockResolvedValue([])
+  vi.spyOn(evaluationService, 'listSuites').mockResolvedValue([{
+    suite_version_id: suiteId,
+    dataset_version_id: dataId,
+    name: 'Planner 内置计划题集',
+    dataset_name: 'Planner 核心题集 v2.0',
+    dataset_version: '2.0',
+    module: 'planner',
+    version: '1.0.0',
+    case_count: 20,
+    kb_id: '',
+    evaluation_target: { id: 'planner', type: 'capability', version: 'legacy-planner-v1', assessment_kind: 'runtime' },
+  }] as Awaited<ReturnType<typeof evaluationService.listSuites>>)
+  const create = vi.spyOn(evaluationService, 'createV2Run').mockResolvedValue({
+    run: {
+      run_id: 'planner-v2-run-test',
+      suite_version_id: suiteId,
+      module: 'planner',
+      job_status: 'running',
+      total_cases: 20,
+      completed_cases: 0,
+      passed_cases: 0,
+      evaluation_mode: 'planner_live',
+    } as EvaluationV2Run,
+    task: {},
+    reused: false,
+  })
+  const { root, container, queryClient } = await mountRunsTab({ domain: 'planner' })
+  try {
+    await choose(container, '选择评测对象', 'planner')
+    await choose(container, '选择评测集', dataId)
+    await flushQueries()
+
+    const mode = container.querySelector('[aria-label="Planner评测方式"]') as HTMLSelectElement
+    expect(mode).not.toBeNull()
+    expect(mode.value).toBe('offline')
+    expect(container.querySelector('[aria-label="知识库标识"]')).toBeNull()
+    expect(container.querySelector('[aria-label="SQL评测方式"]')).toBeNull()
+
+    await choose(container, 'Planner评测方式', 'planner_live')
+    expect(container.textContent).toContain('不会执行计划中的工具或业务动作')
+    await clickText(container, '启动方案评测')
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      suite_version_id: suiteId,
+      dataset_version_id: dataId,
+      evaluation_target_id: 'planner',
+      evaluation_mode: 'planner_live',
+    }))
+  } finally {
+    await cleanup(root, container, queryClient)
+  }
+})
+
+it('客服与旅游真实验收方式透传受控 live 模式', async () => {
+  ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+
+  for (const item of [
+    {
+      module: 'cs',
+      suiteId: '8604a82f-14e5-4c47-8c01-edbdf283ace2',
+      datasetId: 'cs-dataset-live',
+      datasetName: '客服只读 full_path 验收集',
+      modeLabel: '客服评测方式',
+      mode: 'cs_full_path_readonly',
+      helper: '三道固定查询/拒答题',
+    },
+    {
+      module: 'travel',
+      suiteId: '9604a82f-14e5-4c47-8c01-edbdf283ace2',
+      datasetId: 'travel-dataset-live',
+      datasetName: '旅游规则图验收 · 2026-12-16',
+      modeLabel: '旅游评测方式',
+      mode: 'travel_live',
+      helper: '真实腾讯/高德 POI 来源',
+    },
+  ]) {
+    vi.spyOn(evaluationService, 'listV2Runs').mockResolvedValue([])
+    vi.spyOn(evaluationService, 'listRuns').mockResolvedValue([])
+    vi.spyOn(evaluationService, 'listSuites').mockResolvedValue([{
+      suite_version_id: item.suiteId,
+      dataset_version_id: item.datasetId,
+      name: `${item.module} 隔离验收方案`,
+      dataset_name: item.datasetName,
+      dataset_version: '1.0.0',
+      module: item.module,
+      version: '1.0.0',
+      case_count: item.module === 'cs' ? 3 : 2,
+      kb_id: '',
+      evaluation_target: {
+        id: item.module,
+        type: 'capability',
+        version: `legacy-${item.module}-v1`,
+        assessment_kind: 'runtime',
+      },
+    }] as Awaited<ReturnType<typeof evaluationService.listSuites>>)
+    const create = vi.spyOn(evaluationService, 'createV2Run').mockResolvedValue({
+      run: {
+        run_id: `${item.module}-live-run`,
+        suite_version_id: item.suiteId,
+        module: item.module,
+        job_status: 'running',
+        total_cases: item.module === 'cs' ? 3 : 2,
+        completed_cases: 0,
+        passed_cases: 0,
+        evaluation_mode: item.mode,
+      } as EvaluationV2Run,
+      task: {},
+      reused: false,
+    })
+
+    const { root, container, queryClient } = await mountRunsTab({ domain: item.module })
+    try {
+      await choose(container, '选择评测对象', item.module)
+      await choose(container, '选择评测集', item.datasetId)
+      await flushQueries()
+      await choose(container, item.modeLabel, item.mode)
+      expect(container.textContent).toContain(item.helper)
+      await clickText(container, '启动方案评测')
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        suite_version_id: item.suiteId,
+        dataset_version_id: item.datasetId,
+        evaluation_mode: item.mode,
+      }))
+    } finally {
+      await cleanup(root, container, queryClient)
+    }
+  }
+})
+
+it('执行记录在首次读取期间不显示空态，空响应返回后才显示空态', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  let resolveV2!: (value: Awaited<ReturnType<typeof evaluationService.listV2Runs>>) => void
+  let resolveLedger!: (value: Awaited<ReturnType<typeof evaluationService.listRuns>>) => void
+  const v2 = vi.spyOn(evaluationService, 'listV2Runs').mockImplementation(() => new Promise(resolve => { resolveV2 = resolve }))
+  const ledger = vi.spyOn(evaluationService, 'listRuns').mockImplementation(() => new Promise(resolve => { resolveLedger = resolve }))
+  const { promptsService } = await import('@/api/prompts')
+  let resolveReleases!: (value: Awaited<ReturnType<typeof promptsService.listAllReleases>>) => void
+  const releases = vi.spyOn(promptsService, 'listAllReleases').mockImplementation(() => new Promise(resolve => { resolveReleases = resolve }))
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const queryClient = createTestQueryClient()
+  await act(async () => { root.render(<QueryClientProvider client={queryClient}><RunsTab /></QueryClientProvider>) })
+  try {
+    await clickText(container, '执行记录')
+    await act(async () => { await Promise.resolve() })
+    expect(container.textContent).toContain('正在读取测评记录')
+    expect(container.textContent).not.toContain('还没有测评记录')
+
+    await act(async () => {
+      resolveV2([])
+      resolveLedger([])
+      resolveReleases([] as never)
+    })
+    await flushQueries()
+    expect(container.textContent).toContain('还没有测评记录')
+  } finally {
+    await cleanup(root, container, queryClient)
+    v2.mockRestore()
+    ledger.mockRestore()
+    releases.mockRestore()
+  }
+})
+
 it('SQL Prompt 展示自动推导口径与锁定文案，提交 offline + 发起原因进审计', async () => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
   vi.spyOn(evaluationService, 'listV2Runs').mockResolvedValue([])
@@ -74,8 +259,8 @@ it('SQL Prompt 展示自动推导口径与锁定文案，提交 offline + 发起
   vi.spyOn(evaluationService, 'listSuites').mockResolvedValue([] as unknown as Awaited<ReturnType<typeof evaluationService.listSuites>>)
   const { promptsService } = await import('@/api/prompts')
   vi.spyOn(promptsService, 'list').mockResolvedValue([
-    { key: 'sql.generator', name: 'SQL 生成 Prompt', latest_version_number: 3 },
-    { key: 'rag.qa', name: 'RAG 问答 Prompt', latest_version_number: 1 },
+    { key: 'sql.generator', name: 'SQL 生成 Prompt', active_version: 3, latest_version_number: 5 },
+    { key: 'rag.qa', name: 'RAG 问答 Prompt', active_version: 1, latest_version_number: 1 },
   ] as Awaited<ReturnType<typeof promptsService.list>>)
   const create = vi.spyOn(promptsService, 'createRelease').mockResolvedValue({
     release_id: 'rel-new-1234567890', status: 'pending',
@@ -91,17 +276,18 @@ it('SQL Prompt 展示自动推导口径与锁定文案，提交 offline + 发起
     await act(async () => { selectSetter.call(keySelect, 'sql.generator'); keySelect.dispatchEvent(new Event('change', { bubbles: true })) })
     expect(container.querySelector('[aria-label="发布评测方式"]')).toBeNull()
     expect(container.textContent).toContain('SQL 走 canonical 双跑对比门')
+    expect(Array.from(keySelect.options).find(option => option.value === 'sql.generator')?.textContent).toContain('现网 v3 · 最新保存 v5')
     const brief = container.querySelector('[aria-label="自动推导口径"]')
     expect(brief).not.toBeNull()
     expect(brief!.textContent).toContain('对比基线：现网 v3')
     expect(brief!.textContent).toContain('sql_canonical')
     const versionInput = container.querySelector('[aria-label="发布评测候选版本"]') as HTMLInputElement
     const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
-    await act(async () => { inputSetter.call(versionInput, '4'); versionInput.dispatchEvent(new Event('input', { bubbles: true })) })
+    await act(async () => { inputSetter.call(versionInput, '6'); versionInput.dispatchEvent(new Event('input', { bubbles: true })) })
     const noteInput = container.querySelector('[aria-label="发起原因（可选）"]') as HTMLInputElement
     await act(async () => { inputSetter.call(noteInput, '修复退款率口径回归'); noteInput.dispatchEvent(new Event('input', { bubbles: true })) })
     await clickText(container, '开始评测')
-    expect(create).toHaveBeenCalledWith('sql.generator', 4, expect.objectContaining({
+    expect(create).toHaveBeenCalledWith('sql.generator', 6, expect.objectContaining({
       executor: 'local', evaluation_mode: 'offline', suite: 'sql_canonical',
       dataset_version: expect.objectContaining({ note: '修复退款率口径回归' }),
     }))
@@ -131,6 +317,47 @@ it('domain 过滤：SQL 域只显示 sql.* Prompt，全部域按域分组渲染'
     expect(values).toContain('sql.generator')
     expect(values).not.toContain('rag.qa')
     expect(values).not.toContain('router.llm')
+  } finally {
+    await cleanup(root, container, queryClient)
+  }
+})
+
+it('Prompt 发布评测切换业务域时清空旧选择，并阻止零版本启动', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  vi.spyOn(evaluationService, 'listV2Runs').mockResolvedValue([])
+  vi.spyOn(evaluationService, 'listRuns').mockResolvedValue([])
+  vi.spyOn(evaluationService, 'listSuites').mockResolvedValue([] as unknown as Awaited<ReturnType<typeof evaluationService.listSuites>>)
+  const { promptsService } = await import('@/api/prompts')
+  vi.spyOn(promptsService, 'list').mockResolvedValue([
+    { key: 'sql.generator', name: 'SQL 生成 Prompt', latest_version_number: 3 },
+    { key: 'rag.qa', name: 'RAG 问答 Prompt', latest_version_number: 1 },
+  ] as Awaited<ReturnType<typeof promptsService.list>>)
+  const create = vi.spyOn(promptsService, 'createRelease')
+  const { root, container, queryClient } = await mountRunsTab({ domain: 'sql' })
+  try {
+    const keySelect = container.querySelector('[aria-label="发布评测 Prompt"]') as HTMLSelectElement
+    const selectSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!
+    await act(async () => { selectSetter.call(keySelect, 'sql.generator'); keySelect.dispatchEvent(new Event('change', { bubbles: true })) })
+    const versionInput = container.querySelector('[aria-label="发布评测候选版本"]') as HTMLInputElement
+    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+    await act(async () => { inputSetter.call(versionInput, '4'); versionInput.dispatchEvent(new Event('input', { bubbles: true })) })
+    expect(container.querySelector('[aria-label="自动推导口径"]')?.textContent).toContain('sql_canonical')
+    expect((Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('开始评测')) as HTMLButtonElement).disabled).toBe(false)
+
+    await act(async () => { inputSetter.call(versionInput, '0'); versionInput.dispatchEvent(new Event('input', { bubbles: true })) })
+    expect((Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('开始评测')) as HTMLButtonElement).disabled).toBe(true)
+    expect(create).not.toHaveBeenCalled()
+
+    await act(async () => {
+      root.render(<QueryClientProvider client={queryClient}><RunsTab domain="rag" /></QueryClientProvider>)
+    })
+    await flushQueries()
+    expect((container.querySelector('[aria-label="发布评测 Prompt"]') as HTMLSelectElement).value).toBe('')
+    expect((container.querySelector('[aria-label="发布评测候选版本"]') as HTMLInputElement).value).toBe('')
+    expect(container.querySelector('[aria-label="自动推导口径"]')).toBeNull()
+    expect((Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('开始评测')) as HTMLButtonElement).disabled).toBe(true)
+    expect(container.querySelector('[aria-label="发布评测方式"]')).toBeNull()
+    expect(create).not.toHaveBeenCalled()
   } finally {
     await cleanup(root, container, queryClient)
   }
@@ -345,7 +572,8 @@ it('展示线上采样与 Gate 裁决，并提交最新 PASS 的 Gate 审批', a
     await clickText(container, '执行记录')
     await flushQueries()
     expect(container.textContent).toContain('线上采样')
-    expect(container.textContent).toContain('PASS')
+    const row = Array.from(container.querySelectorAll('tr')).find(tr => tr.textContent?.includes('线上评测'))
+    expect(Array.from(row?.querySelectorAll('td') ?? [], cell => cell.textContent?.trim())).toEqual(expect.arrayContaining(['执行完成', '达标']))
     await clickText(container, 'Gate 审批')
     expect(evaluationService.getV2Gate).toHaveBeenCalledWith(run.run_id)
 
@@ -438,10 +666,37 @@ it('运行记录进入 V2 详情页，单条用例查看打开可关闭的右侧
   }
 })
 
+it('运行历史按后端原因区分超时，质量裁决保持未判定', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  const timedOutRun = {
+    run_id: 'run-timeout-1', suite_version_id: 'suite-timeout', suite_name: 'RAG 超时评测',
+    suite_key: 'rag-timeout', suite_version: '1', job_status: 'failed', gate_verdict: 'INVALID',
+    invalid_reason: 'timeout', total_cases: 2, completed_cases: 1, passed_cases: 1,
+    evaluation_mode: 'offline', module: 'rag', prompt_versions: {}, created_by: 'user:3',
+    created_at: '2026-12-08T08:00:00Z', finished_at: '2026-12-08T08:01:00Z',
+  } as Awaited<ReturnType<typeof evaluationService.listV2Runs>>[number]
+  vi.spyOn(evaluationService, 'listV2Runs').mockResolvedValue([timedOutRun])
+  vi.spyOn(evaluationService, 'listRuns').mockResolvedValue([])
+  const { root, container, queryClient } = await mountRunsTab()
+  try {
+    await clickText(container, '执行记录')
+    await flushQueries()
+    const row = Array.from(container.querySelectorAll('tbody tr'))
+      .find(item => item.textContent?.includes('RAG 超时评测'))
+    expect(row?.textContent).toContain('执行超时')
+    expect(row?.textContent).toContain('尚未判定')
+    expect(row?.textContent).not.toContain('不达标')
+    expect(row?.textContent).toContain('已记录 1/2')
+  } finally {
+    await cleanup(root, container, queryClient)
+  }
+})
+
 it('逐题报告缺失时给出明确提示并隐藏无效重试', async () => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
-  const message = '该运行的逐题报告文件未找到，无法查看完整回答和证据。请重新运行评测生成新报告。'
-  vi.spyOn(evaluationService, 'getV2RunCaseDetail').mockRejectedValue(new ApiError(message, 404))
+  const apiMessage = '该运行的逐题报告文件未找到，无法查看完整回答和证据。请重新运行评测生成新报告。'
+  const safeMessage = '没有找到该用例可查看的已保存详情，请返回运行详情核对。'
+  vi.spyOn(evaluationService, 'getV2RunCaseDetail').mockRejectedValue(new ApiError(apiMessage, 404))
 
   const container = document.createElement('div')
   document.body.appendChild(container)
@@ -457,7 +712,9 @@ it('逐题报告缺失时给出明确提示并隐藏无效重试', async () => {
     await act(async () => { open!.click() })
     await flushQueries()
 
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain(message)
+    const alertMessage = container.querySelector('[role="alert"]')?.textContent || ''
+    expect(alertMessage).toContain(safeMessage)
+    expect(alertMessage).not.toContain(apiMessage)
     expect(Array.from(container.querySelectorAll('button')).some(button => button.textContent?.includes('重新读取'))).toBe(false)
   } finally {
     await cleanup(root, container, queryClient)
@@ -530,6 +787,10 @@ it('发布评测行在同 prompt_key 有两条可选记录时出现「对比」�
 
 it('发起评测表单挂载 RAG 五维黄金指标与联合 Ragas 可选评测配置', async () => {
   ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  const { promptsService } = await import('@/api/prompts')
+  vi.spyOn(promptsService, 'list').mockResolvedValue([
+    { key: 'rag.qa', name: 'RAG 问答 Prompt', latest_version_number: 1 },
+  ] as Awaited<ReturnType<typeof promptsService.list>>)
   const { root, container, queryClient } = await mountRunsTab({
     promptPrefill: { key: 'rag.qa', version: '2' },
     domain: 'rag',
@@ -549,8 +810,13 @@ it('支持选择评测方案套件并一键发起 V2 综合评测运行', async 
   vi.spyOn(evaluationService, 'listRuns').mockResolvedValue([])
   vi.spyOn(evaluationService, 'listSuites').mockResolvedValue([
     {
+      name: 'Legacy test suite',
+      version: '1.0.0',
+      module: 'rag',
+    } as unknown as Awaited<ReturnType<typeof evaluationService.listSuites>>[number],
+    {
       suite_id: 'suite-smoke',
-      suite_version_id: 'ver-smoke-1',
+      suite_version_id: '7604a82f-14e5-4c47-8c01-edbdf283ace2',
       name: '链路冒烟方案',
       version: '1',
       module: 'rag',
@@ -563,7 +829,7 @@ it('支持选择评测方案套件并一键发起 V2 综合评测运行', async 
   const createV2 = vi.spyOn(evaluationService, 'createV2Run').mockResolvedValue({
     run: {
       run_id: 'v2-run-test-id-12345678',
-      suite_version_id: 'ver-smoke-1',
+      suite_version_id: '7604a82f-14e5-4c47-8c01-edbdf283ace2',
       module: 'rag',
       job_status: 'running',
       total_cases: 5,
@@ -579,12 +845,13 @@ it('支持选择评测方案套件并一键发起 V2 综合评测运行', async 
   })
 
   const { root, container, queryClient } = await mountRunsTab({
-    suiteVersionPrefill: 'ver-smoke-1',
+    suiteVersionPrefill: '7604a82f-14e5-4c47-8c01-edbdf283ace2',
   })
   try {
     const suiteSelect = container.querySelector('[aria-label="选择评测方案"]') as HTMLSelectElement
     expect(suiteSelect).not.toBeNull()
-    expect(suiteSelect.value).toBe('ver-smoke-1')
+    expect(suiteSelect.textContent).not.toContain('Legacy test suite')
+    expect(suiteSelect.value).toBe('7604a82f-14e5-4c47-8c01-edbdf283ace2')
 
     const kbInput = container.querySelector('[aria-label="知识库标识"]') as HTMLInputElement
     expect(kbInput).not.toBeNull()
@@ -593,7 +860,7 @@ it('支持选择评测方案套件并一键发起 V2 综合评测运行', async 
     await clickText(container, '启动方案评测')
     expect(createV2).toHaveBeenCalledWith(
       expect.objectContaining({
-        suite_version_id: 'ver-smoke-1',
+        suite_version_id: '7604a82f-14e5-4c47-8c01-edbdf283ace2',
         kb_id: 'rag_eval_kb',
         evaluation_mode: 'offline',
       })
@@ -602,6 +869,156 @@ it('支持选择评测方案套件并一键发起 V2 综合评测运行', async 
     await flushQueries()
     // 发起成功自动切执行记录
     expect((container.querySelectorAll('button[role="tab"]')[1] as HTMLButtonElement).getAttribute('aria-selected')).toBe('true')
+  } finally {
+    await cleanup(root, container, queryClient)
+  }
+})
+
+
+function choose(container: HTMLElement, label: string, value: string) {
+  const control = container.querySelector<HTMLSelectElement>('[aria-label="' + label + '"]')!
+  return act(async () => {
+    control.value = value
+    control.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+}
+
+it('RAG 发起前摘要明确提示方案未绑定知识库', async () => {
+  const rag = { id: 'rag', type: 'capability', version: 'rag-v2', assessment_kind: 'runtime' } as const
+  const suiteId = '7604a82f-14e5-4c47-8c01-edbdf283ace2'
+  const dataId = '6604a82f-14e5-4c47-8c01-edbdf283ace2'
+  vi.spyOn(evaluationService, 'listSuites').mockResolvedValue([{
+    suite_version_id: suiteId,
+    dataset_version_id: dataId,
+    name: '合成 RAG 方案',
+    dataset_name: '合成 RAG 题集',
+    dataset_version: '1.0.0',
+    module: 'rag',
+    version: '1',
+    case_count: 1,
+    kb_id: '',
+    evaluation_target: rag,
+  }] as Awaited<ReturnType<typeof evaluationService.listSuites>>)
+  vi.spyOn(evaluationService, 'listV2Runs').mockResolvedValue([])
+  vi.spyOn(evaluationService, 'listRuns').mockResolvedValue([])
+  const create = vi.spyOn(evaluationService, 'createV2Run').mockResolvedValue({
+    run: { run_id: 'unexpected-run', job_status: 'queued' } as EvaluationV2Run, task: {}, reused: false,
+  })
+  const { root, container, queryClient } = await mountRunsTab()
+  try {
+    await choose(container, '选择评测对象', 'rag')
+    await choose(container, '选择评测集', dataId)
+    await flushQueries()
+    const summary = container.querySelector('[aria-label="套件方案概要"]')
+    const kbInput = container.querySelector('[aria-label="知识库标识"]') as HTMLInputElement
+    const launch = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('启动方案评测')) as HTMLButtonElement
+    expect(summary?.textContent).toContain('运行方式：离线自研（不调用模型）')
+    await choose(container, '套件评测方式', 'self+ragas')
+    expect(summary?.textContent).toContain('运行方式：在线自研 + RAGAS（默认）')
+    expect(kbInput.value).toBe('')
+    expect(summary?.textContent).toContain('本次知识库：未填写')
+    expect(summary?.textContent).toContain('方案未绑定')
+    expect(summary?.textContent).toContain('填写与题目证据一致的库标识后才能运行')
+    expect(launch.disabled).toBe(true)
+
+    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+    await act(async () => { inputSetter.call(kbInput, 'qa-synth-test'); kbInput.dispatchEvent(new Event('input', { bubbles: true })) })
+    expect(summary?.textContent).toContain('本次知识库：qa-synth-test')
+    expect(summary?.textContent).toContain('方案未绑定知识库，请确认题目证据均来自此库')
+    expect(launch.disabled).toBe(false)
+    expect(create).not.toHaveBeenCalled()
+  } finally {
+    await cleanup(root, container, queryClient)
+  }
+})
+
+it('仅显示与评测对象匹配的已发布题集，提交冻结关联', async () => {
+  const cs = { id: 'cs', type: 'capability', version: 'legacy-cs-v1', assessment_kind: 'contract_check' } as const
+  const travel = { id: 'travel', type: 'capability', version: 'legacy-travel-v1', assessment_kind: 'simulation' } as const
+  const suiteId = '7604a82f-14e5-4c47-8c01-edbdf283ace2'
+  const dataId = '6604a82f-14e5-4c47-8c01-edbdf283ace2'
+  const fixture = { suite_version_id: suiteId, dataset_version_id: dataId, name: '客服预设', dataset_name: '客服退款规则', dataset_version: '2.0.1', module: 'cs', version: '1', case_count: 3, evaluation_target: cs }
+  vi.spyOn(evaluationService, 'listSuites').mockResolvedValue([
+    fixture,
+    { ...fixture, suite_version_id: '9604a82f-14e5-4c47-8c01-edbdf283ace2', dataset_version_id: '8604a82f-14e5-4c47-8c01-edbdf283ace2', name: '旅游预设', dataset_name: '旅游草案', module: 'travel', evaluation_target: travel },
+  ] as Awaited<ReturnType<typeof evaluationService.listSuites>>)
+  vi.spyOn(evaluationService, 'listV2Runs').mockResolvedValue([])
+  vi.spyOn(evaluationService, 'listRuns').mockResolvedValue([])
+  const create = vi.spyOn(evaluationService, 'createV2Run').mockResolvedValue({
+    run: { run_id: 'new-run', job_status: 'queued' } as EvaluationV2Run, task: {}, reused: false,
+  })
+  const { root, container, queryClient } = await mountRunsTab()
+  try {
+    await choose(container, '选择评测对象', 'cs')
+    const datasets = container.querySelector('[aria-label="选择评测集"]')
+    expect(datasets?.textContent).toContain('客服退款规则 · 版本 2.0.1')
+    expect(datasets?.textContent).not.toContain('旅游草案')
+    await choose(container, '选择评测集', dataId)
+    expect(container.textContent).toContain('规则与契约检查')
+    await clickText(container, '启动方案评测')
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      suite_version_id: suiteId, dataset_version_id: dataId, evaluation_target_id: 'cs',
+    }))
+  } finally {
+    await cleanup(root, container, queryClient)
+  }
+})
+
+it('对象历史按服务端筛选并排除未绑定旧记录', async () => {
+  vi.spyOn(evaluationService, 'listSuites').mockResolvedValue([])
+  const requested = vi.spyOn(evaluationService, 'listV2Runs').mockResolvedValue([
+    { run_id: 'bound', suite_version_id: '1', suite_name: '已绑定客服方案', module: 'cs', job_status: 'completed', evaluation_target: { id: 'cs', type: 'capability', version: 'legacy-cs-v1', assessment_kind: 'contract_check' } },
+    { run_id: 'old', suite_version_id: 'old-1', suite_name: '不应显示的旧客服方案', module: 'cs', job_status: 'completed' },
+  ] as EvaluationV2Run[])
+  const { root, container, queryClient } = await mountRunsTab({ historyOpen: true, historyTargetPrefill: 'cs' })
+  try {
+    expect(requested).toHaveBeenCalledWith(11, 0, 'cs')
+    expect(container.textContent).toContain('已绑定客服方案')
+    expect(container.textContent).not.toContain('不应显示的旧客服方案')
+  } finally {
+    await cleanup(root, container, queryClient)
+  }
+})
+
+it('对象历史支持翻页并把页码写回运行位置', async () => {
+  vi.spyOn(evaluationService, 'listSuites').mockResolvedValue([])
+  const requested = vi.spyOn(evaluationService, 'listV2Runs').mockImplementation(async (limit, offset, targetId) => {
+    if (offset === 0 && limit === 11 && targetId === 'cs') {
+      return Array.from({ length: 11 }, (_, index) => ({
+        run_id: `bound-${index}`,
+        suite_version_id: `suite-${index}`,
+        suite_name: `客服历史 ${index}`,
+        module: 'cs',
+        job_status: 'completed',
+        evaluation_target: { id: 'cs', type: 'capability', version: 'cs-v1', assessment_kind: 'contract_check' },
+      })) as EvaluationV2Run[]
+    }
+    return [{
+      run_id: 'bound-older',
+      suite_version_id: 'suite-older',
+      suite_name: '客服更早历史',
+      module: 'cs',
+      job_status: 'completed',
+      evaluation_target: { id: 'cs', type: 'capability', version: 'cs-v1', assessment_kind: 'contract_check' },
+    }] as EvaluationV2Run[]
+  })
+  const location = vi.fn()
+  const { root, container, queryClient } = await mountRunsTab({
+    historyOpen: true,
+    historyTargetPrefill: 'cs',
+    historyPagePrefill: 0,
+    onRunLocationChange: location,
+  })
+  try {
+    expect(requested).toHaveBeenCalledWith(11, 0, 'cs')
+    expect(container.textContent).toContain('第 1 页')
+    expect(container.textContent).toContain('下一页')
+    await clickText(container, '下一页', true)
+    await flushQueries()
+    expect(requested).toHaveBeenCalledWith(11, 10, 'cs')
+    expect(container.textContent).toContain('客服更早历史')
+    expect(container.textContent).toContain('第 2 页')
+    expect(location).toHaveBeenLastCalledWith('', 'cs', true, 1)
   } finally {
     await cleanup(root, container, queryClient)
   }

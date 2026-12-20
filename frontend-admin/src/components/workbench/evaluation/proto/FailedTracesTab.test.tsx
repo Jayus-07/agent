@@ -69,8 +69,8 @@ it('读取真实异常 Trace 并按数据集创建未核验候选，不把实际
       payload: expect.objectContaining({
         input: { query: '退款多久到账？' },
         observed_answer: '通常一天到账。',
-        metadata: expect.objectContaining({ source: 'production_trace', ground_truth_verified: false, dataset_key: 'rag-support' }),
-        source_ref: expect.objectContaining({ trace_id: 'trace-error-1', dataset_key: 'rag-support' }),
+        metadata: expect.objectContaining({ source: 'production_trace', ground_truth_verified: false, dataset_key: 'rag-support', target_module: 'rag', origin_module: 'rag', origin_source: 'ai_assistant', origin_workflow_name: 'rag_agent' }),
+        source_ref: expect.objectContaining({ trace_id: 'trace-error-1', dataset_key: 'rag-support', target_module: 'rag', origin_module: 'rag', origin_source: 'ai_assistant' }),
       }),
     }))
     expect(container.textContent).toContain('已创建待核验候选')
@@ -88,6 +88,8 @@ it('traceToDomain 纯函数能准确将 Trace 归入对应业务域', () => {
   expect(traceToDomain({ id: '4', request_id: 'r4', timestamp: '', workflow_name: 'customer_service', source: 'cs' } as any)).toBe('cs')
   expect(traceToDomain({ id: '5', request_id: 'r5', timestamp: '', workflow_name: 'travel_planner', source: 'travel' } as any)).toBe('travel')
   expect(traceToDomain({ id: '6', request_id: 'r6', timestamp: '', workflow_name: 'agent', source: 'ai_assistant' } as any)).toBe('agent')
+  expect(traceToDomain({ id: '7', request_id: 'r7', timestamp: '', workflow_name: 'agent', metadata: { domain: 'e2e' } } as any)).toBe('e2e')
+  expect(traceToDomain({ id: '8', request_id: 'r8', timestamp: '', workflow_name: 'planner_run' } as any)).toBe('planner')
 })
 
 it('传入非 RAG 领域（如 CS）时，按对应 source 筛选并支持收录到 CS 业务域数据集', async () => {
@@ -116,7 +118,7 @@ it('传入非 RAG 领域（如 CS）时，按对应 source 筛选并支持收录
     await flushQueries()
 
     expect(mocks.listTracesPage).toHaveBeenCalledWith(expect.objectContaining({
-      source: 'cs',
+      evalDomain: 'cs',
       limit: 10,
       offset: 0,
     }))
@@ -135,11 +137,176 @@ it('传入非 RAG 领域（如 CS）时，按对应 source 筛选并支持收录
       payload: expect.objectContaining({
         input: { query: '订单为什么被取消了？' },
         observed_answer: '抱歉，系统检测到风控拦截。',
-        metadata: expect.objectContaining({ module: 'cs', dataset_key: 'cs-rules' }),
-        source_ref: expect.objectContaining({ trace_id: 'trace-cs-1', module: 'cs', dataset_key: 'cs-rules' }),
+        metadata: expect.objectContaining({ module: 'cs', target_module: 'cs', origin_module: 'cs', origin_source: 'cs', origin_workflow_name: 'customer_service', dataset_key: 'cs-rules' }),
+        source_ref: expect.objectContaining({ trace_id: 'trace-cs-1', module: 'cs', target_module: 'cs', origin_module: 'cs', origin_source: 'cs', dataset_key: 'cs-rules' }),
       }),
     }))
     expect(container.textContent).toContain('已创建待核验候选')
+  } finally {
+    await act(async () => root.unmount())
+    queryClient.clear()
+    container.remove()
+  }
+})
+
+it('业务域 Trace 分页使用服务端过滤后的总数', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  const rows = Array.from({ length: 10 }, (_, index) => ({
+    id: `trace-rag-${index}`,
+    request_id: `request-rag-${index}`,
+    timestamp: '2026-12-10T09:00:00Z',
+    session_id: `session-rag-${index}`,
+    question: `RAG 合成问题 ${index}`,
+    answer_preview: '',
+    answer_len: 0,
+    duration_ms: 100,
+    model: { name: 'synthetic', provider: 'test' },
+    usage: {},
+    cost: {},
+    error: { message: '合成失败样例' },
+    metadata: { domain: 'rag' },
+    spans: [],
+    workflow_name: 'rag_eval',
+    status: 'error',
+    source: '',
+  }))
+  mocks.listTracesPage.mockImplementation(async (options: { offset?: number } = {}) => ({
+    traces: rows,
+    total: 46,
+    offset: options.offset || 0,
+    limit: 10,
+    has_more: (options.offset || 0) + 10 < 46,
+    retention_limit: 5000,
+  }))
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } })
+  try {
+    await act(async () => { root.render(<QueryClientProvider client={queryClient}><FailedTracesTab domain="rag" /></QueryClientProvider>) })
+    await flushQueries()
+
+    expect(mocks.listTracesPage).toHaveBeenCalledWith(expect.objectContaining({
+      evalDomain: 'rag',
+      offset: 0,
+      limit: 10,
+    }))
+    expect(container.textContent).toContain('共 46 条')
+    expect(container.textContent).toContain('第 1 / 5 页')
+
+    const next = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === '下一页')
+    expect(next?.disabled).toBe(false)
+    await act(async () => { next!.click() })
+    await flushQueries()
+
+    expect(mocks.listTracesPage).toHaveBeenLastCalledWith(expect.objectContaining({
+      evalDomain: 'rag',
+      offset: 10,
+      limit: 10,
+    }))
+    expect(container.textContent).toContain('第 2 / 5 页')
+  } finally {
+    await act(async () => root.unmount())
+    queryClient.clear()
+    container.remove()
+  }
+})
+
+it('trace_page 深链恢复页码，翻页把页码回写地址', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  const rows = Array.from({ length: 10 }, (_, index) => ({
+    id: `trace-rag-${index}`,
+    request_id: `request-rag-${index}`,
+    timestamp: '2026-12-10T09:00:00Z',
+    session_id: `session-rag-${index}`,
+    question: `RAG 合成问题 ${index}`,
+    answer_preview: '',
+    answer_len: 0,
+    duration_ms: 100,
+    model: { name: 'synthetic', provider: 'test' },
+    usage: {},
+    cost: {},
+    error: { message: '合成失败样例' },
+    metadata: { domain: 'rag' },
+    spans: [],
+    workflow_name: 'rag_eval',
+    status: 'error',
+    source: '',
+  }))
+  mocks.listTracesPage.mockImplementation(async (options: { offset?: number } = {}) => ({
+    traces: rows,
+    total: 46,
+    offset: options.offset || 0,
+    limit: 10,
+    has_more: (options.offset || 0) + 10 < 46,
+    retention_limit: 5000,
+  }))
+  const onPageLocationChange = vi.fn()
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } })
+  try {
+    await act(async () => {
+      root.render(<QueryClientProvider client={queryClient}>
+        <FailedTracesTab domain="rag" pagePrefill={1} onPageLocationChange={onPageLocationChange} />
+      </QueryClientProvider>)
+    })
+    await flushQueries()
+
+    expect(mocks.listTracesPage).toHaveBeenCalledWith(expect.objectContaining({
+      evalDomain: 'rag',
+      offset: 10,
+      limit: 10,
+    }))
+    expect(container.textContent).toContain('第 2 / 5 页')
+
+    const prev = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === '上一页')
+    await act(async () => { prev!.click() })
+    await flushQueries()
+
+    expect(mocks.listTracesPage).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }))
+    expect(container.textContent).toContain('第 1 / 5 页')
+    expect(onPageLocationChange).toHaveBeenLastCalledWith(0)
+  } finally {
+    await act(async () => root.unmount())
+    queryClient.clear()
+    container.remove()
+  }
+})
+
+it('Trace 来源模块没有对应题集时不回退到其他模块', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+  mocks.listTracesPage.mockResolvedValueOnce({
+    traces: [{
+      id: 'trace-sql-1', request_id: 'req-sql-1', timestamp: '2026-11-12T09:00:00Z', session_id: 'session-sql-1',
+      question: '查找订单总数', answer_preview: '共 4 个', answer_len: 6, duration_ms: 900,
+      model: { name: 'doubao', provider: 'provider' }, usage: {}, cost: {}, error: { message: '执行失败' },
+      metadata: {}, spans: [], workflow_name: 'sql_agent', status: 'error', source: 'ai_assistant',
+    }],
+    total: 1, offset: 0, limit: 10, has_more: false, retention_limit: 5000,
+  })
+  mocks.listV2Datasets.mockResolvedValueOnce([
+    { dataset_id: 'dataset-rag-1', dataset_key: 'rag-support', name: 'RAG 数据集', domain: 'rag' },
+  ])
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } })
+  try {
+    await act(async () => { root.render(<QueryClientProvider client={queryClient}><FailedTracesTab /></QueryClientProvider>) })
+    await flushQueries()
+    const open = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('查看 / 收录'))
+    await act(async () => { open!.click() })
+    await flushQueries()
+
+    expect(container.textContent).toContain('目前没有对应的管理端题集')
+    expect(container.textContent).toContain('不能转存到其他模块')
+    expect(Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === '创建待核验候选')?.disabled).toBe(true)
+    expect(mocks.createV2Candidate).not.toHaveBeenCalled()
   } finally {
     await act(async () => root.unmount())
     queryClient.clear()
