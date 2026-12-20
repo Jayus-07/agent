@@ -338,7 +338,7 @@ export function applyTravelTripEditV2(tripId: string, input: {
 
 export type TravelAIEditStatusV2 =
   | 'read_only' | 'clarify' | 'unsupported' | 'processing' | 'unknown'
-  | 'pending_resolution' | 'saved' | 'succeeded' | 'failed' | 'cancelled' | 'expired'
+  | 'pending_resolution' | 'pending_confirmation' | 'saved' | 'succeeded' | 'failed' | 'cancelled' | 'expired'
   | 'consumed';
 
 export interface TravelAIEditResolutionV2 {
@@ -358,6 +358,23 @@ export interface TravelAIPendingResolutionV2 {
   status: string;
 }
 
+export interface TravelAIPendingConfirmationV2 {
+  pending_id: string;
+  status: 'pending_confirmation' | 'consumed' | 'cancelled' | 'expired' | 'version_conflict' | 'blocked';
+  base_revision: number;
+  expires_at: string;
+  change_summary: string;
+  diff: {
+    changes: Array<{
+      item_id: string | null;
+      item_title: string | null;
+      field: string;
+      before: unknown;
+      after: unknown;
+    }>;
+  };
+}
+
 export interface TravelAIEditResponseV2 {
   status: TravelAIEditStatusV2;
   saved: boolean;
@@ -368,6 +385,7 @@ export interface TravelAIEditResponseV2 {
   revision?: number;
   pending_id?: string;
   pending_resolution?: TravelAIPendingResolutionV2;
+  pending_confirmation?: TravelAIPendingConfirmationV2;
   conflicts?: Array<{
     conflict_code: string;
     message: string;
@@ -424,6 +442,24 @@ export function cancelTravelTripAIPendingResolutionV2(
 ): Promise<TravelAIEditResponseV2> {
   return post(
     `/api/travel/v2/trips/${encodeURIComponent(tripId)}/ai-edits/pending/${encodeURIComponent(pendingId)}/cancel`,
+    {}, undefined, options,
+  );
+}
+
+export function confirmTravelTripAIDraftV2(
+  tripId: string, pendingId: string, options: TravelV2ReadOptions = {},
+): Promise<TravelAIEditResponseV2> {
+  return post(
+    `/api/travel/v2/trips/${encodeURIComponent(tripId)}/ai-edits/drafts/${encodeURIComponent(pendingId)}/confirm`,
+    {}, undefined, options,
+  );
+}
+
+export function cancelTravelTripAIDraftV2(
+  tripId: string, pendingId: string, options: TravelV2ReadOptions = {},
+): Promise<TravelAIEditResponseV2> {
+  return post(
+    `/api/travel/v2/trips/${encodeURIComponent(tripId)}/ai-edits/drafts/${encodeURIComponent(pendingId)}/cancel`,
     {}, undefined, options,
   );
 }

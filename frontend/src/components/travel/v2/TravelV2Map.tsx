@@ -173,8 +173,8 @@ export default function TravelV2Map({
 
   if (failed) return <div className="flex h-full min-h-[220px] items-center justify-center rounded-[18px] bg-[#f5f8fc] px-5 text-center text-sm text-[#667b94] md:min-h-[320px]">地图暂时无法加载，请检查地图服务连接。</div>
 
-  const savedPointCount = points.filter((point) => !point.candidate).length
-  const emptyMessage = savedPointCount
+  const hasSavedPlaceItems = days.some((day) => day.items.some((item) => item.kind === 'place'))
+  const emptyMessage = hasSavedPlaceItems
     ? '已有安排的地点缺少有效坐标，暂时无法定位。'
     : '这一天还没有行程地点。选择其他日期或查看查询候选后，地图会显示对应位置。'
 
