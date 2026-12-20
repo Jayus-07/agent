@@ -59,6 +59,19 @@ export default function EvaluationCenter() {
   const [suiteVersionPrefill, setSuiteVersionPrefill] = useState<string>('')
   const urlSuiteVersionId = searchParams.get('suite_version_id') || ''
   const effectiveSuiteVersionId = suiteVersionPrefill || urlSuiteVersionId
+  // 一页发起直达详情：?run=<run_id> 持久在 URL，刷新只读恢复、不重新提交
+  const focusRunId = searchParams.get('run') || ''
+  const updateRunLocation = (runId: string) => {
+    const nextParams = new URLSearchParams(searchParams.toString())
+    if (runId) {
+      nextParams.set('tab', 'runs')
+      nextParams.set('run', runId)
+    } else {
+      nextParams.delete('run')
+    }
+    const query = nextParams.toString()
+    router.replace(query ? pathname + '?' + query : pathname)
+  }
 
   // 默认平台基准得分（接驳五维黄金量化指标与 Ragas 进阶实测）
   const benchmarkScores = useMemo(() => ({
@@ -183,6 +196,8 @@ export default function EvaluationCenter() {
             <RunsTab
               promptPrefill={promptPrefill}
               suiteVersionPrefill={effectiveSuiteVersionId}
+              focusRunId={focusRunId}
+              onRunLocationChange={updateRunLocation}
               domain={domain}
             />
           </div>

@@ -16,6 +16,7 @@ import { ArrowRight, Play, RotateCw, X } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   evaluationService,
+  type EvaluationLaunchDatasetVersion,
   type EvaluationV2Gate,
   type EvaluationV2Run,
 } from '@/api/evaluation'
@@ -23,6 +24,14 @@ import { createIdempotencyKey, errMessage } from '@/api/client'
 import { promptsService, type PromptListItem, type PromptReleaseRecord } from '@/api/prompts'
 import { PROMPT_RELEASE_SUITE } from '@/config/promptRelease'
 import { atLeast } from '@/lib/auth'
+import {
+  CONTRACT_NOTE,
+  EVAL_LAUNCH_TARGETS,
+  RAG_LAUNCH_MODES,
+  RAG_MODE_CALL_NOTE,
+  launchTarget,
+  launchTargetLabel,
+} from '../launchTargets'
 import { Badge, Card, ctl, ctlGhost, ctlPrimary, Empty, modeShort, MODE_LABELS, StatusBadge, TableWrap, Td, Th, timeShort } from './evalUi'
 import {
   EVAL_DOMAINS,
@@ -77,12 +86,15 @@ export default function RunsTab({
   focusRunId,
   domain = 'all',
   onGoCompare,
+  onRunLocationChange,
 }: {
   promptPrefill?: { key: string; version: string } | null
   suiteVersionPrefill?: string
   focusRunId?: string | null
   domain?: DomainFilter
   onGoCompare?: (runId: string) => void
+  /** 一页发起/详情直达的 URL 同步（?run=<run_id>），刷新后只读恢复不重新提交。 */
+  onRunLocationChange?: (runId: string) => void
 }) {
   const queryClient = useQueryClient()
   const allowed = atLeast('super_admin')
@@ -108,6 +120,68 @@ export default function RunsTab({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
+
+  // ── 一页发起（对象 → 兼容已发布题集版本 → 方式 → 确认单 → 开始）──────
+  const [launchModule, setLaunchModule] = useState('')
+  const [launchDatasetVersionId, setLaunchDatasetVersionId] = useState('')
+  const [launchMode, setLaunchMode] = useState('offline')
+  const [launchKbId, setLaunchKbId] = useState('')
+  const [launchNote, setLaunchNote] = useState('')
+  const [launchConfirming, setLaunchConfirming] = useState(false)
+  // 同步互斥锁：确认发起的双击只放行一次（EVAL-009）。
+  const launchSubmittingRef = useRef(false)
+
+  const launchVersionsQuery = useQuery({
+    queryKey: ['admin', 'evaluation-launch-versions', launchModule],
+    enabled: allowed && Boolean(launchModule),
+    queryFn: () => evaluationService.listLaunchDatasetVersions(launchModule),
+  })
+  const launchVersions: EvaluationLaunchDatasetVersion[] = launchVersionsQuery.data ?? []
+  const selectedLaunchVersion = launchVersions.find(item => item.dataset_version_id === launchDatasetVersionId)
+  const launchTargetInfo = launchTarget(launchModule)
+  const launchModeReady = !launchTargetInfo?.onlineCapable || Boolean(launchMode)
+  const launchKbReady = launchModule !== 'rag' || Boolean(launchKbId.trim())
+  const launchReady = Boolean(launchModule && selectedLaunchVersion && launchModeReady && launchKbReady)
+
+  const selectLaunchModule = (moduleId: string) => {
+    // 切对象必须清掉上一对象的不兼容选择（EVAL-008）。
+    setLaunchModule(moduleId)
+    setLaunchDatasetVersionId('')
+    setLaunchMode('offline')
+    setLaunchKbId('')
+    setLaunchNote('')
+    setLaunchConfirming(false)
+    setError('')
+  }
+
+  const submitLaunch = async () => {
+    if (launchSubmittingRef.current || !launchReady || !selectedLaunchVersion || !launchTargetInfo) return
+    launchSubmittingRef.current = true
+    setBusy(true); setError(''); setMessage('')
+    const requestId = createIdempotencyKey()
+    try {
+      const response = await evaluationService.createV2Launch({
+        module: launchTargetInfo.id,
+        dataset_version_id: selectedLaunchVersion.dataset_version_id,
+        evaluation_mode: launchTargetInfo.onlineCapable ? launchMode : 'offline',
+        ...(launchTargetInfo.id === 'rag' ? { kb_id: launchKbId.trim() } : {}),
+        request_id: requestId,
+        ...(launchNote.trim() ? { note: launchNote.trim() } : {}),
+      })
+      setMessage(`评测已启动：Run ID ${response.run.run_id.slice(0, 8)}（请求键 ${requestId}${response.reused ? '，命中幂等复用' : ''}）。已进入运行详情。`)
+      await queryClient.invalidateQueries({ queryKey: ['admin', 'evaluation-v2-runs'] })
+      setLaunchConfirming(false)
+      onRunLocationChange?.(response.run.run_id)
+      setDetailRunId(response.run.run_id)
+      setRunPane('history')
+    } catch (cause) {
+      // 失败或回包丢失：不自动重发，先凭请求键在执行记录核对是否已落库（EVAL-009）。
+      setError(`${cause instanceof Error ? errMessage(cause) : '发起评测失败'}（请求键 ${requestId}：请先在执行记录确认是否已创建，再决定是否手动重发）`)
+    } finally {
+      launchSubmittingRef.current = false
+      setBusy(false)
+    }
+  }
 
   const suitesQuery = useQuery({
     queryKey: ['admin', 'evaluation-v2-suites-options'],
@@ -398,6 +472,131 @@ export default function RunsTab({
 
     {runPane === 'launch' ? <section id="evaluation-run-launch" role="tabpanel" aria-label="发起评测" className="space-y-4">
       <Card
+        title="一页发起评测"
+        subtitle="对象 → 兼容的已发布题集版本 → 方式，确认后直接开始；无需先到数据集页人工建方案。"
+      >
+        <div className="grid gap-3 lg:grid-cols-[1fr_1.5fr_1.4fr]">
+          <label className="min-w-0 space-y-1 text-xs font-medium">
+            <span>1. 评测对象</span>
+            <select
+              aria-label="一页发起评测对象"
+              value={launchModule}
+              onChange={e => selectLaunchModule(e.target.value)}
+              className={ctl + ' w-full'}
+            >
+              <option value="">选择评测对象</option>
+              {EVAL_LAUNCH_TARGETS.map(item => (
+                <option key={item.id} value={item.id}>{item.label}</option>
+              ))}
+            </select>
+          </label>
+          <label className="min-w-0 space-y-1 text-xs font-medium">
+            <span>2. 已发布题集版本</span>
+            <select
+              aria-label="一页发起题集版本"
+              value={launchDatasetVersionId}
+              disabled={!launchModule}
+              onChange={e => { setLaunchDatasetVersionId(e.target.value); setLaunchConfirming(false) }}
+              className={ctl + ' w-full'}
+            >
+              <option value="">{launchModule ? '选择已发布题集版本' : '先选择评测对象'}</option>
+              {launchVersions.map(item => (
+                <option key={item.dataset_version_id} value={item.dataset_version_id}>
+                  {item.name} · v{item.version} · {item.case_count} 题
+                </option>
+              ))}
+            </select>
+            {launchModule && !launchVersionsQuery.isPending && !launchVersionsQuery.isError && launchVersions.length === 0 && (
+              <p role="status" className="text-[11px] leading-5 text-text-secondary">
+                该对象暂无兼容的已发布题集版本。请先在「数据集」完成用例审核并发布不可变版本，再回到这里发起；系统不会自动发布用户数据。
+              </p>
+            )}
+            {launchVersionsQuery.isError && (
+              <p role="alert" className="text-[11px] text-red-700">题集版本读取失败：{errMessage(launchVersionsQuery.error)}</p>
+            )}
+          </label>
+          <div className="min-w-0 space-y-1 text-xs font-medium">
+            <span>3. 运行方式</span>
+            {launchTargetInfo?.onlineCapable ? (
+              <select
+                aria-label="一页发起评测方式"
+                value={launchMode}
+                onChange={e => { setLaunchMode(e.target.value); setLaunchConfirming(false) }}
+                className={ctl + ' w-full'}
+              >
+                {RAG_LAUNCH_MODES.map(item => (
+                  <option key={item.value} value={item.value}>{item.label}</option>
+                ))}
+              </select>
+            ) : (
+              <p className="mt-1 rounded-md bg-bg-elevated px-3 py-2 text-[11px] font-normal leading-5 text-text-secondary" aria-label="一页发起离线方式说明">
+                {launchTargetInfo ? launchTargetInfo.fixedModeText : '选择评测对象后展示可用方式。'}
+              </p>
+            )}
+          </div>
+        </div>
+        {launchModule === 'rag' && (
+          <div className="mt-3 grid gap-3 lg:grid-cols-[1fr_2fr]">
+            <input
+              aria-label="一页发起知识库标识"
+              type="text"
+              placeholder="知识库标识（RAG 必填，如 rag_eval_kb）"
+              value={launchKbId}
+              onChange={e => { setLaunchKbId(e.target.value); setLaunchConfirming(false) }}
+              className={ctl}
+            />
+            <p className="self-center text-[11px] leading-5 text-text-muted">{RAG_MODE_CALL_NOTE}</p>
+          </div>
+        )}
+        {launchTargetInfo && launchTargetInfo.id !== 'rag' && (
+          <p className="mt-3 text-[11px] leading-5 text-text-muted">{CONTRACT_NOTE}</p>
+        )}
+        <div className="mt-3">
+          <input
+            aria-label="一页发起原因（可选）" type="text" maxLength={200}
+            placeholder="发起原因（可选，随运行快照进审计留痕）" value={launchNote}
+            onChange={e => { setLaunchNote(e.target.value); setLaunchConfirming(false) }}
+            className={`${ctl} w-full`}
+          />
+        </div>
+        {!launchConfirming && <div className="mt-3">
+          <button type="button" className={ctlPrimary} disabled={busy || !launchReady} onClick={() => setLaunchConfirming(true)}>
+            <Play size={13} className="mr-1 inline" aria-hidden="true" />生成确认单
+          </button>
+        </div>}
+        {launchConfirming && selectedLaunchVersion && launchTargetInfo && (
+          <div aria-label="一页发起确认单" className="mt-3 space-y-1 rounded-md border border-border-subtle bg-bg-elevated px-3 py-2.5 text-[11px] leading-5 text-text-secondary">
+            <p className="font-medium text-text-primary">请确认本次评测</p>
+            <p>评测对象：<span className="font-medium text-text-primary">{launchTargetLabel(launchTargetInfo.id)}</span></p>
+            <p>题集版本：<span className="font-medium text-text-primary">{selectedLaunchVersion.name} · v{selectedLaunchVersion.version}（{selectedLaunchVersion.case_count} 题，发布后不可变）</span></p>
+            <p>评测方案：{selectedLaunchVersion.has_compatible_suite
+              ? <span className="font-medium text-text-primary">复用已兼容的已发布方案（不新增任何资产）</span>
+              : <span className="font-medium text-amber-700">系统将绑定默认方案（新增方案资产，题集数据不变）——如不接受新增资产请停止提交</span>}</p>
+            <p>运行方式：<span className="font-medium text-text-primary">{launchTargetInfo.onlineCapable ? RAG_LAUNCH_MODES.find(item => item.value === launchMode)?.label || launchMode : '离线规则校验'}</span></p>
+            {launchTargetInfo.id === 'rag' && <p>知识库：<span className="font-medium text-text-primary">{launchKbId.trim()}</span></p>}
+            {launchNote.trim() && <p>发起原因：<span className="font-medium text-text-primary">{launchNote.trim()}</span></p>}
+            <p>本次结果证明什么：{launchTargetInfo.onlineCapable
+              ? '检索质量（含答案生成与所选拓展判分）；不是业务上线验收。'
+              : '对象按已发布规则正确执行（契约通过/失败留痕）；不代表模型生成质量。'}</p>
+            <p>防重：提交时自动生成唯一请求键，重复点击不会重复运行；失败或回包丢失请先在执行记录按请求键核对，不自动重发。</p>
+            <div className="flex gap-2 pt-1">
+              <button type="button" className={ctlPrimary} disabled={busy} onClick={() => void submitLaunch()}>
+                <Play size={13} className="mr-1 inline" aria-hidden="true" />{busy ? '提交中…' : '确认发起'}
+              </button>
+              <button
+                type="button"
+                className={ctlGhost}
+                disabled={busy}
+                onClick={() => { setLaunchConfirming(false); setLaunchDatasetVersionId(''); setLaunchMode('offline'); setLaunchKbId(''); setLaunchNote('') }}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
+      </Card>
+
+      <Card
         title="运行评测套件 (V2 综合方案)"
         subtitle="选择预设评测方案及版本，一键启动端到端全链路自动化测评（支持离线比对、语义判分与 Ragas 量化指标）。"
       >
@@ -466,7 +665,7 @@ export default function RunsTab({
 
       <Card title="发起评测" subtitle={'必填仅"被测 Prompt + 候选版本"；对比基线、评测题集、判分方式与门禁口径由系统按域自动推导。'}>
         <div className="grid gap-3 lg:grid-cols-[1.4fr_auto_auto_auto]">
-          <select aria-label="发布评测 Prompt" value={relKey} onChange={e => setRelKey(e.target.value)} className={ctl}>
+          <select aria-label="发布评测 Prompt" value={relKey} onChange={e => { setRelKey(e.target.value); setRelVersion('') }} className={ctl}>
             <option value="">选择 Prompt</option>
             {domain === 'all'
               ? EVAL_DOMAINS.map(item => {
@@ -522,7 +721,7 @@ export default function RunsTab({
         </p>
       </Card>
     </section> : <section id="evaluation-run-history" role="tabpanel" aria-label="执行记录" className="space-y-4">
-      {detailRunId ? <RunHistoryDetail key={detailRunId} runId={detailRunId} onBack={() => setDetailRunId('')} onGoCompare={onGoCompare} /> : <Card
+      {detailRunId ? <RunHistoryDetail key={detailRunId} runId={detailRunId} onBack={() => { setDetailRunId(''); onRunLocationChange?.('') }} onGoCompare={onGoCompare} /> : <Card
         title="执行记录"
         subtitle="发布评测、CLI 台账与 V2 运行合并展示，按时间倒序；来源徽标区分口径。"
         actions={<>
@@ -540,7 +739,7 @@ export default function RunsTab({
           busy={busy}
           onToggle={id => setExpandedReleaseId(current => current === id ? '' : id)}
           onOpenEvalDetail={runId => setDetailEvalRun(runId)}
-          onOpenV2Detail={runId => setDetailRunId(runId)}
+          onOpenV2Detail={runId => { setDetailRunId(runId); onRunLocationChange?.(runId) }}
           onToggleGate={runId => setGateRunId(current => current === runId ? '' : runId)}
           onCancel={run => void cancel(run)}
           onRetry={run => void retry(run)}
