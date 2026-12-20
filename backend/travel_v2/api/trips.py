@@ -264,6 +264,64 @@ def get_trip_ai_edit_status(
     return result
 
 
+@router.post(
+    "/travel/v2/trips/{trip_id}/ai-edits/drafts/{pending_id}/confirm",
+    summary="确认应用一项普通旅游 V2 AI 草案",
+)
+def confirm_trip_ai_draft(
+    trip_id: UUID, pending_id: UUID, request: Request,
+):
+    tenant_id, owner_id, actor_id = _scope(request)
+    try:
+        result = TripAIEditService().confirm_pending_confirmation(
+            trip_id=str(trip_id), tenant_id=tenant_id, owner_id=owner_id,
+            actor_id=actor_id, pending_id=str(pending_id),
+        )
+    except Exception as exc:
+        raise _error(exc) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail={
+            "code": "AI_EDIT_DRAFT_NOT_FOUND",
+            "message": "当前用户范围内没有该 AI 草案。",
+        })
+    status = result.get("status")
+    status_code = 200
+    if status == "expired":
+        status_code = 410
+    elif status == "failed":
+        status_code = 422 if result.get("code") == "AI_EDIT_VALIDATION_REJECTED" else 409
+    elif status == "cancelled":
+        status_code = 409
+    return JSONResponse(status_code=status_code, content=result)
+
+
+@router.post(
+    "/travel/v2/trips/{trip_id}/ai-edits/drafts/{pending_id}/cancel",
+    summary="取消一项普通旅游 V2 AI 草案",
+)
+def cancel_trip_ai_draft(
+    trip_id: UUID, pending_id: UUID, request: Request,
+):
+    tenant_id, owner_id, _actor_id = _scope(request)
+    try:
+        result = TripAIEditService().cancel_pending_confirmation(
+            trip_id=str(trip_id), tenant_id=tenant_id, owner_id=owner_id,
+            pending_id=str(pending_id),
+        )
+    except Exception as exc:
+        raise _error(exc) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail={
+            "code": "AI_EDIT_DRAFT_NOT_FOUND",
+            "message": "当前用户范围内没有该 AI 草案。",
+        })
+    status = result.get("status")
+    status_code = 410 if status == "expired" else (
+        409 if status in {"failed", "succeeded"} else 200
+    )
+    return JSONResponse(status_code=status_code, content=result)
+
+
 @router.get(
     "/travel/v2/trips/{trip_id}/ai-edits/pending/{pending_id}",
     summary="查询旅游 V2 AI 编辑待解决冲突",

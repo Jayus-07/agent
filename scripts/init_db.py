@@ -292,6 +292,9 @@ MIGRATION_TARGETS: dict[str, str] = {
     "094_travel_v2_ai_edit_requests.sql": "memory",
     # AI 请求账本支持持久化冲突待确认及其终态。
     "095_travel_v2_ai_edit_pending_resolution.sql": "memory",
+    # 普通 AI 改稿也先成为可恢复草案，确认后才写入 Revision。
+    # （2026-12-20：原编号 160 与并行候选冲突，顺延为 162。）
+    "162_travel_v2_ai_edit_pending_confirmation.sql": "memory",
     # 固定 Revision 分享与 ICS 导出。
     "096_travel_v2_revision_shares.sql": "memory",
     # 健康探测来源。
@@ -420,6 +423,8 @@ ORDER_LAST = [
     "097_llm_model_health_probe_source.sql",
     # Trip 创建时保存不可覆盖的原始规划会话关联。
     "101_travel_v2_trip_conversations.sql",
+    # 普通 AI 改稿的确认草案复用 094 建立的请求账本。
+    "162_travel_v2_ai_edit_pending_confirmation.sql",
     # 147/148/152 的 REVOKE 必须晚于 004 的 schema 级 GRANT（否则被重新授权覆盖）。
     "147_readonly_revoke_cs_business_tables.sql",
     "148_readonly_default_privileges_completion.sql",
