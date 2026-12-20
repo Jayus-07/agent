@@ -171,9 +171,20 @@ class CitationFormatter:
 
         verified = []
         for doc in docs:
-            score = doc.metadata.get("rerank_score", 0.5)
+            metadata = doc.metadata
+            is_rescue = bool(
+                metadata.get("exact_code_rescue")
+                or metadata.get("lexical_empty_rescue")
+            )
+            if is_rescue:
+                # 当前链路没有逐文档独立认证；重排分数也不足以替兜底来源认证引用。
+                metadata.pop("support_score", None)
+                continue
+            score = metadata.get("rerank_score")
+            if score is None:
+                score = 0.5
             if float(score) > CITATION_SUPPORT_THRESHOLD:
-                doc.metadata["support_score"] = round(float(score), 4)
+                metadata["support_score"] = round(float(score), 4)
                 verified.append(doc)
 
         logger.info(

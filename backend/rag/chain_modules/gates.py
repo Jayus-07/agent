@@ -246,6 +246,14 @@ def run_evidence_gates(chain_instance, question: str, context_docs: list):
     return rerank_decision
 
 
+def _rescue_source(metadata: dict) -> str | None:
+    if metadata.get("exact_code_rescue"):
+        return "exact_code"
+    if metadata.get("lexical_empty_rescue"):
+        return "lexical_empty"
+    return None
+
+
 def record_retrieval_events(ret_span, context_docs: list) -> None:
     """采集检索各阶段的中间结果，写入 ret_span.events。"""
     from backend.observability.tracer import trace_collector
@@ -265,15 +273,17 @@ def record_retrieval_events(ret_span, context_docs: list) -> None:
     # ── Event 2: Rerank 结果 ──
     rerank_scores = []
     for doc in context_docs[:10]:
-        score = doc.metadata.get("rerank_score")
-        if score is not None:
+        metadata = doc.metadata or {}
+        rescue_source = _rescue_source(metadata)
+        score = metadata.get("rerank_score")
+        if score is not None and rescue_source is None:
             rerank_scores.append({
-                "chunk_id": doc.metadata.get("chunk_id", ""),
+                "chunk_id": metadata.get("chunk_id", ""),
                 "score": round(score, 4),
                 "snippet": doc.page_content[:120],
-                "source": doc.metadata.get("source_file", ""),
-                "source_query": doc.metadata.get("source_query", ""),
-                "doc_type": doc.metadata.get("doc_type", ""),
+                "source": metadata.get("source_file", ""),
+                "source_query": metadata.get("source_query", ""),
+                "doc_type": metadata.get("doc_type", ""),
             })
     if rerank_scores:
         trace_collector.add_event(ret_span, "rerank", "info",
@@ -284,10 +294,11 @@ def record_retrieval_events(ret_span, context_docs: list) -> None:
     trace_collector.add_event(ret_span, "final_context", "info",
         f"{len(context_docs)} chunks → LLM",
         data={"chunks": [{
-            "chunk_id": d.metadata.get("chunk_id", ""),
-            "source": d.metadata.get("source_file", ""),
-            "source_query": d.metadata.get("source_query", ""),
-            "doc_type": d.metadata.get("doc_type", ""),
-            "keywords": d.metadata.get("chunk_keywords", ""),
+            "chunk_id": (d.metadata or {}).get("chunk_id", ""),
+            "source": (d.metadata or {}).get("source_file", ""),
+            "source_query": (d.metadata or {}).get("source_query", ""),
+            "doc_type": (d.metadata or {}).get("doc_type", ""),
+            "keywords": (d.metadata or {}).get("chunk_keywords", ""),
+            "rescue_source": _rescue_source(d.metadata or {}),
             "snippet": d.page_content[:100],
         } for d in context_docs[:8]]})
