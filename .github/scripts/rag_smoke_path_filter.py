@@ -363,6 +363,8 @@ NON_AI_MIGRATION_ENTRIES = frozenset({
     # MCP 用户确认与 OAuth/OBO 凭证状态迁移，不改变模型推理或计费面。
     "backend/sql/migrations/157_mcp_user_confirmation_records.sql",
     "backend/sql/migrations/158_mcp_oauth_on_behalf_of.sql",
+    # Travel V2 AI 草案确认扩展既有请求账本，不改变模型推理或计费契约。
+    "backend/sql/migrations/162_travel_v2_ai_edit_pending_confirmation.sql",
 })
 
 

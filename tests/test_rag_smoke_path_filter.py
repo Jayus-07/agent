@@ -198,6 +198,9 @@ def test_migration_classification_categories():
     assert _mod.classify_migration(
         "backend/sql/migrations/158_mcp_oauth_on_behalf_of.sql"
     ) == "non_ai"
+    assert _mod.classify_migration(
+        "backend/sql/migrations/162_travel_v2_ai_edit_pending_confirmation.sql"
+    ) == "non_ai"
 
 
 def test_model_price_monitor_changes_do_not_trigger_main_paid_smoke():

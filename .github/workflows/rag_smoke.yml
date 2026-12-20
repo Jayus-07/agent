@@ -427,6 +427,9 @@ jobs:
             backend/tests/test_rag_remote_mode.py \
             backend/tests/prompts/ \
             backend/tests/travel_v2/test_hotel_search_service.py \
+            backend/tests/travel_v2/test_ai_edit_drafts.py \
+            backend/tests/travel_v2/test_trip_ai_edit.py \
+            backend/tests/travel_v2/test_migration_registration.py \
             backend/tests/travel/test_rollinggo_hotel_provider.py \
             backend/tests/travel/test_negated_child_context.py \
             backend/tests/travel/test_schedule_travel_buffer.py \
