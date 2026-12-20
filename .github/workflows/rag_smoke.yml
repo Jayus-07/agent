@@ -257,15 +257,23 @@ jobs:
             backend/tests/evaluation/test_report_gate_verdict.py \
             backend/tests/evaluation/test_cli_compare.py \
             backend/tests/evaluation/test_dataset_enterprise_extensions.py \
+            backend/tests/evaluation/test_semantic_scorer.py \
             backend/tests/evaluation/test_rag_eval_trace_finalization.py \
             backend/tests/observability/test_evaluation_trace_sampling.py \
             backend/tests/observability/test_trace_writer_consumer_group.py \
             backend/tests/observability/test_gateway_log_ingest.py \
             backend/tests/customer_service/test_event_outbox.py \
             backend/tests/evaluation_v2/test_api_contract.py \
+            backend/tests/evaluation_v2/test_live_acceptance_modes.py \
+            backend/tests/evaluation_v2/test_planner_v2_execution.py \
             backend/tests/evaluation_v2/test_rag_query_type_preservation.py \
             backend/tests/evaluation_v2/test_review_quality.py \
+            backend/tests/evaluation_v2/test_imported_candidate_source_binding.py \
             backend/tests/evaluation_v2/test_runner_token_accounting.py \
+            backend/tests/evaluation_v2/test_midrun_timeout.py \
+            backend/tests/test_worker_topology.py \
+            backend/tests/test_admin_task_ops.py \
+            backend/tests/test_task_cancel_orphaned.py \
             tests/evaluation/test_cli_strict_gate_exit.py \
             tests/evaluation/test_release_gate_tier_samples.py \
             tests/evaluation/test_release_gate_adaptive.py \
@@ -501,6 +509,21 @@ jobs:
           MCP_WORKER_CONTROL_REDIS_URL: redis://127.0.0.1:6380/15
           MCP_WORKER_DELEGATION_TEST: "1"
         run: python -m pytest backend/tests/test_mcp_worker_revocation.py -q --no-cov
+
+      - name: Setup Node for evaluation review UI regression
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend-admin/package-lock.json
+
+      - name: Install locked admin UI dependencies
+        working-directory: frontend-admin
+        run: npm ci --prefer-offline
+
+      - name: Evaluation evidence-anchor review regression
+        working-directory: frontend-admin
+        run: npm test -- src/components/workbench/evaluation/DatasetManagementDrawers.test.ts src/components/workbench/evaluation/proto/RunsTab.test.tsx
 
       - name: Declare skipped real-API scope
         env:
