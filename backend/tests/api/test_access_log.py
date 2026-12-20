@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -86,6 +87,40 @@ def test_skips_options_and_probe_paths(caplog, app):
     client.get("/health")
     client.get("/metrics")
     assert _access_lines(caplog) == []
+
+
+def test_mcp_oauth_authorization_query_is_redacted(caplog, app):
+    caplog.set_level(logging.INFO, logger="rag_system")
+    client = TestClient(app)
+    client.get(
+        "/auth/oauth/authorize",
+        params={"state": "private-state", "code_challenge": "private-challenge"},
+    )
+    client.get(
+        "/login",
+        params={
+            "redirect": "/api/auth/oauth/authorize?state=private-state"
+            "&code_challenge=private-challenge",
+        },
+    )
+
+    lines = _access_lines(caplog)
+    assert len(lines) == 2
+    assert "GET /auth/oauth/authorize?[redacted]" in lines[0]
+    assert "GET /login?[redacted]" in lines[1]
+    assert "private-state" not in lines[0]
+    assert "private-challenge" not in lines[0]
+    assert all("private-state" not in line for line in lines)
+    assert all("private-challenge" not in line for line in lines)
+
+
+def test_uvicorn_raw_access_logs_are_disabled_for_the_application():
+    root = Path(__file__).resolve().parents[3]
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    server = (root / "backend" / "app" / "server.py").read_text(encoding="utf-8")
+
+    assert "--no-access-log" in dockerfile
+    assert "access_log=False" in server
 
 
 def test_short_circuited_responses_still_logged(caplog, app):
