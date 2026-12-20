@@ -51,7 +51,7 @@ it('shows loading, allowlisted details and a trace link after successful executi
     expect(dialog.textContent).toContain('Expected answer')
     expect(dialog.textContent).toContain('Evidence snippet')
     expect(dialog.textContent).not.toContain('PRIVATE_FIXTURE')
-    expect(dialog.querySelector('a')?.getAttribute('href')).toBe('/observability/monitoring?tab=traces&q=abcdef012345')
+    expect(dialog.querySelector('a')?.getAttribute('href')).toBe('/observability/traces/abcdef012345?returnTo=%2Fevaluations%2Fcenter%3Ftab%3Druns%26run%3Drun-1%26view%3Dhistory')
   })
 })
 
@@ -118,7 +118,7 @@ it('shows Planner constraints, generated plan summary and the reason a model pla
     expect(dialog.textContent).toContain('rag.search')
     expect(dialog.textContent).toContain('模型计划不符合题集约束')
     expect(dialog.textContent).toContain('执行已完成，但未达到评测标准。')
-    expect(dialog.querySelector('a')?.getAttribute('href')).toBe('/observability/monitoring?tab=traces&q=trace-planner-case')
+    expect(dialog.querySelector('a')?.getAttribute('href')).toBe('/observability/traces/trace-planner-case?returnTo=%2Fevaluations%2Fcenter%3Ftab%3Druns%26run%3Drun-1%26view%3Dhistory')
     expect(dialog.textContent).not.toContain('模型回答')
   })
 })

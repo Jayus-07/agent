@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { evaluationService, type EvaluationV2RunCaseDetail } from '@/api/evaluation'
 import { ApiError } from '@/api/client'
+import { buildEvaluationTraceHref } from '@/lib/observability/traceNavigation'
 import { StatusBadge, TableWrap, Td, Th, ctl } from './proto/evalUi'
 
 const RAG_QUERY_TYPE_LABELS: Record<string, string> = {
@@ -91,7 +92,7 @@ function MetricsTable({ title, items }: { title: string; items: Array<[string, u
   </section>
 }
 
-function PartialCaseDetailContent({ detail }: { detail: EvaluationV2RunCaseDetail }) {
+function PartialCaseDetailContent({ detail, runId }: { detail: EvaluationV2RunCaseDetail; runId: string }) {
   const status = String(detail.result.status).toLowerCase()
   const trace = typeof detail.trace_id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(detail.trace_id)
     ? detail.trace_id
@@ -111,14 +112,14 @@ function PartialCaseDetailContent({ detail }: { detail: EvaluationV2RunCaseDetai
     <MetricsTable title="已保存的评分" items={Object.entries(detail.result.metrics || {})} />
     {trace
       ? <p className="break-all text-xs text-text-muted">Trace：
-        <a className="ml-1 text-accent hover:underline" href={'/observability/monitoring?tab=traces&q=' + encodeURIComponent(trace)}>{trace}</a>
+        <a className="ml-1 text-accent hover:underline" href={buildEvaluationTraceHref(runId, trace)}>{trace}</a>
       </p>
       : <p className="text-xs text-text-muted">此用例没有可查看的 Trace。</p>}
   </div>
 }
 
-function CaseDetailContent({ detail, caseStatus }: { detail: EvaluationV2RunCaseDetail; caseStatus?: string }) {
-  if (detail.partial) return <PartialCaseDetailContent detail={detail} />
+function CaseDetailContent({ detail, caseStatus, runId }: { detail: EvaluationV2RunCaseDetail; caseStatus?: string; runId: string }) {
+  if (detail.partial) return <PartialCaseDetailContent detail={detail} runId={runId} />
 
   const runCase = asRecord(detail.case_snapshot)
   const caseInput = asRecord(runCase.input)
@@ -236,7 +237,7 @@ function CaseDetailContent({ detail, caseStatus }: { detail: EvaluationV2RunCase
     {executionFailed ? <p role="alert" className="rounded-md border border-amber-200 p-3 text-xs">执行未完成，未得出质量结论。{trace ? "可查看 Trace 定位原因。" : "可重新运行，或联系管理员确认原因。"}</p> : status === "fail" && <p className="text-xs text-text-muted">执行已完成，但未达到评测标准。</p>}
 
     {trace ? <p className="break-all text-xs text-text-muted">Trace：
-      <a className="ml-1 text-accent hover:underline" href={`/observability/monitoring?tab=traces&q=${encodeURIComponent(trace)}`}>{trace}</a>
+      <a className="ml-1 text-accent hover:underline" href={buildEvaluationTraceHref(runId, trace)}>{trace}</a>
     </p> : <p className="text-xs text-text-muted">此用例没有可查看的 Trace。</p>}
   </div>
 }
@@ -327,7 +328,7 @@ export default function EvaluationV2RunCaseDetailButton({ runId, caseId, caseSta
               <button type="button" className={ctl} onClick={() => setOpen(false)}>返回运行详情</button>
             </div>
           </div>}
-          {detailQuery.data && <CaseDetailContent detail={detailQuery.data} caseStatus={caseStatus} />}
+          {detailQuery.data && <CaseDetailContent detail={detailQuery.data} caseStatus={caseStatus} runId={runId} />}
         </div>
       </section>
     </div>
