@@ -52,6 +52,10 @@ powershell -NoProfile -File scripts/worktree_lifecycle.ps1 `
 
 评测逐题产物在本机共享 Git worktree 的主仓库 `data/eval_runs` 下保存。`devctl.bat` 会自动把该目录同时挂载给 API 和 Worker，宿主 CLI 也会写入同一目录；如需使用其他目录，可在启动 `devctl.bat` 前设置 `EVAL_RUNS_HOST_DIR`。
 
+### API 主模型启动预热
+
+Agent API 默认会在启动约 5 秒后安排一次主模型预热，以吸收供应商冷启动延迟。隔离测试可设置 `MAIN_LLM_WARMUP_ENABLED=false`，关闭这次后台预热；未设置时保持开启。该开关只影响启动预热，不会阻止业务请求调用模型，也不能替代服务器出站防火墙。
+
 ## 本地专项模型服务（embedding / rerank）
 
 管理端专项绑定指向本机推理服务（127.0.0.1:8088，容器内经
