@@ -950,6 +950,11 @@ def _record(conn, filename: str, sql: str, status: str, *, commit: bool = True) 
         conn.commit()
 
 
+def record_skipped_migration(conn, filename: str, sql: str) -> None:
+    """按正式迁移台账记录由应用运行时负责的跳过项。"""
+    _record(conn, filename, sql, "skipped")
+
+
 # ──────────────────────────────────────────────────────────── 库 / 角色
 def ensure_database(admin, dbname: str, *, do_create: bool) -> str:
     with admin.cursor() as cur:
@@ -1255,8 +1260,7 @@ def main() -> int:
                         continue
                     if name in RUNTIME_MANAGED_MIGRATIONS:
                         sql = (MIGRATIONS_DIR / name).read_text(encoding="utf-8")
-                        _record(conn, name, sql, "skipped")
-                        conn.commit()
+                        record_skipped_migration(conn, name, sql)
                         print(f"[init_db]   = {name}: skipped — "
                               f"{RUNTIME_MANAGED_MIGRATIONS[name]}")
                         continue
