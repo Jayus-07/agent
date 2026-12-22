@@ -13,6 +13,7 @@ def test_memory_profile_and_extraction_migrations_are_registered_in_order():
     session_tenant = "092_chat_session_tenant_scope.sql"
     product_scope = "143_memory_product_scope.sql"
     time_validity = "145_memory_time_validity.sql"
+    failure_history = "161_agent_failed_attempt_history.sql"
 
     assert MIGRATION_TARGETS[profile] == "memory"
     assert MIGRATION_TARGETS[outbox] == "memory"
@@ -29,3 +30,5 @@ def test_memory_profile_and_extraction_migrations_are_registered_in_order():
     assert names.index(langchain_messages) < names.index(session_tenant)
     assert names.index(session_tenant) < names.index(product_scope)
     assert names.index(product_scope) < names.index(time_validity)
+    assert MIGRATION_TARGETS[failure_history] == "memory"
+    assert names.index(time_validity) < names.index(failure_history)

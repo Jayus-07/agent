@@ -125,6 +125,7 @@ function emptyStreamState(): Partial<ChatState> {
 export const useChatStore = create<ChatState>((set, get) => {
   // 异步历史恢复期间可能发生多次导航；版本号可识别切走后又切回的过期响应。
   let sessionNavigationVersion = 0
+  const pendingHistory = new Map<string, symbol>()
   const initialSession = createSession()
   return {
     sessions: [initialSession],
@@ -185,6 +186,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
 
     deleteSession: (id) => {
+      pendingHistory.delete(id)
       if (get().currentId === id) sessionNavigationVersion += 1
       set((state) => {
         const remaining = state.sessions.filter((s) => s.id !== id)
@@ -387,11 +389,14 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     // —— 从后端加载持久化会话历史消息 ——
     loadHistory: async (sessionId: string) => {
+      const token = Symbol()
+      pendingHistory.set(sessionId, token)
       const loadingFromId = get().currentId
       const loadingNavigationVersion = sessionNavigationVersion
       try {
         const { getSessionMessages } = await import('@/api/memory')
         const msgs = await getSessionMessages(sessionId)
+        if (pendingHistory.get(sessionId) !== token) return
         if (sessionNavigationVersion === loadingNavigationVersion
             && get().currentId === loadingFromId) set({ historyError: null })
         if (!msgs || msgs.length === 0) return
@@ -399,7 +404,24 @@ export const useChatStore = create<ChatState>((set, get) => {
         // 历史双写修复：旧数据每轮问答被前端+后端各存了一次，且中止轮次会留下空回答。
         // 恢复时过滤空气泡 + 对连续同角色同内容的消息去重，避免 UI 和上下文出现重复
         const restored: Message[] = []
+        const seenFailures = new Set<string>()
         for (const m of msgs) {
+          if (m.failure_status !== undefined) {
+            if (m.role !== 'assistant' || typeof m.id !== 'string'
+                || !/^failed-[a-f0-9]{64}$/.test(m.id)
+                || seenFailures.has(m.id)
+                || (m.failure_status !== 'timeout' && m.failure_status !== 'unavailable'
+                    && m.failure_status !== 'failed')) continue
+            seenFailures.add(m.id)
+            restored.push({
+              id: m.id,
+              role: 'assistant',
+              content: '',
+              restoredFailure: m.failure_status,
+              timestamp: m.created_at ? new Date(m.created_at).getTime() : Date.now(),
+            })
+            continue
+          }
           const content = typeof m.content === 'string' ? m.content : ''
           if (m.role === 'assistant' && !content.trim()) continue
           const prev = restored[restored.length - 1]
@@ -473,8 +495,12 @@ export const useChatStore = create<ChatState>((set, get) => {
         // 不再静默：记忆库故障必须留下痕迹，否则历史消息凭空消失且无从排查
         if (sessionNavigationVersion === loadingNavigationVersion
             && get().currentId === loadingFromId) {
-          set({ historyError: e instanceof Error ? e.message : '加载历史消息失败' })
+          if (pendingHistory.get(sessionId) === token) {
+            set({ historyError: e instanceof Error ? e.message : '加载历史消息失败' })
+          }
         }
+      } finally {
+        if (pendingHistory.get(sessionId) === token) pendingHistory.delete(sessionId)
       }
     },
 

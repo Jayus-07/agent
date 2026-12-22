@@ -548,3 +548,32 @@ describe('attachTrace — 完成态快照固化（#3）', () => {
     expect(msgs[0].trace).toBeUndefined()
   })
 })
+
+describe('display-only failure history', () => {
+  const key = 'failed-' + 'a'.repeat(64)
+  const failure = { id: key, role: 'assistant', failure_status: 'unavailable',
+    content: 'private debug text', trace_id: 'private trace' }
+
+  it('restores typed failure once without leaking raw content or hiding a successful reply', async () => {
+    mockedGetMessages.mockResolvedValue([
+      failure, failure, { ...failure, id: 'failed-' + 'b'.repeat(64), failure_status: 'invalid' },
+      { role: 'assistant', content: 'A later successful reply' },
+    ])
+    await useChatStore.getState().loadHistory('local1')
+    const messages = useChatStore.getState().sessions[0].messages
+    expect(messages).toHaveLength(2)
+    expect(messages[0]).toMatchObject({ id: key, role: 'assistant', content: '', restoredFailure: 'unavailable' })
+    expect(messages[0].trace_id).toBeUndefined()
+    expect(messages[1].content).toBe('A later successful reply')
+  })
+
+  it('does not resurrect deleted session from a late history response', async () => {
+    let complete!: (value: unknown[]) => void
+    mockedGetMessages.mockReturnValue(new Promise((resolve) => { complete = resolve }))
+    const pending = useChatStore.getState().loadHistory('local1')
+    useChatStore.getState().deleteSession('local1')
+    complete([failure])
+    await pending
+    expect(useChatStore.getState().sessions.some((session) => session.id === 'local1')).toBe(false)
+  })
+})

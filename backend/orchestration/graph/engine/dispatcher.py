@@ -138,6 +138,23 @@ class EventDispatcher:
         except Exception:
             logger.debug("[GraphRunner] trace 收尾失败", exc_info=True)
 
+    def _record_failed_attempt(self, error_code: str) -> None:
+        if (not self.persist_memory or self.product_id != "agent"
+                or (self.ctx.get("cs_context_snapshot") or {}).get("conversation_id")
+                or (self.stop_event is not None and self.stop_event.is_set())):
+            return
+        try:
+            trace_id = str(getattr(self.trace, "id", "") or "")
+            self.memory.record_failed_attempt(
+                self.product_session_id, user_id=self.user_id, tenant_id=self.tenant_id,
+                product=self.product_id,
+                request_id=str(getattr(self.trace, "request_id", "") or trace_id),
+                trace_id=trace_id, error_code=error_code,
+            )
+        except Exception:
+            # Failure-history persistence must never suppress the terminal event.
+            logger.warning("[GraphRunner] Failed to record attempt history")
+
     def dispatch(self) -> Generator[dict, None, None]:
         """执行事件消费主循环并生成终态。"""
         try:
@@ -145,6 +162,14 @@ class EventDispatcher:
                 kind, evt = self.merged_q.get()
                 if kind == "done":
                     break
+                if evt.get("event") == "error" and self.ctx.get("worker_error"):
+                    data = dict(evt.get("data") or {})
+                    error_code = self.ctx.get("worker_error_code") or str(data.get("code") or "")
+                    self.finalize_trace("error", {"error": "graph_failed"}, error_code=error_code)
+                    self._record_failed_attempt(error_code)
+                    data["trace_id"] = self.trace.id
+                    yield {**evt, "data": data}
+                    return
                 yield evt
 
             # ── 收尾：检查用户中断 ──
@@ -178,10 +203,9 @@ class EventDispatcher:
 
             # ── 收尾：后台图执行报错 ──
             if self.ctx["worker_error"]:
-                self.finalize_trace(
-                    "error", {"error": "graph_failed"},
-                    error_code=self.ctx.get("worker_error_code") or "",
-                )
+                error_code = self.ctx.get("worker_error_code") or ""
+                self.finalize_trace("error", {"error": "graph_failed"}, error_code=error_code)
+                self._record_failed_attempt(error_code)
                 return
 
             # ── 收尾：后台任务移交 ──
@@ -323,12 +347,14 @@ class EventDispatcher:
             self.finalize_trace("cancelled", {"reason": "user_abort"})
         except (asyncio.TimeoutError, TimeoutError) as e:
             logger.error(f"[GraphRunner] 生成器路径执行超时: {e}", exc_info=True)
-            yield sse_error_event(e)
             self.finalize_trace("error", {"error": "timeout"}, error_code="TIMEOUT")
+            self._record_failed_attempt("TIMEOUT")
+            yield sse_error_event(e, trace_id=self.trace.id)
         except Exception as e:
             logger.error(f"[GraphRunner] 流式执行失败: {e}", exc_info=True)
             event, error_code = _runner_error_event(e)
-            yield event
             self.finalize_trace(
                 "error", {"error": error_code.lower()}, error_code=error_code,
             )
+            self._record_failed_attempt(error_code)
+            yield {**event, "data": {**event["data"], "trace_id": self.trace.id}}

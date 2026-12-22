@@ -1,0 +1,372 @@
+# 企业助手单槽隔离运行栈（同版候选 8b8903d + failure-history-20261207）
+#
+# 设计边界：
+# 1. 复用既有本机后端候选镜像 sha256:4100ccb4...（8b8903d 发布镜像 + 8 个候选文件层，含 161 迁移与 scripts/init_db.py），无需重建；
+# 2. 独立 Compose 项目名、独立网络、独立全新命名卷；不触碰共享栈 agent、不触碰 eval-acc-b1 或旅游槽；
+# 3. 仅 127.0.0.1 绑定无冲突端口（APISIX 18496 / app 18497 / rag-service 18498），PG/Redis 仅栈内通信；
+# 4. 配套宿主机 Windows loopback 前端 BFF（frontend/.next/standalone/server.js，BUILD_ID=qWEJ-0SWXqv1c2LSppF47）监听 127.0.0.1:18495，API_URL=http://127.0.0.1:18496；
+# 5. 本文件不内置任何密钥值；全部必需凭据变量由外部隔离 env 文件（仅在启动时传入 --env-file）提供。
+name: enterprise-qa-8b89
+
+networks:
+  ent-qa-net:
+    driver: bridge
+
+volumes:
+  ent_qa_pg_data:
+  ent_qa_redis_data:
+  ent_qa_auth_redis_data:
+  ent_qa_redis_broker_data:
+  ent_qa_app_data:
+  ent_qa_app_cache:
+
+x-candidate-backend: &candidate-backend
+  # 2026-12-07 已验证本地候选后端镜像（org.opencontainers.image.revision=8b8903dcc595...，label agent.acceptance.patch=enterprise-failure-history-20261207）
+  image: sha256:4100ccb42a3766821f31d806111792c855af33f61adb1ac36b566cbe20c816f7
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      - POSTGRES_DB=agent_memory
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=${PGPASSWORD:?PGPASSWORD is required}
+    command:
+      - postgres
+      - -c
+      - idle_session_timeout=600000
+      - -c
+      - idle_in_transaction_session_timeout=300000
+    volumes:
+      - ent_qa_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d agent_memory"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [ent-qa-net]
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: { memory: 512m, cpus: "1.0" }
+
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --requirepass
+      - "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    volumes:
+      - ent_qa_redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping 2>/dev/null | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [ent-qa-net]
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: { memory: 192m, cpus: "0.5" }
+
+  auth-redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --maxmemory
+      - 96mb
+      - --maxmemory-policy
+      - noeviction
+      - --requirepass
+      - "${AUTH_REDIS_PASSWORD:?AUTH_REDIS_PASSWORD is required}"
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+    environment:
+      - AUTH_REDIS_PASSWORD=${AUTH_REDIS_PASSWORD:?AUTH_REDIS_PASSWORD is required}
+    volumes:
+      - ent_qa_auth_redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$AUTH_REDIS_PASSWORD\" --no-auth-warning ping 2>/dev/null | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [ent-qa-net]
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: { memory: 128m, cpus: "0.5" }
+
+  redis-broker:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --maxmemory
+      - 96mb
+      - --maxmemory-policy
+      - noeviction
+      - --requirepass
+      - "${REDIS_BROKER_PASSWORD:?REDIS_BROKER_PASSWORD is required}"
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+    environment:
+      - REDIS_PASSWORD=${REDIS_BROKER_PASSWORD:?REDIS_BROKER_PASSWORD is required}
+    volumes:
+      - ent_qa_redis_broker_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping 2>/dev/null | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [ent-qa-net]
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: { memory: 128m, cpus: "0.5" }
+
+  db-migrate:
+    <<: *candidate-backend
+    command: ["python", "scripts/init_db.py"]
+    environment:
+      - PGHOST=postgres
+      - PGPORT=5432
+      - PGUSER=postgres
+      - PGPASSWORD=${PGPASSWORD:?PGPASSWORD is required}
+      - MEMORY_PGDATABASE=agent_memory
+      - BUSINESS_PGDATABASE=agent_business
+      - PG_READONLY_USER=agent_readonly
+      - PG_READONLY_PASSWORD=${PG_READONLY_PASSWORD:?PG_READONLY_PASSWORD is required}
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [ent-qa-net]
+    deploy:
+      resources:
+        limits: { memory: 512m, cpus: "0.5" }
+
+  rag-service:
+    <<: *candidate-backend
+    command: ["python", "-m", "uvicorn", "backend.services.rag_server:app", "--host", "0.0.0.0", "--port", "8090", "--timeout-graceful-shutdown", "600"]
+    ports:
+      - "127.0.0.1:18498:8090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - RAG_MODE=local
+      - ENV_MODE=cloud
+      - PGHOST=postgres
+      - PGPORT=5432
+      - PGDATABASE=agent_memory
+      - PGUSER=postgres
+      - PGPASSWORD=${PGPASSWORD:?PGPASSWORD is required}
+      - OBS_DB_PGDATABASE=agent_memory
+      - OBS_DB_PG_TABLE_PREFIX=
+      - REDIS_ENABLED=true
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_BROKER_PASSWORD:?REDIS_BROKER_PASSWORD is required}@redis-broker:6379/1
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_BROKER_PASSWORD:?REDIS_BROKER_PASSWORD is required}@redis-broker:6379/2
+      - SECRETS_ENCRYPTION_KEY=${SECRETS_ENCRYPTION_KEY:?SECRETS_ENCRYPTION_KEY is required}
+      - RAG_DATA_DIR=/app/data
+      - LOG_FORMAT=json
+      - NO_PROXY=localhost,127.0.0.1,host.docker.internal,postgres,redis,auth-redis,redis-broker,app,rag-service,apisix
+    volumes:
+      - ent_qa_app_data:/app/data
+      - ent_qa_app_cache:/app/.cache
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 45s
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redis-broker:
+        condition: service_healthy
+    networks: [ent-qa-net]
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: { memory: 1g, cpus: "1.0" }
+
+  rag-index-worker:
+    <<: *candidate-backend
+    command:
+      [
+        "celery", "-A", "backend.workers.agent_worker", "worker",
+        "--loglevel=info", "-Q", "rag_index",
+        "--concurrency=1", "-n", "rag-index-worker@%h",
+      ]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - RAG_MODE=local
+      - ENV_MODE=cloud
+      - PGHOST=postgres
+      - PGPORT=5432
+      - PGDATABASE=agent_memory
+      - PGUSER=postgres
+      - PGPASSWORD=${PGPASSWORD:?PGPASSWORD is required}
+      - OBS_DB_PGDATABASE=agent_memory
+      - OBS_DB_PG_TABLE_PREFIX=
+      - REDIS_ENABLED=true
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_BROKER_PASSWORD:?REDIS_BROKER_PASSWORD is required}@redis-broker:6379/1
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_BROKER_PASSWORD:?REDIS_BROKER_PASSWORD is required}@redis-broker:6379/2
+      - SECRETS_ENCRYPTION_KEY=${SECRETS_ENCRYPTION_KEY:?SECRETS_ENCRYPTION_KEY is required}
+      - RAG_SERVICE_URL=http://rag-service:8090
+      - RAG_DATA_DIR=/app/data
+      - EMBED_BATCH_CONCURRENCY=1
+      - METADATA_CASCADE_ENABLED=false
+      - METADATA_CLASSIFIER_ENABLED=false
+      - LOG_FORMAT=json
+      - NO_PROXY=localhost,127.0.0.1,host.docker.internal,postgres,redis,auth-redis,redis-broker,app,rag-service,apisix
+    volumes:
+      - ent_qa_app_data:/app/data
+      - ent_qa_app_cache:/app/.cache
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A backend.workers.agent_worker inspect ping -d rag-index-worker@$$(hostname) --timeout 10 | grep -q pong"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redis-broker:
+        condition: service_healthy
+      rag-service:
+        condition: service_healthy
+    networks: [ent-qa-net]
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: { memory: 1g, cpus: "1.0" }
+
+  app:
+    <<: *candidate-backend
+    ports:
+      - "127.0.0.1:18497:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - ENV_MODE=cloud
+      - PGHOST=postgres
+      - PGPORT=5432
+      - PGDATABASE=agent_memory
+      - PGUSER=postgres
+      - PGPASSWORD=${PGPASSWORD:?PGPASSWORD is required}
+      - BUSINESS_PGDATABASE=agent_business
+      - PG_READONLY_USER=agent_readonly
+      - PG_READONLY_PASSWORD=${PG_READONLY_PASSWORD:?PG_READONLY_PASSWORD is required}
+      - OBS_DB_PGDATABASE=agent_memory
+      - OBS_DB_PG_TABLE_PREFIX=
+      - TRACE_PG_MIRROR_ENABLED=false
+      - REDIS_ENABLED=true
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
+      - AUTH_REDIS_ENABLED=true
+      - AUTH_REDIS_URL=redis://:${AUTH_REDIS_PASSWORD:?AUTH_REDIS_PASSWORD is required}@auth-redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_BROKER_PASSWORD:?REDIS_BROKER_PASSWORD is required}@redis-broker:6379/1
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_BROKER_PASSWORD:?REDIS_BROKER_PASSWORD is required}@redis-broker:6379/2
+      # 认证与加密（fail-closed；与本栈 apisix 共用隔离密钥，绝不绕过鉴权）
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
+      - JWT_ISSUER=agent-platform
+      - IDENTITY_SOURCE=header
+      - GATEWAY_TRUST_SECRET=${GATEWAY_TRUST_SECRET:?GATEWAY_TRUST_SECRET is required}
+      - API_KEY=${API_KEY:?API_KEY is required}
+      - ALLOW_UNAUTHENTICATED=false
+      - SECRETS_ENCRYPTION_KEY=${SECRETS_ENCRYPTION_KEY:?SECRETS_ENCRYPTION_KEY is required}
+      # 仅启用企业助手主域与 RAG，不接管客服/旅游/Kafka
+      - CS_ENABLED=false
+      - TRAVEL_ENABLED=false
+      - TRAVEL_CHECKPOINTER_ENABLED=false
+      - KAFKA_ENABLED=false
+      - KAFKA_CONSUMER_ENABLED=false
+      - CS_DEMO_MODE=false
+      - CS_REFUND_REQUEST_MODE=disabled
+      # 合成账号默认无充值余额；显式采用 off 避免预算门禁阻断，但保留全套鉴权与 Trace
+      - LLM_BUDGET_MODE=${LLM_BUDGET_MODE:-off}
+      - RAG_MODE=remote
+      - RAG_SERVICE_URL=http://rag-service:8090
+      - RAG_REINDEX_ASYNC_ENABLED=true
+      - RAG_DATA_DIR=/app/data
+      - LOG_FORMAT=json
+      - NO_PROXY=localhost,127.0.0.1,host.docker.internal,postgres,redis,auth-redis,redis-broker,app,rag-service,apisix
+    volumes:
+      - ent_qa_app_data:/app/data
+      - ent_qa_app_cache:/app/.cache
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      auth-redis:
+        condition: service_healthy
+      redis-broker:
+        condition: service_healthy
+      rag-service:
+        condition: service_healthy
+    networks: [ent-qa-net]
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: { memory: 768m, cpus: "1.0" }
+
+  apisix:
+    image: apache/apisix:3.13.0-debian
+    ports:
+      - "127.0.0.1:18496:9080"
+    volumes:
+      # 只读挂载本工作树 git 跟踪的 8b8903d APISIX 声明式配置，不引用主工作区或旧栈
+      - ../../../../../apisix/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
+      - ../../../../../apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+      - ../../../../../apisix/plugins:/usr/local/apisix/custom_plugins/apisix/plugins:ro
+    environment:
+      - GATEWAY_AUTH_MODE=enforce
+      - GATEWAY_SESSION_CHECK=enforce
+      - GATEWAY_TRUST_SECRET=${GATEWAY_TRUST_SECRET:?GATEWAY_TRUST_SECRET is required}
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
+      - JWT_ISSUER=agent-platform
+      - AUTH_REDIS_HOST=auth-redis
+      - AUTH_REDIS_PORT=6379
+      - AUTH_REDIS_PASSWORD=${AUTH_REDIS_PASSWORD:?AUTH_REDIS_PASSWORD is required}
+    depends_on:
+      auth-redis:
+        condition: service_healthy
+      app:
+        condition: service_healthy
+    networks: [ent-qa-net]
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: { memory: 256m, cpus: "0.5" }
