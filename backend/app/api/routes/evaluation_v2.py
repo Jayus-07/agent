@@ -38,6 +38,7 @@ from .evaluation_subroutes.schemas import (
     UnansweredIntake,
     EvidenceSearchCreate,
     EvalRunCreate,
+    LaunchCreate,
     ExperimentCreate,
     ExperimentRunAttach,
 )
@@ -94,6 +95,8 @@ from .evaluation_subroutes.evaluators import (
 )
 from .evaluation_subroutes.runs import (
     list_runs,
+    launch_eval_run,
+    list_launch_options,
     create_eval_run,
     get_eval_run,
     get_eval_run_results,
@@ -145,6 +148,7 @@ __all__ = [
     "UnansweredIntake",
     "EvidenceSearchCreate",
     "EvalRunCreate",
+    "LaunchCreate",
     "ExperimentCreate",
     "ExperimentRunAttach",
     "download_import_template",
@@ -177,6 +181,8 @@ __all__ = [
     "publish_suite_version",
     "get_domain_overview",
     "list_runs",
+    "launch_eval_run",
+    "list_launch_options",
     "create_eval_run",
     "get_eval_run",
     "get_eval_run_results",

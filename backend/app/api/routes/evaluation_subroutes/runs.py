@@ -87,6 +87,9 @@ async def create_eval_run(
     _role(actor, "super_admin")
     if identity.tenant_id != "default":
         raise HTTPException(403, "现有 Runner 与任务系统仅支持 default 租户，其他租户尚未迁移")
+    clean_note, note_changed = sanitize_candidate_payload(body.note.strip())
+    if note_changed:
+        raise HTTPException(422, "发起原因包含敏感值，请先脱敏")
     try:
         definition = await asyncio.to_thread(repository.get_run_definition, identity.tenant_id, str(body.suite_version_id))
         module = str(definition["module"])
@@ -234,6 +237,7 @@ async def create_eval_run(
         snapshot_json = {
             "schema_version": "evaluation.run.v2",
             "source": body.source,
+            "note": clean_note,
             "evaluation_mode": body.evaluation_mode,
             "request_fingerprint": request_fingerprint,
             "runner": "legacy-rag-v1" if is_rag else f"legacy-{module}-v1",
@@ -281,6 +285,71 @@ async def create_eval_run(
         task = await asyncio.to_thread(submit_v2_run, str(run["run_id"]), actor.actor)
         run = await asyncio.to_thread(repository.get_run, identity.tenant_id, str(run["run_id"]))
         return {"run": run, "task": task, "reused": False}
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _safe_error(exc)
+
+
+@router.get("/launch-options")
+async def list_launch_options(
+    module: str = Query(..., min_length=1, max_length=64),
+    identity: Identity = Depends(require_product_identity),
+    actor: OperatorIdentity = Depends(require_user_actor),
+):
+    """一页发起选项：按评测对象列出兼容的已发布题集版本（只读元数据）。"""
+    try:
+        items = await asyncio.to_thread(
+            repository.list_launch_dataset_versions, identity.tenant_id, module,
+        )
+        return {"items": items}
+    except Exception as exc:  # noqa: BLE001 — API 输出不泄漏数据库细节
+        _safe_error(exc)
+
+
+@router.post("/launch", status_code=202)
+async def launch_eval_run(
+    body: LaunchCreate,
+    identity: Identity = Depends(require_product_identity),
+    principal: Any = Depends(require_principal),
+    actor: OperatorIdentity = Depends(require_user_actor),
+):
+    """一页发起：对象 + 已发布题集版本 + 方式 → 后端安全绑定默认方案后走既有运行链路。
+
+    权限、租户、知识库授权、版本冻结、幂等去重全部由 create_eval_run 同路径执行，
+    此处只补充对象合法性、离线显式性与默认方案绑定。
+    """
+    _role(actor, "super_admin")
+    try:
+        module = require_supported_runner_module(body.module)
+        if module != "rag" and body.evaluation_mode != "offline":
+            raise HTTPException(422, "该评测对象只支持离线规则校验；在线方式仅 RAG 可显式选择")
+        clean_note, note_changed = sanitize_candidate_payload(body.note.strip())
+        if note_changed:
+            raise HTTPException(422, "发起原因包含敏感值，请先脱敏")
+        binding = await asyncio.to_thread(
+            repository.ensure_default_suite_version,
+            identity.tenant_id,
+            actor.actor,
+            module=module,
+            dataset_version_id=str(body.dataset_version_id),
+        )
+        run_body = EvalRunCreate(
+            suite_version_id=uuid.UUID(binding["suite_version_id"]),
+            source="eval-center-launch",
+            evaluation_mode=body.evaluation_mode,
+            kb_id=body.kb_id,
+            request_id=body.request_id,
+            subject_user_id=body.subject_user_id,
+            note=body.note,
+            prompt_versions=body.prompt_versions,
+        )
+        return await create_eval_run(
+            body=run_body,
+            identity=identity,
+            principal=principal,
+            actor=actor,
+        )
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001

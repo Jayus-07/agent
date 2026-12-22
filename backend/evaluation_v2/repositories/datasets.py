@@ -1164,3 +1164,273 @@ def publish_suite_version(
         return result
 
 
+# ── 一页发起：按对象列已发布题集版本 + 后端安全绑定默认方案 ──────────
+
+# 默认确定性评分器与自动方案的稳定标识；均为平台侧计划资产，
+# 不触碰用户数据集、候选与审核状态（发布不可变版本仍是正式审核入口）。
+_LAUNCH_EVALUATOR_KEY = "eval_center_answer_quality"
+_LAUNCH_SUITE_PREFIX = "eval_center_auto_"
+_LAUNCH_SUITE_LABELS = {
+    "rag": "RAG 检索问答",
+    "sql": "SQL 数据查询",
+    "cs": "客服对话",
+    "travel": "旅游行程",
+    "travel-provider": "旅游供应商",
+    "e2e": "端到端工作流",
+}
+
+
+def list_launch_dataset_versions(tenant_id: str, module: str) -> list[dict[str, Any]]:
+    """一页发起的兼容题集版本：只列该对象（业务域）已发布的不可变版本。"""
+    tenant_id = _tenant(tenant_id)
+    from backend.evaluation_v2.capabilities import require_supported_runner_module
+
+    module = require_supported_runner_module(module)
+    with _transaction(tenant_id) as (_conn, cur):
+        cur.execute(
+            """
+            SELECT d.dataset_id::text AS dataset_id, d.dataset_key, d.name,
+                   d.domain, dv.dataset_version_id::text AS dataset_version_id,
+                   dv.version, dv.published_at,
+                   COALESCE(jsonb_array_length(dv.manifest_json->'items'), 0) AS case_count,
+                   EXISTS (
+                       SELECT 1
+                       FROM evaluation_v2.eval_suite_versions AS sv
+                       JOIN evaluation_v2.eval_suites AS s
+                         ON s.tenant_id = sv.tenant_id AND s.suite_id = sv.suite_id
+                       WHERE sv.tenant_id = dv.tenant_id
+                         AND sv.dataset_version_id = dv.dataset_version_id
+                         AND sv.status = 'published' AND s.status = 'active'
+                         AND s.module = d.domain
+                         AND sv.minimum_valid_samples <= COALESCE(jsonb_array_length(dv.manifest_json->'items'), 0)
+                   ) AS has_compatible_suite
+            FROM evaluation_v2.eval_dataset_versions AS dv
+            JOIN evaluation_v2.eval_datasets AS d
+              ON d.tenant_id = dv.tenant_id AND d.dataset_id = dv.dataset_id
+            WHERE dv.tenant_id = %s AND dv.status = 'published'
+              AND d.status = 'active' AND d.domain = %s
+            ORDER BY dv.published_at DESC NULLS LAST, dv.version DESC,
+                     dv.dataset_version_id DESC
+            """,
+            (tenant_id, module),
+        )
+        return [_dict(row) for row in cur.fetchall()]
+
+
+def ensure_default_suite_version(
+    tenant_id: str,
+    actor: str,
+    *,
+    module: str,
+    dataset_version_id: str,
+) -> dict[str, Any]:
+    """为「对象 + 已发布题集版本」找到或安全绑定一个可运行默认方案。
+
+    复用优先：已有绑定同一题集版本、最小样本量可行的已发布方案直接返回；
+    否则创建/追加平台侧默认方案版本并发布（只写方案与评分器资产，
+    不发布用户数据集、不改候选与审核、不生成运行历史）。
+    """
+    tenant_id = _tenant(tenant_id)
+    from backend.evaluation_v2.capabilities import require_supported_runner_module
+
+    module = require_supported_runner_module(module)
+    suite_key = f"{_LAUNCH_SUITE_PREFIX}{module}"
+    suite_label = _LAUNCH_SUITE_LABELS.get(module, module)
+    with _transaction(tenant_id) as (_conn, cur):
+        # 1) 题集版本必须已发布，且业务域与对象一致（发布不可变版本仍是前置条件）。
+        cur.execute(
+            """
+            SELECT dv.dataset_version_id::text AS dataset_version_id,
+                   dv.version AS dataset_version, d.dataset_id::text AS dataset_id,
+                   d.name AS dataset_name, d.domain,
+                   COALESCE(jsonb_array_length(dv.manifest_json->'items'), 0) AS case_count
+            FROM evaluation_v2.eval_dataset_versions AS dv
+            JOIN evaluation_v2.eval_datasets AS d
+              ON d.tenant_id = dv.tenant_id AND d.dataset_id = dv.dataset_id
+            WHERE dv.tenant_id = %s AND dv.dataset_version_id = %s
+              AND dv.status = 'published'
+            FOR SHARE OF dv, d
+            """,
+            (tenant_id, dataset_version_id),
+        )
+        dataset = _dict(cur.fetchone())
+        if not dataset:
+            raise RepositoryNotFoundError("已发布题集版本不存在")
+        if str(dataset["domain"]) != module:
+            raise ValueError("题集业务域与所选评测对象不一致")
+
+        # 2) 复用：同对象已发布方案绑定该题集版本且样本量可行。
+        cur.execute(
+            """
+            SELECT sv.suite_version_id::text AS suite_version_id,
+                   sv.version AS suite_version, s.suite_id::text AS suite_id,
+                   s.name AS suite_name, sv.minimum_valid_samples
+            FROM evaluation_v2.eval_suite_versions AS sv
+            JOIN evaluation_v2.eval_suites AS s
+              ON s.tenant_id = sv.tenant_id AND s.suite_id = sv.suite_id
+            WHERE sv.tenant_id = %s AND sv.dataset_version_id = %s
+              AND sv.status = 'published' AND s.status = 'active'
+              AND s.module = %s
+            ORDER BY sv.created_at DESC, sv.suite_version_id DESC
+            """,
+            (tenant_id, dataset_version_id, module),
+        )
+        for candidate in (_dict(row) for row in cur.fetchall()):
+            if int(candidate["minimum_valid_samples"]) <= int(dataset["case_count"]):
+                return {**candidate, "dataset_version_id": dataset_version_id, "reused": True}
+
+        # 3) 默认确定性评分器：优先复用任一已发布 deterministic 版本；
+        #    没有才创建平台默认版本（配置为空 = 运行时按模块解析 adapter）。
+        cur.execute(
+            """
+            SELECT evaluator_version_id::text AS evaluator_version_id
+            FROM evaluation_v2.eval_evaluator_versions
+            WHERE tenant_id = %s AND evaluator_kind = 'deterministic'
+              AND status = 'published'
+            ORDER BY (evaluator_key = %s) DESC, created_at DESC
+            LIMIT 1
+            """,
+            (tenant_id, _LAUNCH_EVALUATOR_KEY),
+        )
+        evaluator_row = _dict(cur.fetchone())
+        if evaluator_row:
+            evaluator_version_id = str(evaluator_row["evaluator_version_id"])
+        else:
+            rubric_hash = content_hash({
+                "evaluator_key": _LAUNCH_EVALUATOR_KEY, "version": "1.0.0",
+                "kind": "deterministic", "config": {},
+            })
+            cur.execute(
+                """
+                INSERT INTO evaluation_v2.eval_evaluator_versions
+                    (tenant_id, evaluator_key, version, evaluator_kind, config_json,
+                     rubric_hash, created_by)
+                VALUES (%s, %s, '1.0.0', 'deterministic', '{}'::jsonb, %s, %s)
+                RETURNING evaluator_version_id::text
+                """,
+                (tenant_id, _LAUNCH_EVALUATOR_KEY, rubric_hash, actor),
+            )
+            evaluator_version_id = str(cur.fetchone()["evaluator_version_id"])
+            cur.execute(
+                """
+                UPDATE evaluation_v2.eval_evaluator_versions
+                SET status = 'published', published_by = %s, published_at = now()
+                WHERE tenant_id = %s AND evaluator_version_id = %s::uuid
+                  AND status = 'draft'
+                """,
+                (actor, tenant_id, evaluator_version_id),
+            )
+            _record_audit(
+                cur, tenant_id, actor, "evaluator.version_published", "evaluator_version",
+                evaluator_version_id, after_hash=rubric_hash,
+                details={"source": "launch-default-binding"},
+            )
+
+        # 4) 平台默认方案行（按模块一条，跨题集版本追加）；FOR UPDATE 串行化版本分配。
+        cur.execute(
+            """
+            SELECT suite_id::text AS suite_id, name
+            FROM evaluation_v2.eval_suites
+            WHERE tenant_id = %s AND suite_key = %s AND status = 'active'
+            FOR UPDATE
+            """,
+            (tenant_id, suite_key),
+        )
+        suite_row = _dict(cur.fetchone())
+        if suite_row:
+            suite_id = str(suite_row["suite_id"])
+        else:
+            cur.execute(
+                """
+                INSERT INTO evaluation_v2.eval_suites
+                    (tenant_id, suite_key, name, module, created_by)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING suite_id::text
+                """,
+                (tenant_id, suite_key, f"评测中心一页发起 · {suite_label}", module, actor),
+            )
+            suite_id = str(cur.fetchone()["suite_id"])
+            _record_audit(
+                cur, tenant_id, actor, "suite.created", "suite", suite_id,
+                details={"source": "launch-default-binding", "module": module},
+            )
+
+        # 5) 追加并发布默认方案版本：全量选题 + 明确门禁策略，最小样本量 1。
+        cur.execute(
+            """
+            SELECT COUNT(*) AS version_count
+            FROM evaluation_v2.eval_suite_versions
+            WHERE tenant_id = %s AND suite_id = %s::uuid
+            """,
+            (tenant_id, suite_id),
+        )
+        next_version = f"1.{int(cur.fetchone()['version_count']) + 1}.0"
+        evaluator_versions = [{
+            "evaluator_version_id": evaluator_version_id,
+            "binding": "answer_quality",
+        }]
+        metric_policy = {"min_pass_rate": 0.95}
+        cur.execute(
+            """
+            SELECT content_hash FROM evaluation_v2.eval_dataset_versions
+            WHERE tenant_id = %s AND dataset_version_id = %s::uuid
+            """,
+            (tenant_id, dataset_version_id),
+        )
+        dataset_hash = str(cur.fetchone()["content_hash"])
+        suite_config = {
+            "suite_key": suite_key,
+            "name": f"评测中心一页发起 · {suite_label}",
+            "module": module,
+            "dataset_version_id": dataset_version_id,
+            "version": next_version,
+            "case_selection": {},
+            "evaluator_versions": evaluator_versions,
+            "metric_policy": metric_policy,
+            "security_policy": {},
+            "minimum_valid_samples": 1,
+            "dataset_hash": dataset_hash,
+        }
+        digest = content_hash(suite_config)
+        cur.execute(
+            """
+            INSERT INTO evaluation_v2.eval_suite_versions
+                (tenant_id, suite_id, version, dataset_version_id, case_selection,
+                 evaluator_versions, metric_policy, security_policy,
+                 minimum_valid_samples, snapshot_hash)
+            VALUES (%s, %s::uuid, %s, %s::uuid, '{}'::jsonb, %s::jsonb,
+                    %s::jsonb, '{}'::jsonb, 1, %s)
+            RETURNING suite_version_id::text
+            """,
+            (
+                tenant_id, suite_id, next_version, dataset_version_id,
+                canonical_json(evaluator_versions), canonical_json(metric_policy), digest,
+            ),
+        )
+        suite_version_id = str(cur.fetchone()["suite_version_id"])
+        cur.execute(
+            """
+            UPDATE evaluation_v2.eval_suite_versions
+            SET status = 'published', published_by = %s, published_at = now()
+            WHERE tenant_id = %s AND suite_version_id = %s::uuid AND status = 'draft'
+            RETURNING version
+            """,
+            (actor, tenant_id, suite_version_id),
+        )
+        result = {
+            "suite_version_id": suite_version_id,
+            "suite_id": suite_id,
+            "version": str(cur.fetchone()["version"]),
+            "suite_name": f"评测中心一页发起 · {suite_label}",
+            "dataset_version_id": dataset_version_id,
+            "reused": False,
+            "case_count": int(dataset["case_count"]),
+        }
+        _record_audit(
+            cur, tenant_id, actor, "suite.version_published", "suite_version",
+            suite_version_id, after_hash=digest,
+            details={"source": "launch-default-binding", "dataset_version_id": dataset_version_id},
+        )
+        return result
+
+

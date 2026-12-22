@@ -6,6 +6,7 @@ import { useQuery } from '@tanstack/react-query'
 import { evaluationService, type EvaluationV2RunResult } from '@/api/evaluation'
 import { errMessage } from '@/api/client'
 import EvaluationV2RunCaseDetailButton from '@/components/workbench/evaluation/EvaluationV2RunCaseDetailButton'
+import { launchTargetLabel } from '../launchTargets'
 import { Card, ctl, ctlGhost, Empty, fmtCost, modeShort, StatusBadge, TableWrap, Td, Th, timeShort } from './evalUi'
 
 const RESULT_PAGE_SIZE = 10
@@ -95,7 +96,11 @@ export default function RunHistoryDetail({ runId, onBack, onGoCompare }: {
     <Card title="运行摘要" subtitle="状态、样本进度和费用来自服务端运行记录。">
       <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
         <SummaryValue label="状态"><StatusBadge status={run.job_status} /></SummaryValue>
+        <SummaryValue label="评测对象">{launchTargetLabel(run.module || '')}</SummaryValue>
         <SummaryValue label="数据集">{run.suite_name || run.suite_key || '—'} · v{run.suite_version || '—'}</SummaryValue>
+        <SummaryValue label="题集版本">
+          <span className="break-all font-mono text-[11px]">{runQuery.data.fingerprint.dataset_version_id || '—'}</span>
+        </SummaryValue>
         <SummaryValue label="运行方式">{modeShort(evaluationMode)}</SummaryValue>
         <SummaryValue label="通过率">{passRate}</SummaryValue>
         <SummaryValue label="样本进度">{run.completed_cases} / {run.total_cases} · 通过 {run.passed_cases}</SummaryValue>
