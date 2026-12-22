@@ -69,7 +69,7 @@ for (const viewport of viewports) {
           code: 200,
           message: 'ok',
           data: {
-            token: 'synthetic-customer-session-token-only-for-local-e2e',
+            token: 'test-customer-session-token-only-for-local-e2e',
             expiresIn: 3600000,
             userInfo: {
               userId: 'cs-e2e-browser-customer', username: 'cs-e2e-browser-customer',

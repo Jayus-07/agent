@@ -111,14 +111,14 @@ def valid_profile(outside: Path) -> dict:
         "CS_ACCEPTANCE_POSTGRES_IMAGE": profile["infrastructureImages"]["postgres"],
         "CS_ACCEPTANCE_REDIS_IMAGE": profile["infrastructureImages"]["redis"],
         "CS_ACCEPTANCE_PGBOUNCER_IMAGE": profile["infrastructureImages"]["pgbouncer"],
-        "PGPASSWORD": "synthetic-pg-password",
-        "PG_READONLY_PASSWORD": "synthetic-readonly-password",
-        "REDIS_PASSWORD": "synthetic-redis-password",
-        "REDIS_BROKER_PASSWORD": "synthetic-broker-password",
-        "AUTH_REDIS_PASSWORD": "synthetic-auth-password",
-        "API_KEY": "synthetic-api-key",
-        "JWT_SECRET": "synthetic-jwt-secret",
-        "GATEWAY_TRUST_SECRET": "synthetic-gateway-secret",
+        "PGPASSWORD": "test-synthetic-pg-password",
+        "PG_READONLY_PASSWORD": "test-synthetic-readonly-password",
+        "REDIS_PASSWORD": "test-synthetic-redis-password",
+        "REDIS_BROKER_PASSWORD": "test-synthetic-broker-password",
+        "AUTH_REDIS_PASSWORD": "test-synthetic-auth-password",
+        "API_KEY": "test-synthetic-api-key",
+        "JWT_SECRET": "test-synthetic-jwt-secret",
+        "GATEWAY_TRUST_SECRET": "test-synthetic-gateway-secret",
     }
     for name, image in profile["release"]["images"].items():
         env_values[f"IMAGE_{name.upper()}"] = image["ref"]
@@ -316,8 +316,8 @@ class AcceptancePreflightTests(unittest.TestCase):
         profile = valid_profile(self.outside)
         env_path = Path(profile["paths"]["composeEnvFile"])
         lines = env_path.read_text(encoding="utf-8").splitlines()
-        lines = ["API_KEY=replace-with-new-value" if line.startswith("API_KEY=") else line for line in lines]
-        lines = ["JWT_SECRET=synthetic-pg-password" if line.startswith("JWT_SECRET=") else line for line in lines]
+        lines = ["API_KEY=changeme-replace-with-new-value" if line.startswith("API_KEY=") else line for line in lines]
+        lines = ["JWT_SECRET=test-synthetic-pg-password" if line.startswith("JWT_SECRET=") else line for line in lines]
         env_path.write_text("\n".join(lines), encoding="utf-8")
         errors = preflight.validate_profile(profile, REPO_ROOT, self.overlay)
         self.assertIn("composeEnv.API_KEY", errors)
@@ -326,7 +326,7 @@ class AcceptancePreflightTests(unittest.TestCase):
     def test_rejects_secret_in_runtime_env_file(self) -> None:
         profile = valid_profile(self.outside)
         runtime_path = Path(profile["paths"]["runtimeEnvFile"])
-        runtime_path.write_text("ENV_MODE=cloud\nPGPASSWORD=synthetic-secret\n", encoding="utf-8")
+        runtime_path.write_text("ENV_MODE=cloud\nPGPASSWORD=test-synthetic-secret\n", encoding="utf-8")
         errors = preflight.validate_profile(profile, REPO_ROOT, self.overlay)
         self.assertIn("runtimeEnv.nonAllowlistedKey", errors)
 
