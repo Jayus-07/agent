@@ -21,11 +21,12 @@
 | MCP 服务 | 224 | 0.4 | 工具接入 |
 | 维护 worker | 384 | 0.3 | 并发 1，常驻实测约 280MiB |
 | 报表 worker | 512 | 0.5 | 并发 1；与 Agent worker 调整分配，整机总预算不变 |
+| 评测 worker | 512 | 0.5 | 并发 1；独立 evaluation 队列，避免取走报表消息 |
 | Beat | 128 | 0.2 | 单实例调度 |
 | 客服 dispatcher | 192 | 0.3 | 单副本；不保留单机多副本冗余 |
 | PostgreSQL 备份 | 96 | 0.2 | 每日基础备份；外部异地备份仍需配置 |
 | 三个 Next.js 前端 | 768 | 各 0.5 | 每个 256MiB、生产 standalone；不在服务器运行 next dev |
-| **核心服务容器限额合计** | **9216** | 共享 4 核 | 包含全部三个前端和备份服务；这是各容器上限之和，不代表预留内存 |
+| **核心服务容器限额合计** | **9728** | 共享 4 核 | 包含全部三个前端、评测 worker 和备份服务；这是各容器上限之和，不代表预留内存 |
 | **主机物理内存** | **8192** | — | 单索引 worker 上限为 2 GiB；需结合实际 MemAvailable 监控，避免多个服务同时逼近限额 |
 
 迁移容器 512MiB 是启动期一次性任务，迁移完成后才启动应用 worker。开发业务 mock 额外 128MiB，不在生产启动清单中。生产 Prometheus 使用独立 Compose 项目，当前容器上限另有 1024MiB；Kafka、Ollama、metadata-shadow、外部 MCP 12306 和完整 observability profiles 默认不启动。容器限额可以超过物理内存，但同时达到限额会触发主机 OOM；启用可选服务或提高并发前，必须按真实负载重新核算。
@@ -102,7 +103,7 @@ export GIT_COMMIT="$(git rev-parse --short HEAD)"
 export BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 export GIT_DIRTY=false
 # CLI 插值与容器 env_file 都读取生产配置；不依赖开发 .env。
-docker compose --env-file .env.production --profile mcp-domains build app rag-service mcp-knowledge mcp-data mcp-results agent-worker rag-index-worker maintenance-worker report-worker beat cs-dispatcher db-migrate
+docker compose --env-file .env.production --profile mcp-domains build app rag-service mcp-knowledge mcp-data mcp-results agent-worker rag-index-worker maintenance-worker report-worker evaluation-worker beat cs-dispatcher db-migrate
 for service in frontend frontend-admin frontend-cs; do
   docker compose --env-file .env.production build "$service"
 done
@@ -117,7 +118,7 @@ docker compose --env-file .env.production --profile mcp-domains ps mcp-knowledge
 
 ```bash
 export COMPOSE_PROFILES=mcp-domains
-docker compose --env-file .env.production --profile mcp-domains up -d app rag-service agent-worker rag-index-worker maintenance-worker report-worker beat cs-dispatcher pg-backup frontend frontend-admin frontend-cs apisix
+docker compose --env-file .env.production --profile mcp-domains up -d app rag-service agent-worker rag-index-worker maintenance-worker report-worker evaluation-worker beat cs-dispatcher pg-backup frontend frontend-admin frontend-cs apisix
 if ! (cd backend && PYTHONPATH=".." python scripts/verify_release_gate.py --password "${RELEASE_PASSWORD:?需先设置 RELEASE_PASSWORD}" --allow-legacy-mcp-during-transition); then
   echo "Gate 13 未通过；旧 mcp-service 保持运行，停止发布"
   exit 1

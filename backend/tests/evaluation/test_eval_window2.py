@@ -90,13 +90,21 @@ def _sample_result() -> dict:
     return {
         "case_id": "RC-001",
         "status": "pass",
-        "expected": {"expected_answer": "联系 13800138000 退货", "ground_truth": ""},
+        "expected": {
+            "expected_answer": "联系 13800138000 退货",
+            "required_facts": ["请联系 13800138000 确认"],
+            "ground_truth": "",
+        },
         "actual": {
             "question": "手机号 13912345678 的订单",
             "generated_answer": "请致电 13800138000",
             "contexts": ["用户 13912345678 于 10 月购买"],
             "details": [{"page_content": "联系邮箱 a@b.com", "rerank_score": 0.9}],
             "rejection": {"query_entities": None, "confidence": "high"},
+            "required_fact_check": {
+                "status": "verified",
+                "missing_facts": ["请联系 13800138000 确认"],
+            },
         },
         "metrics": {"recall@5": 1.0},
         "error_msg": None,
@@ -113,6 +121,8 @@ def test_mask_report_masks_pii_fields():
     assert "13912345678" not in joined
     assert "13800138000" not in joined
     assert "a@b.com" not in joined
+    assert "请联系 13800138000 确认" not in joined
+    assert "隐私信息1" in joined
     # 数值指标不受影响
     assert sample["metrics"]["recall@5"] == 1.0
     # 原始入参不被修改（明细权威保留）

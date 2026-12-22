@@ -3,6 +3,13 @@
 > 本文件是隔离合成数据准备与放行后的操作脚本。真实浏览器操作须等吴浩明确放行；
 > 放行前不启动任何服务、不写任何数据库。所有检查 SQL 均为只读、参数化。
 
+> **2026-12-22 合并说明**：本批已随 #633 合入；随后合入的 #634（评测中心重新设计）重写了
+> `RunsTab`、`RunHistoryDetail`、`EvaluationCenter`，合并时这三个组件以 #634 为准——本批的
+> 「一页发起评测」卡片及其前端测试（`LaunchOnePage.test.tsx`、`launchTargets.ts`）不再保留。
+> 后端 `/v2/launch`、`/v2/launch-options`、`evaluationService.createV2Launch` 与
+> `backend/tests/evaluation_v2/test_launch_one_page.py` 保留并继续通过。下文涉及一页发起卡片的
+> 浏览器步骤已不适用，需按新的发起页重写后再复验。
+
 ## 0. 冻结状态（2026-12-08）
 
 - 工作树：`D:/Program Files/workplace/agent-eval-launch-batch1-20261208`

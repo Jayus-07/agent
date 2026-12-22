@@ -79,10 +79,34 @@ class _CachedScorer:
 
 
 class CrossEncoderScorer(_CachedScorer):
-    """CrossEncoder 评分器 — 使用 bge-reranker-base + sigmoid 归一化。"""
+    """语义评分器 — 私有重排绑定复用服务，否则沿用本地 CrossEncoder。"""
 
     def __init__(self) -> None:
         super().__init__()
+        from backend.infra.llm import models as models_mod
+        from backend.infra.llm import specialized as specialized_mod
+
+        self._remote_reranker = None
+        binding = specialized_mod.resolve_binding("rerank")
+        provider = (
+            models_mod.get_provider_entry(binding.provider_id) or {}
+            if binding is not None
+            else {}
+        )
+        if binding is not None and provider.get("network_scope") == "private":
+            # 私有绑定复用检索已使用的服务，避免评测 worker 再加载一份大模型。
+            # 直接按当前绑定建主后端，不触发可能指向公网的备用供应商。
+            from backend.rag.reranker_modules.factory import (
+                _build_rerank_backend_from_binding,
+            )
+
+            self._remote_reranker = _build_rerank_backend_from_binding(binding)
+            self._model = None
+            logger.info(
+                "[SemanticScorer] 评分复用已登记的私有 reranker 服务"
+            )
+            return
+
         from backend.rag.reranker import LocalModelLoader
 
         already_loaded = LocalModelLoader.is_loaded()
@@ -93,6 +117,26 @@ class CrossEncoderScorer(_CachedScorer):
             logger.info("[SemanticScorer] CrossEncoder 评分器首次加载模型（评测专用，非 reranker）")
 
     def _score_raw(self, queries: list[str], docs: list[str]) -> list[float]:
+        if self._remote_reranker is not None:
+            grouped: dict[str, list[tuple[int, str]]] = {}
+            for index, (query, doc) in enumerate(zip(queries, docs)):
+                grouped.setdefault(query, []).append((index, doc))
+
+            scores = [0.0] * len(queries)
+            for query, indexed_docs in grouped.items():
+                ranked = self._remote_reranker.rank(
+                    query,
+                    [doc for _, doc in indexed_docs],
+                    top_k=len(indexed_docs),
+                )
+                if ranked is None:
+                    raise RuntimeError("私有 reranker 评分失败")
+                for local_index, score in ranked:
+                    if 0 <= local_index < len(indexed_docs):
+                        original_index = indexed_docs[local_index][0]
+                        scores[original_index] = max(0.0, min(1.0, float(score)))
+            return scores
+
         pairs = list(zip(queries, docs))
         logits = self._model.predict(pairs)
         return [_sigmoid(float(s)) for s in logits]

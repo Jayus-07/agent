@@ -105,6 +105,11 @@ def _build_run_evaluator_snapshot(
     module: str = "rag",
 ) -> list[dict[str, Any]]:
     """冻结机器 Runner 绑定与可选人工 Rubric；人工评分不进入自动 Gate。"""
+    if module == "planner":
+        if evaluator_versions or evaluator_definitions:
+            raise ValueError("Planner 使用内置计划契约评分，不接受外部评分器绑定")
+        return []
+
     allowed_bindings = (
         {"answer_quality", "human_review"}
         if module != "rag"
@@ -250,6 +255,15 @@ def _safe_slice_tags(metadata: Any) -> dict[str, str]:
     return result
 
 
+def _normalize_evidence_text(value: Any) -> str:
+    """统一空白和常见中英文标点，便于核对解析前后的同一段原文。"""
+    punctuation = str.maketrans({
+        "：": ":", "，": ",", "。": ".", "；": ";", "（": "(", "）": ")",
+        "？": "?", "！": "!", "、": ",", "｜": "|",
+    })
+    return " ".join(str(value).split()).translate(punctuation).casefold()
+
+
 def verify_evidence_anchors(
     evidence: list[dict[str, Any]],
     actor: str,
@@ -277,6 +291,7 @@ def verify_evidence_anchors(
     verified: list[dict[str, Any]] = []
     documents_by_kb: dict[str, list[dict[str, Any]]] = {}
     chunks_by_doc: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    snapshots_by_id: dict[str, dict[str, Any]] = {}
     for claim in evidence:
         kb_id = str(claim.get("kb_id", ""))
         if kb_id not in authorization.kb_scope:
@@ -302,6 +317,10 @@ def verify_evidence_anchors(
         source_hash = str(document.get("file_hash", "")).lower()
         if not re.fullmatch(r"[a-f0-9]{64}", source_hash):
             raise ValueError("证据来源文档缺少有效内容哈希")
+        source_file = str(document.get("file_name") or "")
+        supplied_file = str(claim.get("source_file") or "")
+        if supplied_file and supplied_file != source_file:
+            raise ValueError("证据文件名与当前发布文档不一致")
         chunk_key = (kb_id, doc_id)
         if chunk_key not in chunks_by_doc:
             chunks_by_doc[chunk_key] = [
@@ -310,6 +329,7 @@ def verify_evidence_anchors(
             ]
         requested_anchor_id = str(claim.get("anchor_id") or "")
         quote = " ".join(str(claim.get("quote", "")).split())
+        normalized_quote = _normalize_evidence_text(quote)
         if requested_anchor_id:
             anchors = [
                 row for row in chunks_by_doc[chunk_key]
@@ -318,7 +338,8 @@ def verify_evidence_anchors(
         else:
             anchors = [
                 row for row in chunks_by_doc[chunk_key]
-                if quote and quote in " ".join(str(row.get("content", "")).split())
+                if normalized_quote
+                and normalized_quote in _normalize_evidence_text(row.get("content", ""))
             ]
         if len(anchors) != 1:
             raise ValueError("证据原文未命中唯一当前片段，请核对原文引用")
@@ -327,7 +348,7 @@ def verify_evidence_anchors(
         content = str(anchor.get("content", ""))
         if not anchor_id or not content:
             raise ValueError("证据片段缺少稳定标识或原文")
-        if requested_anchor_id and quote and quote not in " ".join(content.split()):
+        if normalized_quote and normalized_quote not in _normalize_evidence_text(content):
             raise ValueError("证据引用不属于指定原文锚点")
         anchor_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
         supplied_anchor_hash = str(claim.get("anchor_text_hash", ""))
@@ -336,12 +357,75 @@ def verify_evidence_anchors(
             raise ValueError("证据锚点内容已变化")
         if supplied_source_hash and supplied_source_hash != source_hash:
             raise ValueError("证据来源文档已变化")
+        snapshot_id = str(claim.get("snapshot_id") or "")
+        if snapshot_id:
+            if snapshot_id not in snapshots_by_id:
+                from backend.evaluation.corpus_snapshots import load as load_corpus_snapshot
+
+                try:
+                    snapshots_by_id[snapshot_id] = load_corpus_snapshot(snapshot_id)
+                except FileNotFoundError as exc:
+                    raise ValueError("证据快照不存在，不能关联此来源") from exc
+                except ValueError as exc:
+                    raise ValueError("证据快照校验失败，不能关联此来源") from exc
+            snapshot = snapshots_by_id[snapshot_id]
+            snapshot_tenant = str(snapshot.get("tenant_id") or "")
+            principal_tenant = str(getattr(principal, "tenant_id", "") or "")
+            if snapshot_tenant and principal_tenant and snapshot_tenant != principal_tenant:
+                raise PermissionError("无权使用其他租户的证据快照")
+            if str(snapshot.get("kb_id") or "") != kb_id:
+                raise ValueError("证据快照与来源知识库不一致")
+            snapshot_documents = [
+                row for row in (snapshot.get("documents") or [])
+                if isinstance(row, dict)
+            ]
+            matching_documents = [
+                row for row in snapshot_documents
+                if str(row.get("doc_id") or "") == doc_id
+                and str(
+                    row.get("version_id")
+                    or row.get("active_generation")
+                    or row.get("index_generation")
+                    or ""
+                ) == doc_version
+                and str(row.get("file_name") or "") == source_file
+                and str(row.get("file_hash") or "").lower() == source_hash
+            ]
+            same_file_documents = [
+                row for row in snapshot_documents
+                if str(row.get("file_name") or "") == source_file
+                and str(row.get("file_hash") or "").lower() == source_hash
+            ]
+            if len(matching_documents) != 1 or len(same_file_documents) != 1:
+                raise ValueError("快照中的来源文件、版本或哈希无法唯一匹配")
+            snapshot_chunks = [
+                row for row in (snapshot.get("fulltext") or [])
+                if isinstance(row, dict) and str(row.get("doc_id") or "") == doc_id
+            ]
+            snapshot_anchor_matches = [
+                row for row in snapshot_chunks
+                if str(row.get("chunk_id", "")) == anchor_id
+            ]
+            if len(snapshot_anchor_matches) != 1 or (
+                normalized_quote
+                and normalized_quote not in _normalize_evidence_text(
+                    snapshot_anchor_matches[0].get("content", "")
+                )
+            ):
+                raise ValueError("证据原文在快照中未命中稳定锚点")
+            snapshot_anchor_hash = hashlib.sha256(
+                str(snapshot_anchor_matches[0].get("content", "")).encode("utf-8")
+            ).hexdigest()
+            if snapshot_anchor_hash != anchor_hash:
+                raise ValueError("快照片段与当前发布片段内容不一致")
         verified.append({
             "kb_id": kb_id,
             "doc_id": doc_id,
             "doc_version": doc_version,
             "anchor_id": anchor_id,
             "quote": quote,
+            **({"snapshot_id": snapshot_id} if snapshot_id else {}),
+            **({"source_file": source_file} if source_file else {}),
             "anchor_text_hash": anchor_hash,
             "source_content_hash": source_hash,
             "verified_by": actor,

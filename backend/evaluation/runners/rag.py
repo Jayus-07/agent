@@ -384,20 +384,9 @@ def _doc_id_match(actual_id: str, expected_set: set[str], resolver=None, kb_id: 
 
 def _normalize_fact_text(text: str) -> str:
     """归一化事实文本 — 统一空白、数字单位、标点，提高子串命中率。"""
-    import re
-    t = text.lower().strip()
-    t = re.sub(r'\s+', '', t)
-    t = t.replace('，', ',').replace('。', '.').replace('：', ':')
-    t = t.replace('（', '(').replace('）', ')')
-    # 中文季度只有一到四，多字符匹配（如"十一"）无意义且会漏归一化
-    t = re.sub(r'第([一二三四])季度', lambda m: _cn_to_q(m.group(1)), t)
-    t = t.replace('亿元', '亿').replace('万元', '万')
-    return t
+    from backend.evaluation.required_facts import normalize_fact_text
 
-
-def _cn_to_q(cn: str) -> str:
-    _map = {'一': '1', '二': '2', '三': '3', '四': '4'}
-    return _map.get(cn, cn)
+    return normalize_fact_text(text)
 
 
 def _get_answers_path(run_id: str | None = None) -> Path:
@@ -1192,28 +1181,26 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                     reject_accuracy = None
 
                 # === 新增业务指标 ===
-                # Required Fact Coverage: 归一化子串 + 语义二次判断
+                # 必需事实先拆成独立断言；非逐字表达再由受治理的 eval_gen
+                # 裁判逐条判断，不能把 reranker 的“相关”分误当成答案已覆盖。
                 required_fact_coverage = None
+                required_fact_check = None
                 if required_facts and _generated_answer:
-                    answer_norm = _normalize_fact_text(_generated_answer)
-                    substring_hits = [f for f in required_facts if _normalize_fact_text(f) in answer_norm]
-                    missed_facts = [f for f in required_facts if f not in substring_hits]
+                    from backend.evaluation.required_facts import evaluate_required_fact_coverage
+                    from backend.evaluation.run_guards import run_judge
 
-                    semantic_hits = 0
-                    if missed_facts and details:
-                        try:
-                            from backend.evaluation.runners.rag_semantic import _get_scorer
-                            scorer = _get_scorer()
-                            pairs = [(f, _generated_answer) for f in missed_facts]
-                            scores = scorer.score_pairs(
-                                [p[0] for p in pairs], [p[1] for p in pairs],
-                            )
-                            semantic_hits = sum(1 for s in scores if s >= 0.75)
-                        except Exception:
-                            pass
-
-                    fact_hits_count = len(substring_hits) + semantic_hits
-                    required_fact_coverage = fact_hits_count / len(required_facts)
+                    try:
+                        required_fact_check = run_judge(
+                            evaluate_required_fact_coverage,
+                            question,
+                            required_facts,
+                            _generated_answer,
+                        )
+                    except Exception as fact_judge_error:
+                        raise RuntimeError(
+                            f"Required fact judge failed: {fact_judge_error}"
+                        ) from fact_judge_error
+                    required_fact_coverage = required_fact_check["coverage"]
 
                 # False Answer Rate: 该拒答却未拒答的比例
                 false_answer_rate = None
@@ -1343,7 +1330,9 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                     else:
                         passed = passed and generation_metrics.get("S7_faithfulness", 0) >= 0.8
                     if required_facts:
-                        passed = passed and required_fact_coverage == 1.0
+                        from backend.evaluation.required_facts import required_facts_gate_passes
+
+                        passed = passed and required_facts_gate_passes(required_fact_check)
                 if _has_real_answer and should_reject:
                     from backend.evaluation.dataset.assertions import is_refusal
 
@@ -1409,6 +1398,7 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                         "execution_complete": incomplete_reason is None,
                         "incomplete_reason": incomplete_reason,
                         "generated_answer": _generated_answer or None,
+                        **({"required_fact_check": required_fact_check} if required_fact_check is not None else {}),
                         "rejection": {
                             "confidence": confidence,
                             "reject_gate": reject_gate,
@@ -1619,12 +1609,18 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
         finally:
             _pool.shutdown(wait=False, cancel_futures=True)
     else:
+        from backend.evaluation.managed_tasks import case_result_observer
+
+        observer = case_result_observer.get()
         for c in pending:
             if not stop_reason:
                 stop_reason = guard.blocking_reason()
             if stop_reason:
                 break
             evaluated[c.id] = _guarded_case(c)
+            if observer is not None:
+                outcome, deferred = evaluated[c.id]
+                observer(run_id, outcome, deferred is not None)
         if stop_reason:
             remaining = [c for c in pending if c.id not in evaluated]
             for r in _skip_remaining(remaining, stop_reason):

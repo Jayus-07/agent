@@ -319,6 +319,7 @@ class SynthesisRequest(BaseModel):
     query_counts: dict[str, StrictInt] | None = Field(default=None, max_length=3)
     dataset_query_counts: dict[str, StrictInt] | None = Field(default=None, max_length=3)
     request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
+    target_dataset_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
 
     @model_validator(mode="after")
     def validate_query_counts(self):
@@ -379,6 +380,8 @@ async def synthesize_dataset(
 ):
     from backend.evaluation.corpus_snapshots import load
     from backend.evaluation.managed_tasks import submit_payload
+    from backend.evaluation_v2 import repository
+    from backend.evaluation_v2.repository import RepositoryNotFoundError
 
     if identity.tenant_id != "default":
         raise HTTPException(
@@ -386,6 +389,16 @@ async def synthesize_dataset(
             "Ragas 生成目前依赖单租户语料快照，只接受可信 default tenant；V2 资产可按各自 tenant 单独导入审核",
         )
     try:
+        try:
+            target_domain = await asyncio.to_thread(
+                repository.get_dataset_domain,
+                identity.tenant_id,
+                dataset_id=body.target_dataset_id,
+            )
+        except RepositoryNotFoundError as exc:
+            raise HTTPException(404, "汇入目标题集不存在或不可用") from exc
+        if target_domain != "rag":
+            raise HTTPException(422, "Ragas 生成结果只能汇入 RAG 题集")
         snapshot = load(body.snapshot_id)
         require_kb(snapshot["kb_id"])
         payload = {
@@ -396,6 +409,7 @@ async def synthesize_dataset(
             "dataset_query_counts": body.dataset_query_counts,
             "operation": "synthesize",
             "tenant_id": identity.tenant_id,
+            "target_dataset_id": body.target_dataset_id,
         }
         if payload["query_counts"] is None:
             from backend.evaluation.dataset.synthetic import default_query_counts
@@ -407,6 +421,17 @@ async def synthesize_dataset(
     except Exception as exc:
         if isinstance(exc, HTTPException):
             raise
+        from backend.shared.logger import logger
+
+        import traceback
+
+        logger.error(
+            "[EvaluationSynthesis] 生成任务提交失败 target_dataset_id=%s snapshot_id=%s error=%s; traceback=%s",
+            body.target_dataset_id,
+            body.snapshot_id,
+            exc,
+            traceback.format_exc(),
+        )
         public_error(exc)
 
 

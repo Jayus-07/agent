@@ -106,6 +106,19 @@ def test_travel_quality_contract_changes_use_free_pr_preflight_only():
     assert _filter_subprocess(paths, "push") is False
 
 
+def test_planner_v2_integration_uses_free_pr_preflight_only():
+    paths = [
+        "backend/evaluation/runners/planner.py",
+        "backend/evaluation_v2/runner.py",
+        "backend/app/api/routes/evaluation_subroutes/runs.py",
+        "backend/tests/evaluation_v2/test_planner_v2_execution.py",
+    ]
+    assert _filter_import(paths, "pull_request") is True
+    assert _filter_subprocess(paths, "pull_request") is True
+    assert _filter_import(paths, "push") is False
+    assert _filter_subprocess(paths, "push") is False
+
+
 def test_unrelated_migrations_do_not_trigger_main_paid_smoke():
     paths = [
         "backend/sql/migrations/006_customer_service.sql",
@@ -481,6 +494,39 @@ def test_task_delegation_service_runs_pr_static_without_paid_rag_smoke():
     assert _filter_subprocess(paths, event="push") is False
     assert _filter_import(paths, event="pull_request") is True
     assert _filter_subprocess(paths, event="pull_request") is True
+
+
+def test_evaluation_admin_review_changes_run_free_pr_preflight():
+    """管理端评测题审核证据的改动走免费 PR 回归，不触发付费 RAG Smoke。"""
+    paths = [
+        "frontend-admin/src/api/evaluation.ts",
+        "frontend-admin/src/components/workbench/evaluation/DatasetManagementDrawers.tsx",
+        "frontend-admin/src/components/workbench/evaluation/DatasetManagementDrawers.test.ts",
+        "backend/app/api/routes/evaluation_subroutes/base.py",
+        "backend/app/api/routes/evaluation_subroutes/datasets.py",
+        "backend/app/api/routes/evaluation_subroutes/schemas.py",
+        "backend/evaluation_v2/repositories/candidates.py",
+        "backend/tests/evaluation_v2/test_imported_candidate_source_binding.py",
+    ]
+    assert _filter_import(paths) is False
+    assert _filter_subprocess(paths, event="push") is False
+    assert _filter_import(paths, event="pull_request") is True
+    assert _filter_subprocess(paths, event="pull_request") is True
+
+    root = Path(__file__).resolve().parents[1]
+    smoke = yaml.safe_load(
+        (root / ".github/workflows/rag_smoke.yml").read_text(encoding="utf-8")
+    )
+    run_commands = [
+        step["run"]
+        for job in smoke["jobs"].values()
+        for step in job.get("steps", [])
+        if isinstance(step, dict) and "run" in step
+    ]
+    assert any(
+        "backend/tests/evaluation_v2/test_imported_candidate_source_binding.py" in command
+        for command in run_commands
+    )
 
 
 def test_tool_list_payload_contract_in_smoke_checklist():

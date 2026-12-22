@@ -1,0 +1,31 @@
+{
+  "kind": "offline inventory, not a deployment manifest",
+  "base_revision": "8b8903dcc5952ab503a72231f31bb87ccc707802",
+  "common_api_report_worker_local_image_id": "sha256:42c96595d47d4bf43275e22b4463ed9df61867bc4d30a30c737b55a8753cbf1e",
+  "admin_observed_build_id": "lH431_YbWCWAAYv4_DBHS",
+  "file_sha256": {
+    "backend/evaluation_v2/repositories/gates.py": "5c4194d2a277ffcef8624807ef39c835f2da7c70752c5c30287a48f222ceea5d",
+    "backend/evaluation_v2/repositories/runs.py": "8b8541178be2c794a16fd87f9970fbefe581d135fc37067270718c4757d2547c",
+    "backend/evaluation_v2/runner.py": "b6b3e712ffc0b400ddadf1c41d5f0d009b6711305eae70f80db2d85a961e694e",
+    "backend/evaluation/managed_tasks.py": "44410774bd0da774bc9525c4aa2891051214781100e5ddf531bd03272250356a",
+    "backend/evaluation/runners/rag.py": "b0554885154e7793c1460f3a93b6c30ded9c4c34ecb237a2000745897c7dda36",
+    "backend/app/api/routes/evaluation_subroutes/runs.py": "679bfcde31c534bb2fe2813b48871194980248e9f2e7b355a45bb481770e8757",
+    "backend/app/api/routes/evaluation_subroutes/evaluators.py": "f9ad78a373bea062350190287c199e9fa441fb0010fcccbf772314fe09490a39",
+    "backend/app/api/routes/evaluation_subroutes/schemas.py": "fb11b362ae245adf117a6d57e494ebe068d00ab19ef3928a0182f2be19efa3f2",
+    "backend/evaluation_v2/repositories/datasets.py": "e06b1bfb2dc8a2adeedffbe3901c6a4ce79c34766fa866a1dd670cafdfdaa8b6",
+    "backend/evaluation_v2/repositories/experiments.py": "47dd57b89a0a335760822be6ea24d428744c765d04e646483789cf114f30c0c5",
+    "backend/evaluation_v2/targets.py": "8545c13f52e039269e71ca5f5ddd2ebd124e0d5e625ed872c90bdf664aa0b3f2",
+    "frontend-admin/.next/BUILD_ID": "f6ef89114b742c89e45c4cac050912a4218b1ca3167e125e54d95510fecbf874"
+  },
+  "scope_notes": [
+    "Pins cover the six historical cancellation harness overlays plus five currently changed E04-relevant backend files. The travel-provider runner and tests are outside this E04 inventory.",
+    "The image ID and OCI revision were separately inspected from the cached tag; this verifier deliberately does not invoke Docker and cannot attest the running services or files inside the image.",
+    "The admin BUILD_ID was observed in a successful cancellation fixture. Its fingerprint identifies that ID file, not the tree of compiled assets or the source inputs to the build.",
+    "Run with Python 3.9+ and the isolated evaluation worktree root. Exit 1 means fingerprint rejection; exit 2 means fingerprints match but runtime is still blocked. There is deliberately no passing deployment exit code."
+  ],
+  "runtime_gaps": [
+    "attestation of exact overlays in paired isolated API and report Worker",
+    "admin source-to-build or complete reproducible build artifact provenance",
+    "approved isolated indexing and Worker local-model bindings and real E04 evidence"
+  ]
+}

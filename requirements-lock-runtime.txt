@@ -13,6 +13,7 @@
 #   websockets          mcp[ws]/fastmcp WS 传输
 #   sentencepiece       transformers XLM-R tokenizer(本地 BGE 模式)
 #   pypdf               crawl4ai[pdf] 爬虫 PDF 解析
+#   rapidfuzz           ragas 评测的字符串距离指标
 #   opentelemetry-exporter-otlp(-proto-http)  生产 trace exporter 实装路径
 
 psycopg-binary==3.3.6
@@ -181,6 +182,7 @@ PyYAML==6.0.3
 ragas==0.4.3
 rank-bm25==0.2.2
 redis==5.3.1
+RapidFuzz==3.14.5
 referencing==0.37.0
 regex==2026.9.29
 requests==2.34.2

@@ -417,6 +417,36 @@ def check_lease_active(task_id: str, execution_id: str) -> bool:
         return cur.fetchone() is not None
 
 
+def mark_cancelled_if_orphaned_running(
+    task_id: str,
+    *,
+    stale_after_seconds: int,
+    error_message: str = "管理员撤销：任务无有效执行租约且状态停滞",
+) -> bool:
+    """仅将长期停滞且没有有效租约的 RUNNING 任务原子置为 CANCELLED。
+
+    活跃任务继续走取消标志，由 Worker 在节点边界收口。本方法仅用于
+    管理员取消后，避免 Worker 已退出但任务一直留在 RUNNING 的情况。
+    """
+    ensure_schema()
+    with _pooled_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE tasks SET status = %s, error_message = %s, "
+            "error_type = %s, finished_at = now(), updated_at = now(), "
+            "duration_ms = CASE WHEN started_at IS NOT NULL "
+            "    THEN (EXTRACT(EPOCH FROM (now() - started_at)) * 1000)::int "
+            "    ELSE duration_ms END "
+            "WHERE id = %s AND status = %s "
+            "AND updated_at < now() - (%s || ' seconds')::interval "
+            "AND (lease_expires_at IS NULL OR lease_expires_at <= now()) "
+            "RETURNING id",
+            (TaskStatus.CANCELLED.value, error_message[:2000],
+             "ADMIN_FORCE_CANCEL", task_id, TaskStatus.RUNNING.value,
+             str(max(1, int(stale_after_seconds))),),
+        )
+        return cur.fetchone() is not None
+
+
 def reap_zombie_running(
     *,
     threshold_seconds: int,

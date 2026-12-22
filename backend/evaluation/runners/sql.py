@@ -16,6 +16,7 @@
                      获得与生成 SQL 相同的 LIMIT/引号归一化）
   - safety_pass      正向用例未被安全层拦截
   对抗用例按 expected_status 判定拒绝语义是否生效。
+  V2 会额外要求固定合成库绑定；未带绑定的既有非 V2 调用维持原行为。
 """
 from __future__ import annotations
 
@@ -173,7 +174,7 @@ def _eval_reject_case(case: TestCase, result, exp: dict) -> EvalResult:
     )
 
 
-def _eval_positive_case(case: TestCase, result, exp: dict) -> EvalResult:
+def _eval_positive_case(case: TestCase, result, exp: dict, *, sql_executor=None) -> EvalResult:
     """正向用例：router 命中 + 执行准确率 + 安全通过。"""
     expected_tables = set(exp.get("expected_tables") or [])
     selected = _extract_tables(result.sql_text)
@@ -213,7 +214,8 @@ def _eval_positive_case(case: TestCase, result, exp: dict) -> EvalResult:
 
     # gold SQL 先过 validator → 与生成 SQL 相同的 LIMIT/引号归一化
     from backend.sql.sql_validator import ValidationError, sql_validator
-    from backend.sql.executor import execute_sql_struct
+    if sql_executor is None:
+        from backend.sql.executor import execute_sql_struct as sql_executor
 
     try:
         safe_gold, _, _ = sql_validator.validate(gold_sql)
@@ -233,7 +235,7 @@ def _eval_positive_case(case: TestCase, result, exp: dict) -> EvalResult:
         )
 
     try:
-        gold_res = execute_sql_struct(safe_gold, {})
+        gold_res = sql_executor(safe_gold, {})
     except Exception as exc:
         return _gold_sql_failure_result(
             case, result, exp, metrics,
@@ -315,11 +317,29 @@ def _gold_sql_failure_result(
     )
 
 
-def _run_live(cases: list[TestCase]) -> list[EvalResult]:
+def _run_live(cases: list[TestCase], *, sql_target_id: str | None = None) -> list[EvalResult]:
     from backend.infra.llm.budget import scoped_request_budget
-    from backend.sql.sql_agent import get_sql_agent
+    eval_executor = None
+    if sql_target_id is None:
+        # 保留 V2 之外原有的 SQL 评测入口；V2 在 runner 层强制要求 target_id。
+        from backend.sql.sql_agent import get_sql_agent
 
-    agent = get_sql_agent()
+        agent = get_sql_agent()
+    else:
+        from backend.evaluation_v2.sql_targets import resolve_sql_evaluation_target
+        from backend.sql.executor import execute_eval_sql_struct
+        from backend.sql.sql_agent import SQLAgent
+
+        if resolve_sql_evaluation_target(sql_target_id) is None:
+            raise ValueError("指定的评测合成库未配置，拒绝回退到业务数据库")
+
+        def eval_executor(sql: str, _db_config=None, *, params=None, timeout=None):
+            return execute_eval_sql_struct(
+                sql, target_id=sql_target_id, params=params, timeout=timeout,
+            )
+
+        # SQLAgent 只负责模型生成和既有规则校验，查询执行器固定指向合成目标。
+        agent = SQLAgent(db_config={}, sql_executor=eval_executor)
     results: list[EvalResult] = []
     for case in cases:
         # 逐用例隔离请求预算：评测调用不绑定 request_id 时，全部用例共享
@@ -343,7 +363,7 @@ def _run_live(cases: list[TestCase]) -> list[EvalResult]:
                 if exp.get("should_reject"):
                     er = _eval_reject_case(case, result, exp)
                 else:
-                    er = _eval_positive_case(case, result, exp)
+                    er = _eval_positive_case(case, result, exp, sql_executor=eval_executor)
             except Exception as e:
                 er = EvalResult(
                     case_id=case.id, module="sql", status="error",
@@ -358,7 +378,7 @@ def _run_live(cases: list[TestCase]) -> list[EvalResult]:
 def _run_sql(cases: list[TestCase], live: bool = False, **kwargs) -> list[EvalResult]:
     if not live:
         return _run_offline_sanity(cases)
-    return _run_live(cases)
+    return _run_live(cases, sql_target_id=kwargs.get("sql_target_id"))
 
 
 register_runner("sql", _run_sql, needs_live=False)

@@ -3,7 +3,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { evaluationService, type EvaluationV2RunCaseDetail } from '@/api/evaluation'
-import { ApiError, errMessage } from '@/api/client'
+import { ApiError } from '@/api/client'
+import { buildEvaluationTraceHref } from '@/lib/observability/traceNavigation'
 import { StatusBadge, TableWrap, Td, Th, ctl } from './proto/evalUi'
 
 const RAG_QUERY_TYPE_LABELS: Record<string, string> = {
@@ -24,10 +25,30 @@ function firstValue(source: Record<string, unknown>, keys: string[]): unknown {
   return null
 }
 
-function textValue(value: unknown): string {
-  if (value === null || value === undefined || value === '') return '—'
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value)
-  return JSON.stringify(value, null, 2) || String(value)
+function textValue(value: unknown, limit = 1200): string {
+  if (Array.isArray(value)) {
+    return value.slice(0, 5).filter(item => typeof item === 'string')
+      .map(item => textValue(item, 240)).join('\n') || '—'
+  }
+  if (typeof value === 'string') {
+    const text = value.trim()
+    return text ? text.slice(0, limit) + (text.length > limit ? '…' : '') : '—'
+  }
+  if (typeof value === 'number' && Number.isFinite(value) || typeof value === 'boolean') return String(value)
+  return '—'
+}
+
+function selectedJson(source: Record<string, unknown>, keys: string[]): string {
+  const selected = Object.fromEntries(keys
+    .filter(key => source[key] !== undefined)
+    .map(key => [key, source[key]]))
+  return Object.keys(selected).length > 0 ? JSON.stringify(selected, null, 2) || '—' : '—'
+}
+
+function evidenceRecords(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.slice(0, 5).flatMap(item =>
+    typeof item === 'string' ? [{ snippet: item }] : Object.keys(asRecord(item)).length ? [asRecord(item)] : [],
+  ) : typeof value === 'string' ? [{ snippet: value }] : []
 }
 
 function DetailBlock({ title, children }: { title: string; children: ReactNode }) {
@@ -40,7 +61,7 @@ function DetailBlock({ title, children }: { title: string; children: ReactNode }
 function EvidenceList({ items }: { items: Record<string, unknown>[] }) {
   return <div className="space-y-2">
     {items.map((item, index) => {
-      const title = firstValue(item, ['title', 'canonical_id', 'source', 'doc_id', 'chunk_id'])
+      const title = firstValue(item, ['title', 'canonical_id', 'doc_id', 'chunk_id'])
       const snippet = firstValue(item, ['snippet', 'page_content', 'text', 'content'])
       const score = item.rerank_score
       return <article key={`${String(item.doc_id || item.chunk_id || index)}-${index}`} className="rounded-md bg-bg-elevated p-2.5">
@@ -51,7 +72,7 @@ function EvidenceList({ items }: { items: Record<string, unknown>[] }) {
             {typeof score === 'number' && <span>重排分 {score.toFixed(3)}</span>}
           </span>
         </div>
-        {snippet !== null && <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-5 text-text-secondary">{textValue(snippet)}</p>}
+        {item.permission_denied !== true && snippet !== null && <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-5 text-text-secondary">{textValue(snippet)}</p>}
       </article>
     })}
   </div>
@@ -71,23 +92,62 @@ function MetricsTable({ title, items }: { title: string; items: Array<[string, u
   </section>
 }
 
-function CaseDetailContent({ detail }: { detail: EvaluationV2RunCaseDetail }) {
-  const expected = asRecord(detail.result.expected)
+function PartialCaseDetailContent({ detail, runId }: { detail: EvaluationV2RunCaseDetail; runId: string }) {
+  const status = String(detail.result.status).toLowerCase()
+  const trace = typeof detail.trace_id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(detail.trace_id)
+    ? detail.trace_id
+    : null
+
+  return <div className="space-y-3 p-4">
+    <div className="flex flex-wrap gap-x-5 gap-y-2 rounded-md bg-bg-elevated p-3 text-xs text-text-secondary">
+      <span>用例修订：r{detail.case_revision}</span>
+      <span>已保存状态：<StatusBadge status={status} /></span>
+      <span>时延：{typeof detail.latency_ms === "number" ? String(detail.latency_ms) + " ms" : "—"}</span>
+      <span>费用：{detail.cost_status === "not_reported_by_legacy_runner" ? "未归因" : [detail.cost_amount, detail.cost_currency].filter(Boolean).join(" ") || "—"}</span>
+      {detail.failure_stage && <span>失败阶段：{detail.failure_stage}</span>}
+    </div>
+    <p role="status" className="rounded-md border border-border-subtle p-3 text-xs text-text-secondary">
+      运行已取消。以下只显示已保存的状态、评分和 Trace；完整回答和证据没有保存，因此不会显示。
+    </p>
+    <MetricsTable title="已保存的评分" items={Object.entries(detail.result.metrics || {})} />
+    {trace
+      ? <p className="break-all text-xs text-text-muted">Trace：
+        <a className="ml-1 text-accent hover:underline" href={buildEvaluationTraceHref(runId, trace)}>{trace}</a>
+      </p>
+      : <p className="text-xs text-text-muted">此用例没有可查看的 Trace。</p>}
+  </div>
+}
+
+function CaseDetailContent({ detail, caseStatus, runId }: { detail: EvaluationV2RunCaseDetail; caseStatus?: string; runId: string }) {
+  if (detail.partial) return <PartialCaseDetailContent detail={detail} runId={runId} />
+
+  const runCase = asRecord(detail.case_snapshot)
+  const caseInput = asRecord(runCase.input)
+  const resultExpected = asRecord(detail.result.expected)
+  const expected = Object.keys(resultExpected).length > 0
+    ? resultExpected
+    : asRecord(runCase.expected)
   const actual = asRecord(detail.result.actual)
   const pipeline = asRecord(actual.pipeline)
-  const query = firstValue(expected, ['query', 'question']) ?? firstValue(actual, ['query', 'question'])
+  const query = firstValue(expected, ['query', 'question'])
+    ?? firstValue(actual, ['query', 'question'])
+    ?? firstValue(caseInput, ['query', 'question', 'user_question', 'prompt'])
   const queryType = firstValue(pipeline, ['query_type']) ?? firstValue(actual, ['query_type'])
   const reference = firstValue(expected, ['reference_answer', 'expected_answer', 'ground_truth', 'answer', 'expected_behavior'])
   const requiredFacts = firstValue(expected, ['required_facts', 'facts'])
   const expectedEvidence = firstValue(expected, ['evidence', 'ground_truth_context', 'citations', 'evidence_refs'])
-  const retrievalDetails = Array.isArray(actual.details)
-    ? actual.details.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
-    : []
+  const retrievalDetails = evidenceRecords(actual.details)
   const retrievedEvidence = firstValue(actual, ['retrieved_contexts', 'contexts', 'retrieved_docs', 'actual_doc_strs'])
     ?? firstValue(asRecord(actual.ragas_input), ['contexts'])
   const answer = firstValue(actual, ['generated_answer', 'final_answer', 'answer', 'output', 'response'])
-  const explanation = firstValue(actual, ['reason', 'rationale', 'judge_reason'])
-  const metrics = Object.entries(detail.result.metrics || {})
+  const requiredFactCheck = asRecord(actual.required_fact_check)
+  const missingRequiredFacts = Array.isArray(requiredFactCheck.missing_facts)
+    ? requiredFactCheck.missing_facts.filter((fact): fact is string => typeof fact === 'string')
+    : []
+  const status = String(caseStatus ?? detail.result.status).toLowerCase()
+  const executionFailed = ['error', 'timeout', 'failed'].includes(status)
+  const trace = typeof detail.trace_id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(detail.trace_id) ? detail.trace_id : null
+  const metrics = Object.entries(detail.result.metrics || {}).filter(([key, value]) => /^[a-zA-Z0-9_@.-]{1,64}$/.test(key) && (typeof value === 'number' && Number.isFinite(value) || typeof value === 'boolean')).slice(0, 40)
   const retrievalMetrics = metrics.filter(([key]) => {
     const normalized = key.toLowerCase()
     return /^(recall@|precision@|context_noise|mrr$|ndcg@|chunk_|top1_accuracy$|reject_top1_accuracy$|dept_leak$|multi_hop_success$|sem_context_|retrieval)/.test(normalized)
@@ -98,44 +158,91 @@ function CaseDetailContent({ detail }: { detail: EvaluationV2RunCaseDetail }) {
       || /answer|faithfulness|correctness|judge|citation/.test(normalized)
   })
   const otherMetrics = metrics.filter(([key]) => !retrievalMetrics.some(([candidate]) => candidate === key) && !answerMetrics.some(([candidate]) => candidate === key))
-  const stageMetrics = asRecord(actual.stage_metrics)
-  const retrievalStages = Object.entries(stageMetrics).filter(([key]) => /^S[1-5]_/i.test(key))
-  const answerStages = Object.entries(stageMetrics).filter(([key]) => /^(generation|S[6-7]_)/i.test(key))
-
+  const isSql = runCase.module === 'sql' || firstValue(expected, ['gold_sql']) !== null
+  const isPlanner = runCase.module === 'planner'
+  const plannerOutcome = asRecord(actual.planner_outcome)
+  const errorStage = detail.result.error_stage || detail.failure_stage || ''
+  const plannerExecutionScope = detail.evaluation_mode === 'planner_live'
+    ? '调用模型生成并检查计划；不会执行计划中的工具或业务动作。'
+    : '只检查已发布题集的计划结构；不调用模型，也不产出质量分。'
+  const sqlProblems = Array.isArray(actual.problems) ? actual.problems : null
+  const sqlTables = firstValue(expected, ['expected_tables'])
+  const sqlGold = firstValue(expected, ['gold_sql'])
   return <div className="space-y-3 p-4">
     <div className="flex flex-wrap gap-x-5 gap-y-2 rounded-md bg-bg-elevated p-3 text-xs text-text-secondary">
       <span>用例修订：r{detail.case_revision}</span>
-      <span>状态：<StatusBadge status={detail.result.status} /></span>
-      {queryType !== null && <span>RAG 题型：{RAG_QUERY_TYPE_LABELS[textValue(queryType)] || textValue(queryType)}</span>}
+      <span>状态：<StatusBadge status={status} /></span>
+      {queryType !== null && <span>RAG 题型：{RAG_QUERY_TYPE_LABELS[textValue(queryType)] || '其他'}</span>}
       <span>时延：{typeof detail.latency_ms === 'number' ? `${detail.latency_ms} ms` : '—'}</span>
       <span>费用：{detail.cost_status === 'not_reported_by_legacy_runner' ? '旧 Runner 未归因' : `${detail.cost_amount ?? '—'} ${detail.cost_currency ?? ''}`.trim()}</span>
     </div>
 
     <DetailBlock title="用户问题">{textValue(query)}</DetailBlock>
-    <DetailBlock title="标准答案 / 预期行为">
-      {reference !== null ? textValue(reference) : textValue(expected)}
-      {requiredFacts !== null && <p className="mt-2 text-xs text-text-secondary">必需事实：{textValue(requiredFacts)}</p>}
-    </DetailBlock>
-    <DetailBlock title="模型回答">{answer !== null ? textValue(answer) : textValue(actual)}</DetailBlock>
+    {isSql ? <>
+      <DetailBlock title="标准 SQL（gold_sql）">{textValue(sqlGold)}</DetailBlock>
+      <DetailBlock title="期望数据表（expected_tables）">{textValue(sqlTables)}</DetailBlock>
+      <DetailBlock title="离线检查结果">
+        {sqlProblems !== null
+          ? sqlProblems.length > 0 ? textValue(sqlProblems) : '没有发现安全或契约问题。'
+          : '检查器没有返回问题明细。'}
+      </DetailBlock>
+      <p className="rounded-md bg-bg-elevated p-3 text-xs text-text-secondary">
+        {detail.execution_semantics === 'contract_only' || detail.evaluation_mode === 'offline'
+          ? '本次运行只做 SQL 规则与契约检查，不连接业务数据库、不执行查询，也没有模型生成结果。'
+          : '本次运行没有记录可确认的 SQL 执行范围，不应视为真实数据库查询验收。'}
+      </p>
+    </> : isPlanner ? <>
+      <p className="rounded-md bg-bg-elevated p-3 text-xs text-text-secondary">{plannerExecutionScope}</p>
+      <DetailBlock title="题集里的计划约束">
+        {selectedJson(expected, ['capabilities', 'should_not_contain', 'min_steps', 'max_steps', 'edges', 'params'])}
+      </DetailBlock>
+      <DetailBlock title={detail.evaluation_mode === 'planner_live' ? '本次生成的计划摘要' : '离线契约检查结果'}>
+        {selectedJson(actual, ['contract_valid', 'quality_scored', 'message', 'capabilities', 'node_count', 'edges', 'params', 'edge_match', 'step_count_ok', 'plan_contract_errors'])}
+      </DetailBlock>
+      {Object.keys(plannerOutcome).length > 0 && <DetailBlock title="Planner 调用状态">
+        {selectedJson(plannerOutcome, ['status', 'source', 'error_category', 'error_code', 'runtime_adjusted', 'errors'])}
+      </DetailBlock>}
+      {status === 'fail' && detail.result.error_msg && <DetailBlock title="未通过原因">{textValue(detail.result.error_msg)}</DetailBlock>}
+      {executionFailed && <p role="alert" className="rounded-md border border-amber-200 p-3 text-xs">
+        执行未完成，没有质量结论。{plannerOutcome.error_category ? `失败类别：${textValue(plannerOutcome.error_category)}。` : ''}{plannerOutcome.error_code ? `错误代码：${textValue(plannerOutcome.error_code)}。` : ''}
+      </p>}
+    </> : <>
+      <DetailBlock title="标准答案 / 预期行为">
+        {reference !== null ? textValue(reference) : '未提供可展示的参考答案。'}
+        {requiredFacts !== null && <p className="mt-2 text-xs text-text-secondary">必需事实：{textValue(requiredFacts)}</p>}
+      </DetailBlock>
+      <DetailBlock title="模型回答">{textValue(answer) !== '—' ? textValue(answer) : '本用例没有可展示的生成答案。'}</DetailBlock>
+      {requiredFactCheck.status === 'verified' && <DetailBlock title="必需事实覆盖核对">
+        <p>覆盖 {textValue(requiredFactCheck.covered_count)}/{textValue(requiredFactCheck.fact_count)} 条</p>
+        {missingRequiredFacts.length > 0
+          ? <div className="mt-2">
+            <p className="font-medium text-amber-800">未覆盖的必需事实</p>
+            <ul className="mt-1 list-disc space-y-1 pl-5 text-amber-900">
+              {missingRequiredFacts.map((fact, index) => <li key={`${fact}-${index}`}>{textValue(fact, 600)}</li>)}
+            </ul>
+          </div>
+          : <p className="mt-1 text-text-secondary">全部必需事实已覆盖。</p>}
+      </DetailBlock>}
+    </>}
     {retrievalDetails.length > 0
       ? <DetailBlock title="检索结果与命中证据"> <EvidenceList items={retrievalDetails} /> </DetailBlock>
-      : retrievedEvidence !== null && <DetailBlock title="检索结果与命中证据">{textValue(retrievedEvidence)}</DetailBlock>}
-    {expectedEvidence !== null && <DetailBlock title="标准证据">{textValue(expectedEvidence)}</DetailBlock>}
+      : evidenceRecords(retrievedEvidence).length > 0 && <DetailBlock title="检索结果与命中证据">{<EvidenceList items={evidenceRecords(retrievedEvidence)} />}</DetailBlock>}
+    {evidenceRecords(expectedEvidence).length > 0 && <DetailBlock title="标准证据">{<EvidenceList items={evidenceRecords(expectedEvidence)} />}</DetailBlock>}
     <MetricsTable title="检索质量评分" items={retrievalMetrics} />
-    {retrievalStages.length > 0 && <DetailBlock title="检索阶段记录">{textValue(Object.fromEntries(retrievalStages))}</DetailBlock>}
-    <MetricsTable title="答案质量评分" items={answerMetrics} />
-    {answerStages.length > 0 && <DetailBlock title="答案生成阶段记录">{textValue(Object.fromEntries(answerStages))}</DetailBlock>}
-    {otherMetrics.length > 0 && <MetricsTable title="其他评分指标" items={otherMetrics} />}
-    {explanation !== null && <DetailBlock title="评分理由">{textValue(explanation)}</DetailBlock>}
-    {detail.result.error_msg && <p role="alert" className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">{detail.result.error_stage || '执行错误'}：{detail.result.error_msg}</p>}
 
-    {detail.trace_id && <p className="break-all text-xs text-text-muted">Trace：
-      <a className="ml-1 text-accent hover:underline" href={`/observability/monitoring?tab=traces&q=${encodeURIComponent(detail.trace_id)}`}>{detail.trace_id}</a>
-    </p>}
+    <MetricsTable title="答案质量评分" items={answerMetrics} />
+
+    {otherMetrics.length > 0 && <MetricsTable title="其他评分指标" items={otherMetrics} />}
+
+    {executionFailed ? <p role="alert" className="rounded-md border border-amber-200 p-3 text-xs">执行未完成，未得出质量结论。{trace ? "可查看 Trace 定位原因。" : "可重新运行，或联系管理员确认原因。"}</p> : status === "fail" && <p className="text-xs text-text-muted">执行已完成，但未达到评测标准。</p>}
+
+    {trace ? <p className="break-all text-xs text-text-muted">Trace：
+      <a className="ml-1 text-accent hover:underline" href={buildEvaluationTraceHref(runId, trace)}>{trace}</a>
+    </p> : <p className="text-xs text-text-muted">此用例没有可查看的 Trace。</p>}
   </div>
 }
 
-export default function EvaluationV2RunCaseDetailButton({ runId, caseId }: { runId: string; caseId: string }) {
+export default function EvaluationV2RunCaseDetailButton({ runId, caseId, caseStatus }: { runId: string; caseId: string; caseStatus?: string }) {
   const [open, setOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
@@ -145,8 +252,11 @@ export default function EvaluationV2RunCaseDetailButton({ runId, caseId }: { run
     queryKey: ['admin', 'evaluation-v2-run-case-detail', runId, caseId],
     queryFn: () => evaluationService.getV2RunCaseDetail(runId, caseId),
     enabled: open,
+    retry: false,
     staleTime: 30_000,
   })
+
+  const notFound = detailQuery.error instanceof ApiError && detailQuery.error.status === 404
 
   useEffect(() => {
     if (!open) return
@@ -212,11 +322,13 @@ export default function EvaluationV2RunCaseDetailButton({ runId, caseId }: { run
         <div className="min-h-0 flex-1 overflow-y-auto">
           {detailQuery.isPending && <p role="status" className="p-5 text-sm text-text-secondary">正在读取脱敏后的逐题详情…</p>}
           {detailQuery.isError && <div className="space-y-3 p-5">
-            <p role="alert" className="rounded-md border border-red-200 p-3 text-sm text-red-800">{errMessage(detailQuery.error)}</p>
-            {!(detailQuery.error instanceof ApiError && detailQuery.error.status === 404) &&
-              <button type="button" className={ctl} onClick={() => void detailQuery.refetch()}>重新读取</button>}
+            <p role="alert" className="rounded-md border border-red-200 p-3 text-sm text-red-800">{notFound ? '没有找到该用例可查看的已保存详情，请返回运行详情核对。' : '暂时无法读取用例详情，请重试或返回运行详情。'}</p>
+            <div className="flex flex-wrap gap-2">
+              {!notFound && <button type="button" className={ctl} onClick={() => void detailQuery.refetch()}>重新读取</button>}
+              <button type="button" className={ctl} onClick={() => setOpen(false)}>返回运行详情</button>
+            </div>
           </div>}
-          {detailQuery.data && <CaseDetailContent detail={detailQuery.data} />}
+          {detailQuery.data && <CaseDetailContent detail={detailQuery.data} caseStatus={caseStatus} runId={runId} />}
         </div>
       </section>
     </div>

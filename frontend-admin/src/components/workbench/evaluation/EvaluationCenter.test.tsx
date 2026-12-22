@@ -1,14 +1,20 @@
-import { act } from 'react'
+import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
-const navigation = vi.hoisted(() => ({ pathname: '/evaluations/center', query: '', push: vi.fn() }))
+const navigation = vi.hoisted(() => ({ pathname: '/evaluations/center', query: '', push: vi.fn(), replace: vi.fn() }))
+const datasetsState = vi.hoisted(() => ({ mounts: 0 }))
+const datasetsProps = vi.hoisted(() => ({ last: {} as Record<string, unknown> }))
 vi.mock('next/navigation', () => ({
   usePathname: () => navigation.pathname,
-  useRouter: () => ({ push: navigation.push }),
+  useRouter: () => ({ push: navigation.push, replace: navigation.replace }),
   useSearchParams: () => new URLSearchParams(navigation.query),
 }))
-vi.mock('./proto/DatasetsTab', () => ({ default: () => <div data-panel="datasets">数据集</div> }))
+vi.mock('./EvaluationDatasetWorkspace', () => ({ default: function MockDatasetWorkspace(props: { domain?: string; onSelectDomain?: (domain: string) => void }) {
+  const [instance] = useState(() => ++datasetsState.mounts)
+  datasetsProps.last = { domain: props.domain || 'all', onSelectDomain: props.onSelectDomain }
+  return <div data-panel="datasets" data-instance={instance} data-domain={props.domain || 'all'}><button type="button" onClick={() => props.onSelectDomain?.('sql')}>进入 SQL</button>数据集</div>
+} }))
 const tracesProps = vi.hoisted(() => ({ last: {} as Record<string, unknown> }))
 vi.mock('./proto/FailedTracesTab', () => ({
   default: (props: { domain?: string }) => {
@@ -17,12 +23,11 @@ vi.mock('./proto/FailedTracesTab', () => ({
   },
 }))
 const runsProps = vi.hoisted(() => ({ last: {} as Record<string, unknown> }))
-vi.mock('./proto/RunsTab', () => ({ default: (props: { promptPrefill?: { key: string; version: string } | null; domain?: string }) => {
-  runsProps.last = { promptPrefill: props.promptPrefill ?? null, domain: props.domain ?? null }
+vi.mock('./proto/RunsTab', () => ({ default: (props: React.ComponentProps<typeof import('./proto/RunsTab').default>) => {
+  runsProps.last = { promptPrefill: props.promptPrefill ?? null, domain: props.domain ?? null, focusRunId: props.focusRunId, historyTargetPrefill: props.historyTargetPrefill, historyPagePrefill: props.historyPagePrefill, historyOpen: props.historyOpen, onRunLocationChange: props.onRunLocationChange }
   return <div data-panel="runs" data-prompt={props.promptPrefill?.key || ''} data-pv={props.promptPrefill?.version || ''} data-domain={props.domain || ''}>运行评测</div>
 } }))
-vi.mock('./proto/CompareTab', () => ({ default: () => <div data-panel="compare">结果对比</div> }))
-vi.mock('./DomainOverviewBar', () => ({ default: () => <div data-overview="bar">域质量总览</div> }))
+vi.mock('./proto/CompareTab', () => ({ default: (props: { domain?: string }) => <div data-panel="compare" data-domain={props.domain || ''}>结果对比</div> }))
 vi.mock('@/lib/auth', () => ({ atLeast: () => true }))
 
 import EvaluationCenter from './EvaluationCenter'
@@ -32,6 +37,9 @@ afterEach(() => {
   document.body.innerHTML = ''
   navigation.query = ''
   navigation.push.mockClear()
+  navigation.replace.mockClear()
+  datasetsState.mounts = 0
+  datasetsProps.last = {}
   runsProps.last = {}
 })
 function mount(): { root: Root; container: HTMLDivElement } {
@@ -43,18 +51,41 @@ function mount(): { root: Root; container: HTMLDivElement } {
 }
 
 describe('EvaluationCenter', () => {
-  it('默认进入数据集，三个功能区仅挂载当前面板，域导航默认全部', () => {
+  it('默认进入数据集模块总览，并在数据集页显示统一模块导航', () => {
     const { root, container } = mount()
     expect(container.textContent).toContain('评测中心')
     expect(container.textContent).toContain('数据集')
-    expect(container.querySelectorAll('[data-panel]')).toHaveLength(1)
-    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(3)
-    expect(container.querySelector('[data-overview="bar"]')).not.toBeNull()
-    expect(container.textContent).toContain('全部')
-    expect(container.textContent).toContain('编排智能体')
+    expect(container.querySelectorAll('[role="tabpanel"]')).toHaveLength(4)
+    expect(container.querySelector('[data-panel="runs"]')).toBeNull()
+    expect(container.querySelector('[data-panel="traces"]')).toBeNull()
+    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(4)
+    expect(container.querySelector('[data-overview="bar"]')).toBeNull()
+    const moduleNavigation = container.querySelector('[aria-label="评测业务模块"]')
+    expect(moduleNavigation).not.toBeNull()
+    expect(moduleNavigation?.querySelectorAll('button')).toHaveLength(5)
+    expect(moduleNavigation?.querySelector('button[aria-pressed="true"]')?.textContent).toBe('全部')
     act(() => root.unmount())
   })
-  it('结果对比 tab 已隐藏，旧入口别名统一收敛到三个核心区', () => {
+
+  it('切换功能区后保留已打开页面及筛选、分页所在的组件状态', () => {
+    const { root, container } = mount()
+    const datasetInstance = container.querySelector('[data-panel="datasets"]')?.getAttribute('data-instance')
+    const traceTab = Array.from(container.querySelectorAll('[role="tab"]')).find(tab => tab.textContent === '失败 Trace')
+    act(() => traceTab?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
+    expect(navigation.push).toHaveBeenCalledWith('/evaluations/center?tab=traces')
+
+    navigation.query = 'tab=traces'
+    act(() => root.render(<EvaluationCenter />))
+    expect(container.querySelector('#evaluation-panel-traces')?.hasAttribute('hidden')).toBe(false)
+    expect(container.querySelector('[data-panel="traces"]')).not.toBeNull()
+
+    navigation.query = 'tab=datasets'
+    act(() => root.render(<EvaluationCenter />))
+    expect(container.querySelector('[data-panel="datasets"]')?.getAttribute('data-instance')).toBe(datasetInstance)
+    expect(container.querySelector('#evaluation-panel-traces')?.hasAttribute('hidden')).toBe(true)
+    act(() => root.unmount())
+  })
+  it('旧入口映射到明确功能区，结果对比保留为正式入口', () => {
     navigation.query = 'tab=feedback'
     const feedback = mount()
     expect(feedback.container.querySelector('[data-panel="datasets"]')).not.toBeNull()
@@ -62,7 +93,7 @@ describe('EvaluationCenter', () => {
 
     navigation.query = 'tab=results'
     const results = mount()
-    expect(results.container.querySelector('[role="tabpanel"]')?.getAttribute('aria-label')).toBe('运行评测')
+    expect(results.container.querySelector('#evaluation-panel-runs')?.getAttribute('aria-label')).toBe('运行评测')
     act(() => results.root.unmount())
 
     navigation.query = 'tab=gates'
@@ -70,18 +101,23 @@ describe('EvaluationCenter', () => {
     expect(gates.container.querySelector('[data-panel="runs"]')).not.toBeNull()
     act(() => gates.root.unmount())
 
-    // compare 深链不再可达，收敛到运行评测（对比语义归属运行结果）
+    // 旧对比链接继续进入单独的结果对比工作区。
     navigation.query = 'tab=compare'
     const compare = mount()
-    expect(compare.container.querySelector('[data-panel="runs"]')).not.toBeNull()
+    expect(compare.container.querySelector('[data-panel="compare"]')).not.toBeNull()
     act(() => compare.root.unmount())
+
+    navigation.query = 'tab=comparison'
+    const comparison = mount()
+    expect(comparison.container.querySelector('[data-panel="compare"]')).not.toBeNull()
+    act(() => comparison.root.unmount())
   })
   it('失败 Trace 深链进入 Trace 功能区并透传业务域', () => {
     navigation.query = 'tab=traces&domain=sql'
     const traces = mount()
     expect(traces.container.querySelector('[data-panel="traces"]')).not.toBeNull()
     expect(traces.container.querySelector('[data-panel="traces"]')?.getAttribute('data-domain')).toBe('sql')
-    expect(traces.container.querySelector('[role="tabpanel"]')?.getAttribute('aria-label')).toBe('失败 Trace')
+    expect(traces.container.querySelector('#evaluation-panel-traces')?.getAttribute('aria-label')).toBe('失败 Trace')
     act(() => traces.root.unmount())
 
     navigation.query = 'tab=traces'
@@ -119,22 +155,66 @@ describe('EvaluationCenter', () => {
     expect(none.container.querySelector('[data-panel="runs"]')?.getAttribute('data-domain')).toBe('all')
     act(() => none.root.unmount())
   })
-  it('数据集中心挂载 RAG 五维质量雷达与 36 份评测语料中心', () => {
-    const { root, container } = mount()
-    expect(container.textContent).toContain('RAG 五维核心质量雷达')
-    expect(container.textContent).toContain('36 份评测基准语料中心')
-    expect(container.textContent).toContain('已入库 36 份全量测试文件')
-    expect(container.textContent).toContain('TEST-CS-001_虚构客服退换与工单处理规则.md')
+  it('同一个业务域筛选同时传给数据集、Trace 和运行页', () => {
+    navigation.query = 'tab=datasets&domain=sql'
+    const datasets = mount()
+    expect(datasets.container.querySelector('[data-panel="datasets"] [data-domain]')?.getAttribute('data-domain')).toBe('sql')
+    expect(datasetsProps.last).toMatchObject({ domain: 'sql' })
+    expect(datasets.container.querySelector('[aria-label="评测业务模块"] button[aria-pressed="true"]')?.textContent).toBe('SQL')
+    expect(datasets.container.textContent).not.toContain('← 全部模块')
+    act(() => datasets.root.unmount())
 
-    // 切换到传统用例集
-    const casesBtn = Array.from(container.querySelectorAll('button')).find(b =>
-      b.textContent?.includes('用例与数据集管理'),
-    )
-    expect(casesBtn).toBeDefined()
-    act(() => {
-      casesBtn?.click()
-    })
-    expect(container.textContent).toContain('管理测试用例与发布版本')
+    navigation.query = 'tab=traces&domain=sql'
+    const traces = mount()
+    expect(traces.container.querySelector('[data-panel="traces"]')?.getAttribute('data-domain')).toBe('sql')
+    act(() => traces.root.unmount())
+
+    navigation.query = 'tab=runs&domain=sql'
+    const runs = mount()
+    expect(runs.container.querySelector('[data-panel="runs"]')?.getAttribute('data-domain')).toBe('sql')
+    act(() => runs.root.unmount())
+  })
+  it('四个功能区都显示同一模块导航并保留当前模块', () => {
+    for (const tab of ['datasets', 'traces', 'runs', 'compare']) {
+      navigation.query = `tab=${tab}&domain=sql`
+      const { root, container } = mount()
+      const moduleNavigation = container.querySelector('[aria-label="评测业务模块"]')
+      expect(moduleNavigation).not.toBeNull()
+      expect(moduleNavigation?.querySelectorAll('button')).toHaveLength(5)
+      expect(moduleNavigation?.querySelector('button[aria-pressed="true"]')?.textContent).toBe('SQL')
+      act(() => root.unmount())
+    }
+  })
+  it('从模块总览进入模块时清除上一个模块遗留的筛选和历史状态', () => {
+    navigation.query = 'tab=datasets&domain=cs&dataset_q=FAQ&dataset_page=2&run=old-run&target=old-target&view=history&run_page=3&suite_version_id=old-suite&dataset_id=old-dataset&dataset_view=candidates'
+    const { root, container } = mount()
+    const sql = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === '进入 SQL')
+    act(() => sql?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
+    expect(navigation.push).toHaveBeenCalledWith('/evaluations/center?tab=datasets&domain=sql')
+    act(() => root.unmount())
+  })
+  it('没有真实数据时不会显示写死的雷达图和入库数量', () => {
+    const { root, container } = mount()
+    expect(container.querySelector('[data-panel="datasets"]')).not.toBeNull()
+    expect(container.textContent).not.toMatch(/RAG 五维核心质量雷达|已入库 36 份|36 份评测基准语料|TEST-CS-001/)
+    act(() => root.unmount())
+  })
+
+  it('直接打开运行地址能恢复对象历史和详情，返回记录保留对象', () => {
+    navigation.query = 'tab=runs&view=history&target=travel-provider&run=run-123'
+    const { root } = mount()
+    expect(runsProps.last).toMatchObject({ historyOpen: true, historyTargetPrefill: 'travel-provider', historyPagePrefill: 0, focusRunId: 'run-123' })
+    act(() => (runsProps.last.onRunLocationChange as Function)('', 'travel-provider', true, 0))
+    expect(navigation.replace).toHaveBeenCalledWith('/evaluations/center?tab=runs&view=history&target=travel-provider')
+    act(() => root.unmount())
+  })
+
+  it('刷新后恢复对象历史页码并把下一页写进链接', () => {
+    navigation.query = 'tab=runs&view=history&target=sql&run_page=2'
+    const { root } = mount()
+    expect(runsProps.last).toMatchObject({ historyOpen: true, historyTargetPrefill: 'sql', historyPagePrefill: 2 })
+    act(() => (runsProps.last.onRunLocationChange as Function)('', 'sql', true, 3))
+    expect(navigation.replace).toHaveBeenCalledWith('/evaluations/center?tab=runs&view=history&target=sql&run_page=3')
     act(() => root.unmount())
   })
 })

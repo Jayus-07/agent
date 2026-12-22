@@ -3,10 +3,14 @@
 from typing import Any
 
 SUPPORTED_RUNNER_MODULES = frozenset({
-    "rag", "sql", "cs", "e2e", "travel", "travel-provider",
+    "rag", "sql", "cs", "travel", "travel-provider",
 })
 CONTRACT_ONLY_RUNNER_MODULES = frozenset({"sql", "cs", "e2e"})
 QUALITY_RUNNER_MODULES = frozenset(SUPPORTED_RUNNER_MODULES - CONTRACT_ONLY_RUNNER_MODULES - {"rag"})
+PLANNER_LIVE_MODE = "planner_live"
+PLANNER_SUPPORTED_MODES = frozenset({"offline", PLANNER_LIVE_MODE})
+CS_FULL_PATH_READONLY_MODE = "cs_full_path_readonly"
+TRAVEL_LIVE_MODE = "travel_live"
 SUPPORTED_RUNNER_BINDINGS = {
     "answer_quality": "deterministic",
     "evidence_quality": "evidence",
@@ -17,6 +21,34 @@ MACHINE_RUNNER_BINDINGS = frozenset({"answer_quality", "evidence_quality"})
 
 class UnsupportedRunnerCapabilityError(ValueError):
     """当前 Runner 未适配的公开能力请求。"""
+
+
+def require_supported_evaluation_mode(module: str, evaluation_mode: str) -> None:
+    """校验模块的运行方式，防止在线模式误用于其他 Runner。"""
+    normalized_module = str(module).strip()
+    normalized_mode = str(evaluation_mode).strip()
+    if normalized_mode == CS_FULL_PATH_READONLY_MODE:
+        if normalized_module != "cs":
+            raise ValueError("客服只读完整链路只能用于客服模块")
+        return
+    if normalized_mode == TRAVEL_LIVE_MODE:
+        if normalized_module != "travel":
+            raise ValueError("travel_live 运行方式只能用于旅游模块")
+        return
+    if normalized_module == "cs" and normalized_mode not in {
+        "offline", CS_FULL_PATH_READONLY_MODE,
+    }:
+        raise ValueError("客服模块只支持离线契约或只读完整链路")
+    if normalized_module == "travel" and normalized_mode not in {
+        "offline", TRAVEL_LIVE_MODE,
+    }:
+        raise ValueError("旅游模块只支持离线模拟或真实地图链路")
+    if normalized_module == "planner":
+        if normalized_mode not in PLANNER_SUPPORTED_MODES:
+            raise ValueError("Planner 只支持离线契约检查或 planner_live 计划生成")
+        return
+    if normalized_mode == PLANNER_LIVE_MODE:
+        raise ValueError("planner_live 运行方式只能用于 Planner 模块")
 
 
 def require_supported_runner_module(module: str) -> str:
@@ -48,6 +80,13 @@ def require_supported_runner_evaluators(
     module: str = "rag",
 ) -> None:
     """拒绝把当前 Runner 无法执行的评分器绑定到可运行 Suite。"""
+    if module == "planner":
+        if evaluator_refs:
+            raise UnsupportedRunnerCapabilityError(
+                "Planner 使用内置计划契约评分，不接受外部评分器绑定。"
+            )
+        return
+
     supported_bindings = SUPPORTED_RUNNER_BINDINGS
     machine_bindings = MACHINE_RUNNER_BINDINGS
     if module != "rag":

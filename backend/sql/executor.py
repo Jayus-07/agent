@@ -394,6 +394,137 @@ def execute_sql_struct(
         )
 
 
+def execute_eval_sql_struct(
+    sql: str,
+    *,
+    target_id: str,
+    params: dict[str, Any] | None = None,
+    timeout: float = None,
+    connector=None,
+) -> SQLResult:
+    """用固定评测目标单次只读连接；缺少显式绑定时绝不碰业务连接池。"""
+    from backend.evaluation_v2.sql_targets import (
+        SQL_EVALUATION_DATABASE,
+        SQL_EVALUATION_ROLE,
+        resolve_sql_evaluation_target,
+    )
+
+    db_config = resolve_sql_evaluation_target(target_id)
+    if db_config is None:
+        raise ValueError("SQL 评测合成库未显式绑定或未配置，拒绝执行")
+    if timeout is None:
+        timeout = schema_loader.query_timeout
+    params = params or {}
+    if connector is None:
+        connector = psycopg2.connect
+    t0 = time.monotonic()
+    conn = None
+    try:
+        conn = connector(**db_config)
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("BEGIN")
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SET LOCAL statement_timeout = %s", (int(timeout * 1000),))
+            _verify_eval_sql_sandbox(cur, SQL_EVALUATION_DATABASE, SQL_EVALUATION_ROLE)
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+            columns = [desc.name for desc in cur.description] if cur.description else []
+            result_dicts = [dict(row) for row in rows]
+            lineage = _output_lineage(sql)
+            masked = [_mask_row(row, columns, lineage) for row in result_dicts]
+            conn.commit()
+            elapsed = time.monotonic() - t0
+            logger.info("[Executor:eval-sql] 合成库只读查询完成: %s 行", len(rows))
+            return SQLResult.success(masked, columns, sql=sql, elapsed=elapsed)
+    except (OperationalError, ProgrammingError) as exc:
+        status, error_type = _classify_pg_error(exc)
+        if isinstance(exc, OperationalError) and status == "failed":
+            error_type = "connection"
+        elapsed = time.monotonic() - t0
+        logger.warning("[Executor:eval-sql] 失败 status=%s type=%s", status, error_type)
+        return SQLResult.failed(
+            status=status, error=_struct_error_text(status, timeout),
+            error_type=error_type, sql=sql, elapsed=elapsed,
+        )
+    except Exception as exc:
+        elapsed = time.monotonic() - t0
+        logger.error("[Executor:eval-sql] 失败 type=%s", type(exc).__name__)
+        return SQLResult.failed(
+            status="failed", error=_struct_error_text("failed", timeout),
+            error_type="unknown", sql=sql, elapsed=elapsed,
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            conn.close()
+
+
+def _verify_eval_sql_sandbox(cur, database_name: str, role_name: str) -> None:
+    """每次实跑核对固定库、专用无继承角色和仅一张只读夹具表。"""
+    cur.execute(
+        "SELECT current_database() AS database_name, current_user AS role_name, "
+        "r.rolsuper AS is_superuser, r.rolcreatedb AS can_createdb, "
+        "r.rolcreaterole AS can_createrole, r.rolcanlogin AS can_login, "
+        "r.rolinherit AS inherits, r.rolreplication AS can_replicate, "
+        "r.rolbypassrls AS can_bypass_rls, "
+        "EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid) AS has_membership, "
+        "has_database_privilege(current_user, current_database(), 'CREATE') AS db_create, "
+        "has_database_privilege(current_user, current_database(), 'TEMPORARY') AS db_temp, "
+        "has_schema_privilege(current_user, 'product', 'USAGE') AS product_usage, "
+        "has_schema_privilege(current_user, 'product', 'CREATE') AS product_create, "
+        "has_schema_privilege(current_user, 'public', 'USAGE') AS public_usage, "
+        "has_schema_privilege(current_user, 'public', 'CREATE') AS public_create, "
+        "has_table_privilege(current_user, 'product.products', 'SELECT') AS table_select, "
+        "has_table_privilege(current_user, 'product.products', 'INSERT') AS table_insert, "
+        "has_table_privilege(current_user, 'product.products', 'UPDATE') AS table_update, "
+        "has_table_privilege(current_user, 'product.products', 'DELETE') AS table_delete, "
+        "has_table_privilege(current_user, 'product.products', 'TRUNCATE') AS table_truncate, "
+        "COALESCE((SELECT array_agg(n.nspname || '.' || c.relname ORDER BY n.nspname, c.relname) "
+        "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') "
+        "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+        "AND n.nspname !~ '^pg_toast'), ARRAY[]::text[]) AS relations, "
+        "COALESCE((SELECT array_agg(nspname ORDER BY nspname) FROM pg_namespace "
+        "WHERE nspname NOT IN ('pg_catalog', 'information_schema') "
+        "AND nspname !~ '^pg_toast' AND nspname !~ '^pg_temp_'), ARRAY[]::text[]) AS schemas "
+        "FROM pg_roles r WHERE r.rolname = current_user"
+    )
+    row = cur.fetchone()
+    if row is None:
+        raise ValueError("评测数据库缺少只读角色")
+    actual = dict(row)
+    expected = {
+        "database_name": database_name,
+        "role_name": role_name,
+        "is_superuser": False,
+        "can_createdb": False,
+        "can_createrole": False,
+        "can_login": True,
+        "inherits": False,
+        "can_replicate": False,
+        "can_bypass_rls": False,
+        "has_membership": False,
+        "db_create": False,
+        "db_temp": False,
+        "product_usage": True,
+        "product_create": False,
+        "public_usage": False,
+        "public_create": False,
+        "table_select": True,
+        "table_insert": False,
+        "table_update": False,
+        "table_delete": False,
+        "table_truncate": False,
+        "relations": ["product.products"],
+        "schemas": ["product", "public"],
+    }
+    if actual != expected:
+        raise ValueError("SQL 评测库结构或只读角色权限与固定合成库不一致")
+
+
 # =================================================
 # 列级脱敏
 # =================================================

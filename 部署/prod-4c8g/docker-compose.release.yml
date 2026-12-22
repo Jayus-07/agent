@@ -23,6 +23,8 @@ services:
     image: ${IMAGE_BACKEND:?IMAGE_BACKEND is required}
   report-worker:
     image: ${IMAGE_BACKEND:?IMAGE_BACKEND is required}
+  evaluation-worker:
+    image: ${IMAGE_BACKEND:?IMAGE_BACKEND is required}
   beat:
     image: ${IMAGE_BACKEND:?IMAGE_BACKEND is required}
   cs-dispatcher:

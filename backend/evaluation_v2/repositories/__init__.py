@@ -21,7 +21,10 @@ from backend.evaluation_v2.repositories.base import (
 from backend.evaluation_v2.repositories.datasets import (
     list_datasets,
     get_dataset_domain,
+    archive_dataset,
     create_dataset,
+    delete_dataset,
+    rename_dataset,
     ensure_dataset,
     list_dataset_versions,
     get_dataset_version_coverage,
@@ -117,7 +120,10 @@ __all__ = [
     # Datasets
     "list_datasets",
     "get_dataset_domain",
+    "archive_dataset",
     "create_dataset",
+    "delete_dataset",
+    "rename_dataset",
     "ensure_dataset",
     "list_dataset_versions",
     "get_dataset_version_coverage",

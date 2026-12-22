@@ -33,6 +33,24 @@ from backend.evaluation_v2.repositories.base import (
     _valid_evidence,
 )
 
+
+def _requires_independent_candidate_reviewer(
+    created_by: str,
+    actor: str,
+    metadata: Any,
+    expected: Any,
+) -> bool:
+    """候选或核验后的标准结果标为高风险时，创建者不能自批。"""
+    if created_by != actor:
+        return False
+    for value in (metadata, expected):
+        if isinstance(value, dict) and str(value.get("risk_level", "")).lower() in {
+            "high", "critical",
+        }:
+            return True
+    return False
+
+
 def _candidate_domain(cur: Any, tenant_id: str, payload: dict[str, Any]) -> str:
     source_ref = payload.get("source_ref") or {}
     dataset_key = str(source_ref.get("dataset_key", "")).strip()
@@ -57,7 +75,7 @@ def get_candidate_review_context(tenant_id: str, candidate_id: str) -> dict[str,
     tenant_id = _tenant(tenant_id)
     with _transaction(tenant_id) as (_conn, cur):
         cur.execute(
-            "SELECT payload_json FROM evaluation_v2.eval_candidates WHERE tenant_id = %s AND candidate_id = %s",
+            "SELECT source_kind, payload_json FROM evaluation_v2.eval_candidates WHERE tenant_id = %s AND candidate_id = %s",
             (tenant_id, candidate_id),
         )
         row = _dict(cur.fetchone())
@@ -66,7 +84,11 @@ def get_candidate_review_context(tenant_id: str, candidate_id: str) -> dict[str,
         payload = row["payload_json"]
         if isinstance(payload, str):
             payload = json.loads(payload)
-        return {"domain": _candidate_domain(cur, tenant_id, payload), "payload": payload}
+        return {
+            "domain": _candidate_domain(cur, tenant_id, payload),
+            "source_kind": str(row.get("source_kind") or ""),
+            "payload": payload,
+        }
 
 
 def list_case_evidence(
@@ -754,9 +776,9 @@ def review_candidate(
         promoted_case_revision = None
         annotation_fields: dict[str, Any] = {}
         if verdict == "approved":
-            if current["created_by"] == actor and str(payload.get("metadata", {}).get("risk_level", "")) in {
-                "high", "critical",
-            }:
+            if _requires_independent_candidate_reviewer(
+                current["created_by"], actor, payload.get("metadata"), expected,
+            ):
                 raise PermissionError("高风险候选需由不同于创建者的审核者批准")
             if not isinstance(expected, dict) or not expected:
                 raise ValueError("批准候选必须填写经核验的标准事实")

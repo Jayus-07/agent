@@ -155,6 +155,49 @@ def _trace_tags(record) -> dict:
     return tags if isinstance(tags, dict) else {}
 
 
+def _evaluation_trace_domain(record) -> str:
+    """按评测中心的业务域规则给 Trace 归类，供服务端先筛选再分页。"""
+    workflow = str(_trace_value(record, "workflow_name", "") or "").strip().lower()
+    workflow_kind = str(_trace_value(record, "workflow_kind", "") or "").strip().lower()
+    metadata = _trace_value(record, "metadata", {}) or {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    metadata_domain = str(metadata.get("domain") or "").strip().lower()
+    aliases = {
+        "rag": "rag",
+        "sql": "sql",
+        "cs": "cs",
+        "customer_service": "cs",
+        "travel": "travel",
+        "travel-provider": "travel",
+        "planner": "planner",
+        "tool": "planner",
+        "e2e": "e2e",
+        "agent": "agent",
+    }
+    if metadata_domain in aliases:
+        return aliases[metadata_domain]
+    if "e2e" in workflow:
+        return "e2e"
+
+    source = classify_trace_source(workflow, _trace_tags(record))
+    if source == SOURCE_TRAVEL or "travel" in workflow:
+        return "travel"
+    if source == SOURCE_CS or "customer_service" in workflow or workflow == "cs":
+        return "cs"
+    if "sql" in workflow:
+        return "sql"
+    if (
+        workflow_kind == "knowledge_index"
+        or workflow == "knowledge_index"
+        or metadata.get("workflow_kind") == "knowledge_index"
+        or "rag" in workflow
+    ):
+        return "rag"
+    if "planner" in workflow or "tool" in workflow:
+        return "planner"
+    return "agent"
+
+
 def _trace_run_status(record) -> str:
     """与运行监控 DTO 一致的安全终态分类，不读取或解析自由文本。"""
     status = str(_trace_value(record, "status", "") or "").strip().lower()
@@ -210,6 +253,7 @@ def _filter_authorized_traces(
     model: str | None = None,
     kb_id: str | None = None,
     query: str | None = None,
+    eval_domain: str | None = None,
 ) -> list:
     if request is not None:
         from backend.app.api.routes._trace_authz import trace_visible_to
@@ -221,8 +265,14 @@ def _filter_authorized_traces(
     until_utc = _as_utc_datetime(until)
     normalized_status = (status or "").strip().lower()
     normalized_query = (query or "").strip().lower()
+    normalized_eval_domain = (eval_domain or "").strip().lower()
     result = []
     for record in records:
+        if (
+            normalized_eval_domain
+            and _evaluation_trace_domain(record) != normalized_eval_domain
+        ):
+            continue
         if workflow_name and _trace_value(record, "workflow_name", "") != workflow_name:
             continue
         if session_id and _trace_value(record, "session_id", "") != session_id:
@@ -329,6 +379,10 @@ async def list_traces(
         model: str | None = Query(None),
         kb_id: str | None = Query(None),
         query: str | None = Query(None),
+        eval_domain: str | None = Query(
+            None,
+            pattern="^(rag|sql|cs|travel|planner|e2e|agent)$",
+        ),
         _reader=Depends(_require_trace_reader)):
     """在当前 TraceStore 留存范围内筛选并分页返回已授权 Trace。
 
@@ -339,6 +393,7 @@ async def list_traces(
     用它，键与契约 lock/指标同口径。
     source：来源三分类过滤（travel|cs|ai_assistant，2026-10-08 #12），分类
     唯一出口 observability.trace_source；未知值忽略（不 422，前端下拉不产生）。
+    eval_domain：评测中心业务域过滤；先于分页执行，total 与当前页使用同一口径。
     """
     # 单测直调 handler 时，FastAPI 的 Query 默认对象不是普通值；归一后继续
     # 沿用同一过滤逻辑。HTTP 请求始终由依赖注入身份并执行资源级授权。
@@ -353,6 +408,7 @@ async def list_traces(
     model = model if isinstance(model, str) else None
     kb_id = kb_id if isinstance(kb_id, str) else None
     query = query if isinstance(query, str) else None
+    eval_domain = eval_domain if isinstance(eval_domain, str) else None
     exclude_running = exclude_running if isinstance(exclude_running, bool) else False
     limit = limit if isinstance(limit, int) else 20
     offset = offset if isinstance(offset, int) else 0
@@ -372,7 +428,7 @@ async def list_traces(
         has_tag=has_tag, has_tool=has_tool, source=source,
         status=status, since=since, until=until,
         exclude_running=exclude_running, model=model, kb_id=kb_id,
-        query=query,
+        query=query, eval_domain=eval_domain,
     )
     page = filtered[offset:offset + limit]
     traces = [_stored_dict_to_dto(d) if isinstance(d, dict) else _to_trace_dto(d)

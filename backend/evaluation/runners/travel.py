@@ -72,6 +72,15 @@ def _snapshot_actual(final: dict) -> dict:
             for poi in [item.get("poi")]
             if isinstance(poi, dict) and poi.get("name")
         ],
+        "itinerary_poi_sources": sorted({
+            str(poi.get("source") or "").strip()
+            for day in (it.get("days") or [])
+            if isinstance(day, dict)
+            for item in (day.get("items") or [])
+            if isinstance(item, dict)
+            for poi in [item.get("poi")]
+            if isinstance(poi, dict) and poi.get("source")
+        }),
         "notes": list(final.get("notes") or []),
         "has_itinerary": bool(it),
         "clarification": (not it) and bool(ans),
@@ -320,6 +329,17 @@ def _run_case(case: TestCase) -> EvalResult:
         with _ProviderFailure(bool(meta.get("fail_transit")), bool(meta.get("fail_poi"))):
             final = _invoke_turn(graph, case.question, session, tid)
             act = _snapshot_actual(final)
+            live_sources = [
+                source.lower()
+                for source in act.get("itinerary_poi_sources", [])
+                if isinstance(source, str)
+            ]
+            real_provider_source_seen = any(
+                source.startswith(("tencent", "amap")) for source in live_sources
+            )
+            act["real_provider_source_seen"] = real_provider_source_seen
+            if meta.get("require_live_provider_source") and not real_provider_source_seen:
+                reasons.append("[runner]行程未包含腾讯或高德真实地图来源")
             reasons += _judge_one(case.expected, act, "turn1")
             actual_turns.append(act)
 

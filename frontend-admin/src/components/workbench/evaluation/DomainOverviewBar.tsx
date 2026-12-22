@@ -10,6 +10,7 @@ import { useQuery } from '@tanstack/react-query'
 import { evaluationService } from '@/api/evaluation'
 import { promptsService } from '@/api/prompts'
 import { atLeast } from '@/lib/auth'
+import { evaluationExecutionStatus } from './evaluationRunFormatting'
 import { ctl } from './proto/evalUi'
 import {
   ALL_DOMAIN,
@@ -27,6 +28,10 @@ interface DomainLatest {
   passRate: number | null
   time: string | null
   running: boolean
+  status: string
+  source?: string | null
+  recorded?: string
+  qualityInvalid?: boolean
 }
 
 function asNumber(value: unknown): number | null {
@@ -46,6 +51,16 @@ function fmtTime(value: string | null): string {
   return Number.isNaN(d.getTime()) ? '—' : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+function sourceLabel(source: string | null | undefined): string {
+  const value = (source || '').trim().toLowerCase()
+  if (['v2', 'evaluation_v2', 'managed', 'eval-center'].includes(value)) return '管理端运行'
+  if (value.includes('prompt') || value.includes('release')) return 'Prompt 发布评测'
+  if (['cli', 'manual'].includes(value)) return 'CLI 台账'
+  if (value === 'online') return '线上采样'
+  if (value === 'ledger' || value === 'file') return '历史台账'
+  return '来源未标注'
+}
+
 export default function DomainOverviewBar({ domain, onSelectDomain }: { domain: DomainFilter; onSelectDomain: (next: DomainFilter) => void }) {
   const allowed = atLeast('super_admin')
   const overviewQuery = useQuery({
@@ -58,11 +73,19 @@ export default function DomainOverviewBar({ domain, onSelectDomain }: { domain: 
           const latest = {} as Record<EvalDomain, DomainLatest | undefined>
           for (const item of EVAL_DOMAINS) {
             const entry = unified[item.key]
-            if (entry) {
+            if (entry && (entry.run_id || entry.time || entry.status)) {
               latest[item.key] = {
                 passRate: asNumber(entry.pass_rate),
                 time: entry.time || null,
                 running: Boolean(entry.running),
+                status: entry.status || (entry.running ? "running" : ""),
+                source: entry.source,
+                qualityInvalid: String(entry.gate_verdict || "").toUpperCase() === "INVALID",
+                recorded: Number.isInteger(entry.total_cases) && entry.total_cases > 0
+                  && typeof entry.completed_cases === "number" && Number.isInteger(entry.completed_cases) && entry.completed_cases >= 0
+                  && entry.completed_cases <= entry.total_cases
+                  ? `已记录 ${entry.completed_cases} / ${entry.total_cases} 题`
+                  : undefined,
               }
             }
           }
@@ -71,11 +94,17 @@ export default function DomainOverviewBar({ domain, onSelectDomain }: { domain: 
       } catch {
         // 服务端端点不可达时软降级为既有多路前端聚合
       }
-      const [releases, ledgerRuns, v2Runs] = await Promise.all([
-        promptsService.listAllReleases(OVERVIEW_LIMIT).catch(() => []),
-        evaluationService.listRuns(OVERVIEW_LIMIT).catch(() => []),
-        evaluationService.listV2Runs(OVERVIEW_LIMIT).catch(() => []),
+      const [releasesResult, ledgerResult, v2Result] = await Promise.allSettled([
+        promptsService.listAllReleases(OVERVIEW_LIMIT),
+        evaluationService.listRuns(OVERVIEW_LIMIT),
+        evaluationService.listV2Runs(OVERVIEW_LIMIT),
       ])
+      if ([releasesResult, ledgerResult, v2Result].some(result => result.status === 'rejected')) {
+        throw new Error('备用评测摘要数据读取失败')
+      }
+      const releases = releasesResult.status === 'fulfilled' ? releasesResult.value : []
+      const ledgerRuns = ledgerResult.status === 'fulfilled' ? ledgerResult.value : []
+      const v2Runs = v2Result.status === 'fulfilled' ? v2Result.value : []
       const latest = {} as Record<EvalDomain, DomainLatest | undefined>
       for (const record of releases) {
         const key = promptKeyToDomain(record.prompt_key)
@@ -84,6 +113,9 @@ export default function DomainOverviewBar({ domain, onSelectDomain }: { domain: 
           passRate,
           time: record.created_at || record.updated_at || null,
           running: !['failed', 'passed', 'approved', 'published', 'rolled_back'].includes(record.status),
+          source: 'prompt_release',
+          status: ['passed', 'approved', 'published'].includes(record.status) ? 'completed'
+            : ['failed', 'rolled_back'].includes(record.status) ? 'failed' : 'running',
         })
       }
       for (const run of ledgerRuns) {
@@ -91,7 +123,10 @@ export default function DomainOverviewBar({ domain, onSelectDomain }: { domain: 
         latest[key] = pickLatest(latest[key], {
           passRate: asNumber(run.pass_rate),
           time: run.timestamp || null,
-          running: run.status === 'running',
+          running: ['running', 'executing'].includes(run.status || ''),
+          source: run.trigger || 'ledger',
+          status: /^(?:PASS|completed)$/i.test(run.status || '') ? 'completed' : run.status || '',
+          qualityInvalid: String(run.validity || '').toUpperCase() === 'INVALID',
         })
       }
       for (const run of v2Runs) {
@@ -102,6 +137,11 @@ export default function DomainOverviewBar({ domain, onSelectDomain }: { domain: 
           passRate: total > 0 && passed !== null ? passed / total : null,
           time: run.finished_at || run.created_at || null,
           running: !['completed', 'failed', 'cancelled', 'blocked'].includes(run.job_status),
+          status: run.job_status,
+          source: 'v2',
+          qualityInvalid: String(run.gate_verdict || '').toUpperCase() === 'INVALID',
+          recorded: total > 0 && Number.isInteger(run.completed_cases) && run.completed_cases >= 0 && run.completed_cases <= total
+            ? '已记录 ' + run.completed_cases + ' / ' + total + ' 题' : undefined,
         })
       }
       return latest
@@ -109,20 +149,37 @@ export default function DomainOverviewBar({ domain, onSelectDomain }: { domain: 
     refetchInterval: query => (Object.values(query.state.data ?? {}).some(item => item?.running) ? 5000 : false),
   })
 
-  if (!allowed) return null
   const latest = overviewQuery.data
 
-  return <div className="flex flex-wrap items-stretch gap-2 px-3 pb-1 pt-3" role="group" aria-label="域质量总览">
-    {EVAL_DOMAINS.map(item => {
+  return <div className="flex flex-wrap items-stretch gap-2 px-3 pb-2 pt-3" role="group" aria-label="按业务域筛选">
+    <button
+      type="button"
+      aria-pressed={domain === ALL_DOMAIN}
+      className={`${ctl} self-center px-3 py-2 text-xs ${domain === ALL_DOMAIN ? 'border-accent text-accent' : ''}`}
+      onClick={() => onSelectDomain(ALL_DOMAIN)}
+    >全部</button>
+    {!allowed ? EVAL_DOMAINS.map(item => {
+      const selected = domain === item.key
+      return <button
+        key={item.key}
+        type="button"
+        aria-pressed={selected}
+        className={`${ctl} self-center px-3 py-2 text-xs ${selected ? 'border-accent text-accent' : ''}`}
+        onClick={() => onSelectDomain(item.key)}
+      >{domainLabel(item.key)}</button>
+    }) : EVAL_DOMAINS.map(item => {
       const info = latest?.[item.key]
       const selected = domain === item.key
-      const rate = info?.passRate !== null && info?.passRate !== undefined ? `${(info.passRate * 100).toFixed(1)}%` : null
+      const rate = info?.status === 'completed' && info.passRate !== null ? `${(info.passRate * 100).toFixed(1)}%` : null
+      const summary = info?.qualityInvalid
+        ? ['结果无效', info.recorded].filter(Boolean).join(' · ')
+        : rate ? '通过率 ' + rate : [evaluationExecutionStatus(info?.status || '').text, info?.recorded].filter(Boolean).join(' · ')
       return <button
         key={item.key}
         type="button"
         aria-pressed={selected}
         className={`${ctl} flex min-w-36 flex-col items-start gap-0.5 px-3 py-2 text-left ${selected ? 'border-accent' : ''}`}
-        onClick={() => onSelectDomain(selected ? ALL_DOMAIN : item.key)}
+        onClick={() => onSelectDomain(item.key)}
       >
         <span className="flex items-center gap-1.5 text-xs font-medium text-text-primary">
           {domainLabel(item.key)}
@@ -130,10 +187,10 @@ export default function DomainOverviewBar({ domain, onSelectDomain }: { domain: 
         </span>
         {info
           ? <>
-            <span className="text-[11px] text-text-secondary">{rate ?? '—'}</span>
-            <span className="text-[10px] text-text-muted">{fmtTime(info.time)}</span>
+            <span className="text-[11px] text-text-secondary">{summary}</span>
+            <span className="text-[11px] text-text-muted">{sourceLabel(info.source)} · {fmtTime(info.time)}</span>
           </>
-          : <span className="text-[11px] text-text-muted">暂无评测</span>}
+          : <span className="text-[11px] text-text-muted">{overviewQuery.isLoading ? '正在读取…' : overviewQuery.isError ? '读取失败' : '暂无评测'}</span>}
       </button>
     })}
   </div>

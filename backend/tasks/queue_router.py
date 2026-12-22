@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 from backend.config.tasks import (
     CELERY_AGENT_QUEUE,
+    CELERY_EVALUATION_QUEUE,
     CELERY_MAINTENANCE_QUEUE,
     CELERY_RAG_INDEX_QUEUE,
     CELERY_REPORT_QUEUE,
@@ -68,6 +69,7 @@ _LOGICAL_QUEUES: dict[str, str] = {
     "interactive_agent": CELERY_AGENT_QUEUE,
     "rag_index": CELERY_RAG_INDEX_QUEUE,
     "report": CELERY_REPORT_QUEUE,
+    "evaluation": CELERY_EVALUATION_QUEUE,
     "maintenance": CELERY_MAINTENANCE_QUEUE,
 }
 
@@ -75,7 +77,7 @@ _LOGICAL_QUEUES: dict[str, str] = {
 # 未登记的 graph_name 一律 QueueRoutingError（case I）。
 _WORKFLOW_ROUTES: dict[str, tuple[str, str]] = {
     "main": ("interactive_agent", "workflow_binding"),
-    "rag_eval": ("report", "workflow_binding"),
+    "rag_eval": ("evaluation", "workflow_binding"),
     "rag_index": ("rag_index", "workflow_binding"),
 }
 

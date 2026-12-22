@@ -41,7 +41,7 @@ export const evaluationAssets = {
   promoteCandidate: (candidate_id: string, manifest: Record<string, unknown>, expected: Record<string, unknown>) => request(`${BASE}/dataset-candidate-promotions`, { method: 'POST', body: { candidate_id, manifest, expected } }),
   publicationPolicy: (kbId: string) => request<{ policy: { binding_id: string; enabled: boolean } | null }>(`${BASE}/evaluation-publication-policies/${encodeURIComponent(kbId)}`),
   setPublicationPolicy: (kbId: string, bindingId: string, enabled: boolean) => request(`${BASE}/evaluation-publication-policies/${encodeURIComponent(kbId)}`, { method: 'POST', body: { binding_id: bindingId, enabled } }),
-  synthesize: (snapshot_id: string, manifest: ImportManifest, count: number, query_counts: RagasQueryCounts, dataset_query_counts: RagasQueryCounts, request_id: string) => request<EvaluationTask>(`${BASE}/dataset-synthesis`, { method: 'POST', body: { snapshot_id, manifest, count, query_counts, dataset_query_counts, request_id } }),
+  synthesize: (snapshot_id: string, manifest: ImportManifest, count: number, query_counts: RagasQueryCounts, dataset_query_counts: RagasQueryCounts, request_id: string, target_dataset_id?: string) => request<EvaluationTask>(`${BASE}/dataset-synthesis`, { method: 'POST', body: { snapshot_id, manifest, count, query_counts, dataset_query_counts, request_id, ...(target_dataset_id ? { target_dataset_id } : {}) } }),
 }
 
 export function downloadEvalTemplate() {

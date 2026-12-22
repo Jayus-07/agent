@@ -20,7 +20,7 @@ from backend.app.api.deps import (
     require_admin_user,
     require_editor_user,
 )
-from backend.evaluation.dataset.loader import DATASET_DIR
+from backend.evaluation.dataset.loader import DATASET_DIR, verify_dataset_integrity
 from backend.evaluation.models import MODULE_KINDS, PROBE_MODULES
 from backend.shared.logger import logger
 
@@ -456,6 +456,69 @@ async def get_dataset_samples(
             "tier": str(metadata.get("tier", "")),
         })
     return {"dataset_id": dataset_id, "total": len(cases), "samples": samples}
+
+
+def _load_project_dataset_source(
+    dataset_id: str,
+    version: str,
+    content_hash: str,
+) -> dict[str, Any]:
+    """读取带版本锁的仓库题集原件，供管理端沿普通导入流程送入待核验池。"""
+    _ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+    if not _ID_RE.fullmatch(dataset_id) or dataset_id not in MODULE_KINDS:
+        raise HTTPException(status_code=422, detail="评测集标识符非法")
+
+    root = (DATASET_DIR / dataset_id).resolve()
+    data_root = DATASET_DIR.resolve()
+    if not root.is_relative_to(data_root):
+        raise HTTPException(status_code=422, detail="评测集标识符非法")
+
+    manifest = _read_json(root / "manifest.json")
+    cases_path = root / "cases.jsonl"
+    if not manifest or not cases_path.is_file():
+        raise HTTPException(status_code=404, detail="仓库项目题集不存在")
+    if manifest.get("module") != dataset_id or manifest.get("lifecycle") == "historical":
+        raise HTTPException(status_code=409, detail="该仓库题集不是当前模块的有效版本")
+    if str(manifest.get("version") or "") != version:
+        raise HTTPException(status_code=409, detail="项目题集版本已变化，请刷新后重试")
+
+    cases = _read_cases(cases_path)
+    declared_count = manifest.get("case_count")
+    try:
+        count_matches = declared_count is None or int(declared_count) == len(cases)
+    except (TypeError, ValueError):
+        count_matches = False
+    if not cases or not count_matches:
+        raise HTTPException(status_code=409, detail="项目题集内容不完整，不能导入")
+    current_hash = _content_hash(manifest, cases)
+    if current_hash != content_hash:
+        raise HTTPException(status_code=409, detail="项目题集内容已变化，请刷新后重试")
+    try:
+        verify_dataset_integrity(dataset_id, root)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="项目题集内容校验失败，不能导入") from exc
+
+    content = cases_path.read_text(encoding="utf-8")
+    if len(content.encode("utf-8")) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="项目题集文件超过导入上限")
+    return {
+        "dataset_id": dataset_id,
+        "version": version,
+        "content_hash": current_hash,
+        "filename": f"{dataset_id}-{version}.jsonl",
+        "content": content,
+    }
+
+
+@router.get("/datasets/{dataset_id}/source")
+async def get_project_dataset_source(
+    dataset_id: str,
+    version: str = Query(min_length=1, max_length=64),
+    content_hash: str = Query(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$"),
+    _editor: OperatorIdentity = Depends(require_editor_user),
+):
+    """只读提供项目题集原件；后续仍须走 V2 导入预检和逐题审核。"""
+    return _load_project_dataset_source(dataset_id, version, content_hash)
 
 
 @router.get("/dataset-candidates")

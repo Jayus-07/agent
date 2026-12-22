@@ -510,8 +510,8 @@ services:
 
   # ── Celery Worker 池（Phase2 Step5：1 worker pool ≈ 1 workload class）──
   # agent-worker：interactive_agent 专属（IO-bound：LLM API/RAG/SQL，latency
-  # 优先）。不再消费 rag_index/maintenance/report——高 CPU 索引、beat 扫描、
-  # 报表长任务各自有专属池，不会挤占 agent 并发槽。
+  # 优先）。不再消费 rag_index/maintenance/report/evaluation——高 CPU 索引、
+  # beat 扫描、报表和评测长任务各自有专属池，不会挤占 agent 并发槽。
   # 业务路由唯一事实源 = backend/tasks/queue_router.py；本文件只声明消费关系。
   agent-worker:
     <<: *worker-common
@@ -686,6 +686,36 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "celery -A backend.workers.agent_worker inspect ping -d report-worker@$$(hostname) --timeout 10 | grep -q pong"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "0.5"
+
+  # ── evaluation-worker：V2 评测任务专属队列 ───────────────
+  # 与客服报表队列隔离；只消费 evaluation 队列，避免未知报表任务被验收 Worker 取走。
+  evaluation-worker:
+    <<: *worker-common
+    command:
+      ["celery", "-A", "backend.workers.agent_worker", "worker",
+       "--loglevel=info", "-Q", "${CELERY_EVALUATION_QUEUE:-evaluation}",
+       "--concurrency=${EVALUATION_WORKER_CONCURRENCY:-1}",
+       "-n", "evaluation-worker@%h"]
+    environment:
+      <<: *worker-base-env
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A backend.workers.agent_worker inspect ping -d evaluation-worker@$$(hostname) --timeout 10 | grep -q pong"]
       interval: 30s
       timeout: 15s
       retries: 3

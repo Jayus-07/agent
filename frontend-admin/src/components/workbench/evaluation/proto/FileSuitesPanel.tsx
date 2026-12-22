@@ -11,7 +11,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { evaluationService, type DatasetCatalogItem, type DatasetCaseSamples } from '@/api/evaluation'
 import { errMessage } from '@/api/client'
 import { Badge, Card, ctl, Drawer, Empty, TableWrap, Td, Th, timeShort } from './evalUi'
-import { domainLabel, moduleToDomain } from '../domains'
+import { domainLabel, moduleToDomain, type DomainFilter } from '../domains'
 
 const SAMPLE_LIMIT = 8
 
@@ -23,7 +23,7 @@ function fmtCoverage(coverage: DatasetCatalogItem['coverage']): string {
   return parts.join(' · ') || '—'
 }
 
-export default function FileSuitesPanel() {
+export default function FileSuitesPanel({ domain = 'all' }: { domain?: DomainFilter }) {
   const [sampleDataset, setSampleDataset] = useState('')
   const [datasets, setDatasets] = useState<DatasetCatalogItem[]>([])
   const [loading, setLoading] = useState(true)
@@ -37,6 +37,8 @@ export default function FileSuitesPanel() {
   }, [])
   useEffect(() => { void loadCatalog() }, [loadCatalog])
 
+  const visibleDatasets = domain === 'all' ? datasets : datasets.filter(item => moduleToDomain(item.module) === domain)
+
   return <Card
     title="评测集（文件套件）"
     subtitle={'仓库治理的评测题集：各智能体测什么题、多少题、最近一次结果；点「样例」看题目内容（脱敏只读）。'}
@@ -47,10 +49,11 @@ export default function FileSuitesPanel() {
         <button type="button" className={ctl} onClick={() => void loadCatalog()}>重新读取</button>
       </div>
       : datasets.length === 0 ? <Empty text="仓库暂无文件评测集（datasets/ 目录为空）。" />
+      : visibleDatasets.length === 0 ? <Empty text="当前业务域暂无文件评测集。" />
       : <TableWrap minWidth={960}>
         <thead className="bg-bg-elevated"><tr><Th>域</Th><Th>评测集</Th><Th>版本</Th><Th>题数</Th><Th>覆盖 / 分层</Th><Th>知识库</Th><Th>最近运行</Th><Th end>操作</Th></tr></thead>
         <tbody className="divide-y divide-border-subtle">
-          {datasets.map(item => {
+          {visibleDatasets.map(item => {
             const latest = (item.latest_run ?? null) as { run_id?: string; pass_rate?: number; timestamp?: string } | null
             return <tr key={item.dataset_id}>
               <Td><Badge text={domainLabel(moduleToDomain(item.module))} tone="blue" /></Td>

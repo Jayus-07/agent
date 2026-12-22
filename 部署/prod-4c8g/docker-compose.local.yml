@@ -136,6 +136,13 @@ services:
     deploy:
       resources:
         limits: { memory: 512m, cpus: "0.5" }
+  evaluation-worker:
+    <<: *runtime
+    cpu_shares: 128
+    environment: *python
+    deploy:
+      resources:
+        limits: { memory: 768m, cpus: "0.5" }
   beat:
     <<: *runtime
     cpu_shares: 256

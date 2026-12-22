@@ -37,6 +37,7 @@ NON_RAG_EXACT_ENTRIES = frozenset({
     "backend/sql/migrations/160_mcp_local_oauth_authorization_server.sql",
     "backend/evaluation/datasets/memory_golden.manifest.json",
     "backend/evaluation/runners/travel.py",
+    "backend/evaluation/runners/planner.py",
     "backend/evaluation/datasets/travel/cases.jsonl",
     "backend/evaluation/datasets/travel/manifest.json",
     "backend/tests/evaluation/test_release_gate_module_aware.py",
@@ -51,6 +52,9 @@ NON_RAG_EXACT_ENTRIES = frozenset({
 # 评测准备文件和 Workflow 的 PR 变化运行免费预检，main 更新不触发真实 Provider。
 PR_STATIC_ONLY_ENTRIES = frozenset({
     "backend/app/api/routes/evaluation.py",
+    "backend/app/api/routes/evaluation_subroutes/runs.py",
+    "backend/evaluation/runners/planner.py",
+    "backend/tests/evaluation_v2/test_planner_v2_execution.py",
     "scripts/init_db.py",
     ".github/workflows/rag_smoke.yml",
     ".github/workflows/rag_regression.yml",
@@ -132,6 +136,13 @@ PR_STATIC_ONLY_ENTRIES = frozenset({
     "backend/app/api/routes/chat.py",
     "backend/app/api/routes/travel.py",
     "backend/tests/api/test_auth_sso.py",
+    "frontend-admin/src/api/evaluation.ts",
+    # 导入题证据绑定只触发 PR 离线审核回归，不调用付费 Provider。
+    "backend/app/api/routes/evaluation_subroutes/base.py",
+    "backend/app/api/routes/evaluation_subroutes/datasets.py",
+    "backend/app/api/routes/evaluation_subroutes/schemas.py",
+    "backend/evaluation_v2/repositories/candidates.py",
+    "backend/tests/evaluation_v2/test_imported_candidate_source_binding.py",
 })
 # PR 免费预检触发、main push 付费不触发的目录前缀。修改工具、记忆服务
 # 等受测源码时，PR 应触发对应 smoke；清单守卫见 tests/test_rag_smoke_path_filter.py。
@@ -151,6 +162,9 @@ PR_STATIC_ONLY_PREFIXES = (
     "backend/tests/security/",
     "backend/tests/test_mcp_",
     "backend/tests/tool_governance/",
+    # 管理端评测题审核与证据引用只走 PR 免费回归，不触发真实 Provider。
+    "frontend-admin/src/components/workbench/evaluation/",
+    "backend/evaluation_v2/",
     "mcp_servers/",
 )
 PREFIX_ENTRIES = (

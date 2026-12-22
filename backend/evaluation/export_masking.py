@@ -75,6 +75,12 @@ def mask_result_for_viewer(result: dict[str, Any]) -> dict[str, Any]:
             value = exp_out.get(key)
             if isinstance(value, str) and value:
                 exp_out[key] = _mask_text(value)
+        required_facts = exp_out.get("required_facts")
+        if isinstance(required_facts, list):
+            exp_out["required_facts"] = [
+                _mask_text(fact) if isinstance(fact, str) else fact
+                for fact in required_facts
+            ]
         gt_contexts = exp_out.get("ground_truth_context")
         if isinstance(gt_contexts, list):
             exp_out["ground_truth_context"] = [
@@ -99,6 +105,16 @@ def mask_result_for_viewer(result: dict[str, Any]) -> dict[str, Any]:
                 act_out[key] = [
                     _mask_text(v) if isinstance(v, str) else v for v in value
                 ]
+        fact_check = act_out.get("required_fact_check")
+        if isinstance(fact_check, dict):
+            fact_check_out = dict(fact_check)
+            missing_facts = fact_check_out.get("missing_facts")
+            if isinstance(missing_facts, list):
+                fact_check_out["missing_facts"] = [
+                    _mask_text(fact) if isinstance(fact, str) else fact
+                    for fact in missing_facts
+                ]
+            act_out["required_fact_check"] = fact_check_out
         details = act_out.get("details")
         if isinstance(details, list):
             act_out["details"] = [

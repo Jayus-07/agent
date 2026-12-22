@@ -13,6 +13,7 @@ import type { Span, TraceRecord } from "@/types/trace";
 import { formatCost, formatTime, safeNum } from "@/types/trace";
 import { getRunStatus, getRunStatusLabel, getRunStatusTone, safeRuntimeLabel } from "@/lib/observability/runtimeStatus";
 import { deriveDomainLabel, deriveRunKind, runKindBadgeClass } from "@/lib/observability/runKind";
+import { isEvaluationCenterReturnTo, resolveTraceReturnTo } from "@/lib/observability/traceNavigation";
 
 /**
  * Trace 详情页（2026-10-30 按模拟页「四问」布局重写，不复用旧 StepTimeline/FlameGraph/
@@ -76,11 +77,8 @@ export default function TraceDetailPage() {
   const [candidateState, setCandidateState] = useState<"idle" | "creating" | "done" | "error">("idle");
   const [candidateId, setCandidateId] = useState<string>("");
 
-  const requestedReturnTo = searchParams.get("returnTo") || "";
-  const returnTo = requestedReturnTo === "/observability/monitoring"
-    || requestedReturnTo.startsWith("/observability/monitoring?")
-    ? requestedReturnTo
-    : "/observability/monitoring?tab=traces";
+  const returnTo = resolveTraceReturnTo(searchParams.get("returnTo"));
+  const returnToEvaluation = isEvaluationCenterReturnTo(returnTo);
   const traceHref = (traceId: string) => `/observability/traces/${encodeURIComponent(traceId)}?${new URLSearchParams({ returnTo }).toString()}`;
 
   useEffect(() => {
@@ -185,7 +183,7 @@ export default function TraceDetailPage() {
           <p className="mt-2 text-sm text-slate-600">{loadError?.message || "记录不存在，或当前身份无权查看该受保护资源。"}</p>
           <div className="mt-4 flex justify-center gap-3">
             {loadError && <button type="button" onClick={() => setLoadAttempt((a) => a + 1)} className="min-h-10 rounded-md border border-slate-300 px-3 text-sm text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600">重试</button>}
-            <button type="button" onClick={() => router.push(returnTo)} className="min-h-10 rounded-md bg-blue-700 px-3 text-sm font-medium text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2">返回执行记录</button>
+            <button type="button" onClick={() => router.push(returnTo)} className="min-h-10 rounded-md bg-blue-700 px-3 text-sm font-medium text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2">{returnToEvaluation ? "返回评测运行" : "返回执行记录"}</button>
           </div>
         </div>
       </div>
@@ -209,15 +207,16 @@ export default function TraceDetailPage() {
       <div className="mx-auto max-w-[1440px] space-y-5 px-4 py-5 sm:px-6 sm:py-6">
         <TraceBreadcrumb
           crumbs={[
-            { label: "运行控制中心", href: returnTo },
-            { label: "执行记录", href: returnTo },
+            ...(returnToEvaluation
+              ? [{ label: "评测运行", href: returnTo }]
+              : [{ label: "运行控制中心", href: returnTo }, { label: "执行记录", href: returnTo }]),
             ...(parent ? [{ label: `父 · ${parent.id.slice(0, 8)}`, href: traceHref(parent.id) }] : []),
             { label: trace.id.slice(0, 12) },
           ]}
         />
 
         <div className="flex flex-wrap items-center gap-3">
-          <button type="button" onClick={() => router.push(returnTo)} className="min-h-10 rounded px-2 text-sm text-slate-600 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600">← 返回列表</button>
+          <button type="button" onClick={() => router.push(returnTo)} className="min-h-10 rounded px-2 text-sm text-slate-600 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600">{returnToEvaluation ? "← 返回评测运行" : "← 返回列表"}</button>
           <span className="font-mono font-semibold text-slate-700">{trace.id.slice(0, 12)}</span>
           <span className={`inline-flex rounded border px-2 py-1 text-xs font-semibold ${getRunStatusTone(runStatus)}`}>{getRunStatusLabel(runStatus)}</span>
           <span className={`inline-flex rounded border px-2 py-0.5 text-xs font-medium ${runKindBadgeClass(kind.key)}`}>{kind.label}</span>

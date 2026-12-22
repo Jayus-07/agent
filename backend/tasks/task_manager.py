@@ -15,6 +15,7 @@ from backend.config.tasks import (
     TASK_EVENT_CHANNEL,
     TASK_FLAG_TTL,
     TASK_KEY_PREFIX,
+    TASK_LEASE_TTL_SECONDS,
     TASK_ZOMBIE_THRESHOLD_SECONDS,
 )
 from backend.models.task import TaskRecord, TaskStatus
@@ -490,8 +491,8 @@ def force_cancel_task(task_id: str) -> dict:
     """管理端强制撤销（B5：RUNNING 纳入强制取消范围）。
 
     1. 置取消标志 + 队列内 revoke（原有温和路径，活 Worker 节点边界生效）；
-    2. 若任务为 RUNNING 且心跳已停更超阈值（僵尸），直接原子收尸为
-       CANCELLED——不等一个永远不会来的 Worker。
+    2. 若任务为 RUNNING，且最近续租/状态更新停更超过一个租约周期、
+       同时租约已过期或不存在，则直接原子置为 CANCELLED。
 
     返回 {"flag": 标志是否下发成功, "forced": 是否强制收尸, "status": 最新状态}。
     任务不存在抛 LookupError；已终态抛 ValueError。
@@ -508,18 +509,14 @@ def force_cancel_task(task_id: str) -> dict:
 
     forced = False
     if record.status == TaskStatus.RUNNING:
-        reaped = task_service.reap_zombie_running(
-            threshold_seconds=TASK_ZOMBIE_THRESHOLD_SECONDS,
-            status=TaskStatus.CANCELLED,
-            error_message="管理员强制撤销（RUNNING 心跳超时，直接收尸）",
-            error_type="ADMIN_FORCE_CANCEL",
-            task_id=task_id,
+        forced = task_service.mark_cancelled_if_orphaned_running(
+            task_id,
+            stale_after_seconds=TASK_LEASE_TTL_SECONDS,
         )
-        forced = bool(reaped)
         if forced:
             clear_flags(task_id)
             publish_event(task_id, "cancelled",
-                          message="管理员强制撤销（僵尸任务收尸）")
+                          message="管理员撤销：无有效租约的停滞任务已收口")
 
     record = task_service.get_task(task_id)
     return {"flag": flag_ok, "forced": forced,

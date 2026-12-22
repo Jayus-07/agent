@@ -28,6 +28,13 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_
 from backend.app.api.deps import OperatorIdentity, require_user_actor
 from backend.app.api.identity import Identity, require_principal, require_product_identity
 from backend.evaluation_v2 import repository
+from backend.evaluation_v2.targets import evaluation_target_for_module
+from backend.evaluation_v2.sql_targets import (
+    SQL_EVALUATION_MODE,
+    SQL_EVALUATION_TARGET_ID,
+    SqlEvaluationTargetError,
+    validate_sql_evaluation_binding,
+)
 from backend.evaluation_v2.capabilities import (
     UnsupportedRunnerCapabilityError,
     require_supported_runner_module,
@@ -60,17 +67,22 @@ async def list_runs(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     include_ledger: bool = Query(True, description="是否聚合包含 CLI 与发布门禁台账记录"),
+    evaluation_target_id: str | None = None,
     identity: Identity = Depends(require_product_identity),
     actor: OperatorIdentity = Depends(require_user_actor),
 ):
     _role(actor, "admin")
     try:
+        if evaluation_target_id is not None and evaluation_target_for_module(evaluation_target_id) is None:
+            raise ValueError("不支持的评测对象")
+        target_filter = {"evaluation_target_id": evaluation_target_id} if evaluation_target_id else {}
         return await asyncio.to_thread(
             repository.list_runs_unified,
             identity.tenant_id,
             limit=limit,
             offset=offset,
             include_ledger=include_ledger,
+            **target_filter,
         )
     except Exception as exc:  # noqa: BLE001
         _safe_error(exc)
@@ -93,7 +105,60 @@ async def create_eval_run(
     try:
         definition = await asyncio.to_thread(repository.get_run_definition, identity.tenant_id, str(body.suite_version_id))
         module = str(definition["module"])
+        try:
+            require_supported_runner_module(module)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        target = evaluation_target_for_module(module)
+        from backend.evaluation_v2.capabilities import (
+            CS_FULL_PATH_READONLY_MODE,
+            TRAVEL_LIVE_MODE,
+            require_supported_evaluation_mode,
+        )
+
+        try:
+            require_supported_evaluation_mode(module, body.evaluation_mode)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if body.evaluation_mode in {CS_FULL_PATH_READONLY_MODE, TRAVEL_LIVE_MODE}:
+            from backend.evaluation_v2.live_modes import validate_live_acceptance_suite
+
+            try:
+                validate_live_acceptance_suite(
+                    module, body.evaluation_mode, definition,
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        if body.evaluation_target_id is not None and (
+            target is None or body.evaluation_target_id != target["id"]
+        ):
+            raise HTTPException(422, "所选评测对象与已发布方案不匹配")
+        if body.dataset_version_id is not None and str(body.dataset_version_id) != str(definition["dataset_version_id"]):
+            raise HTTPException(422, "所选数据集版本与已发布方案不匹配")
         is_rag = module == "rag"
+        if module == "sql":
+            try:
+                validate_sql_evaluation_binding(body.evaluation_mode, body.sql_target_id)
+            except SqlEvaluationTargetError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        elif body.sql_target_id is not None or body.evaluation_mode == SQL_EVALUATION_MODE:
+            raise HTTPException(422, "SQL 合成库绑定只能用于 SQL 评测")
+        if body.sql_target_id is not None and body.sql_target_id != SQL_EVALUATION_TARGET_ID:
+            raise HTTPException(422, "不支持的 SQL 评测合成库")
+        sql_readonly = module == "sql" and body.evaluation_mode == SQL_EVALUATION_MODE
+        cs_full_path_readonly = (
+            module == "cs" and body.evaluation_mode == CS_FULL_PATH_READONLY_MODE
+        )
+        travel_live = module == "travel" and body.evaluation_mode == TRAVEL_LIVE_MODE
+        if (sql_readonly or cs_full_path_readonly or travel_live) and target is not None:
+            target = {**target, "assessment_kind": "runtime"}
+        planner_live = module == "planner" and body.evaluation_mode == "planner_live"
+        planner_contract_only = module == "planner" and body.evaluation_mode == "offline"
+        if module == "planner" and target is not None:
+            target = {
+                **target,
+                "assessment_kind": "runtime" if planner_live else "contract_check",
+            }
         if is_rag:
             if not body.kb_id:
                 raise HTTPException(422, "RAG 评测必须指定知识库")
@@ -106,12 +171,22 @@ async def create_eval_run(
             raise HTTPException(422, "非 RAG 评测不接受知识库或测试用户范围")
 
         # 保留 RAG 既有指纹字段，避免部署后重试历史幂等键被误判冲突。
-        request_fingerprint = repository.content_hash({
+        fingerprint_payload = {
             "suite_version_id": str(body.suite_version_id),
             "kb_id": body.kb_id,
             "subject_user_id": body.subject_user_id,
             "prompt_versions": body.prompt_versions,
-        })
+        }
+        if module == "sql" and body.evaluation_mode == SQL_EVALUATION_MODE:
+            fingerprint_payload.update({
+                "evaluation_mode": body.evaluation_mode,
+                "sql_target_id": body.sql_target_id,
+            })
+        elif module == "planner":
+            fingerprint_payload["evaluation_mode"] = body.evaluation_mode
+        elif cs_full_path_readonly or travel_live:
+            fingerprint_payload["evaluation_mode"] = body.evaluation_mode
+        request_fingerprint = repository.content_hash(fingerprint_payload)
         existing = await asyncio.to_thread(repository.get_run_by_request, identity.tenant_id, body.request_id)
         if existing:
             snapshot = existing.get("snapshot_json") or {}
@@ -222,7 +297,13 @@ async def create_eval_run(
             )
 
             permissions_digest = None
-            execution_semantics = "contract_only" if module in CONTRACT_ONLY_RUNNER_MODULES else "system_quality"
+            execution_semantics = (
+                "system_quality" if (sql_readonly or cs_full_path_readonly or travel_live)
+                else "contract_only" if (
+                    module in CONTRACT_ONLY_RUNNER_MODULES or planner_contract_only
+                )
+                else "system_quality"
+            )
             environment = {
                 "runner": f"legacy-{module}-v1",
                 "module": module,
@@ -231,6 +312,8 @@ async def create_eval_run(
                 "suite_hash": str(definition["suite_hash"]),
                 "dataset_hash": str(definition["dataset_hash"]),
                 "prompt_versions": body.prompt_versions,
+                **({"sql_target_id": body.sql_target_id} if sql_readonly else {}),
+                **({"tool_execution": "disabled"} if module == "planner" else {}),
             }
             runtime_environment = None
 
@@ -239,13 +322,18 @@ async def create_eval_run(
             "source": body.source,
             "note": clean_note,
             "evaluation_mode": body.evaluation_mode,
+            **({"sql_target_id": body.sql_target_id} if body.sql_target_id else {}),
             "request_fingerprint": request_fingerprint,
             "runner": "legacy-rag-v1" if is_rag else f"legacy-{module}-v1",
             "module": module,
+            "evaluation_target": target,
             "execution_semantics": execution_semantics,
+            **({"planner_execution": "plan_only"} if module == "planner" else {}),
             "suite_version_id": str(body.suite_version_id),
             "suite_hash": str(definition["suite_hash"]),
             "dataset_version_id": str(definition["dataset_version_id"]),
+            "dataset_version": definition.get("dataset_version"),
+            "dataset_name": definition.get("dataset_name"),
             "dataset_hash": str(definition["dataset_hash"]),
             **({
                 "kb_id": body.kb_id,
@@ -264,7 +352,11 @@ async def create_eval_run(
             "security_policy": definition.get("security_policy") or {},
             "minimum_valid_samples": int(definition["minimum_valid_samples"]),
             "subject_user_id": body.subject_user_id,
-            "cost_status": "not_reported_by_legacy_runner" if is_rag else "not_applicable_no_model_call",
+            "cost_status": (
+                "not_reported_by_legacy_runner"
+                if is_rag or sql_readonly or planner_live or cs_full_path_readonly or travel_live
+                else "not_applicable_no_model_call"
+            ),
         }
         run = await asyncio.to_thread(
             repository.create_run,
@@ -416,6 +508,11 @@ async def get_eval_run_case_detail(
     """读取逐题详情时复核 V2 结果索引，并在展示出口脱敏。"""
     _role(actor, "super_admin")
     try:
+        run = await asyncio.to_thread(
+            repository.get_run,
+            identity.tenant_id,
+            str(run_id),
+        )
         stored = await asyncio.to_thread(
             repository.get_run_result,
             identity.tenant_id,
@@ -427,10 +524,89 @@ async def get_eval_run_case_detail(
         from backend.evaluation_v2.privacy import sanitize_candidate_payload
         from backend.shared.jsonable import safe_jsonable
 
-        report, _meta = await asyncio.to_thread(load_report, str(run_id))
+        def persisted_partial_detail():
+            metrics = stored.get("scores_json")
+            if not isinstance(metrics, dict):
+                metrics = {}
+            partial_result = {
+                "status": stored["result_status"],
+                "expected": {},
+                "actual": {},
+                "metrics": metrics,
+            }
+            masked = mask_result_for_viewer(partial_result)
+            safe_result, _changed = sanitize_candidate_payload(masked)
+            return {
+                "run_id": str(run_id),
+                "case_id": str(case_id),
+                "case_revision": stored["case_revision"],
+                "result": safe_jsonable(safe_result),
+                "partial": True,
+                "trace_id": stored["trace_id"],
+                "failure_stage": stored["failure_stage"],
+                "latency_ms": stored["latency_ms"],
+                "cost_amount": stored["cost_amount"],
+                "cost_currency": stored["cost_currency"],
+                "cost_status": (
+                    "available"
+                    if stored["cost_amount"] is not None
+                    else "not_reported_by_legacy_runner"
+                ),
+            }
+
+        try:
+            report, _meta = await asyncio.to_thread(load_report, str(run_id))
+        except FileNotFoundError:
+            if run["job_status"] == "cancelled":
+                return persisted_partial_detail()
+            raise
         item = next((row for row in report.results if row.case_id == str(case_id)), None)
+        if item is None and run["job_status"] == "cancelled":
+            return persisted_partial_detail()
         if item is None or item.status != stored["result_status"]:
             raise RuntimeError("持久化逐例索引与结果产物不一致")
+
+        case_snapshot = None
+        run_snapshot = run.get("snapshot_json") or {}
+        if isinstance(run_snapshot, str):
+            run_snapshot = json.loads(run_snapshot)
+        suite_version_id = run.get("suite_version_id")
+        if isinstance(run_snapshot, dict) and suite_version_id:
+            definition = await asyncio.to_thread(
+                repository.get_run_definition,
+                identity.tenant_id,
+                str(suite_version_id),
+                True,
+            )
+            snapshot_dataset_version = run_snapshot.get("dataset_version_id")
+            if (
+                snapshot_dataset_version is None
+                or str(snapshot_dataset_version) == str(definition["dataset_version_id"])
+            ):
+                case_ref = next((
+                    ref for ref in run_snapshot.get("cases", [])
+                    if str(ref.get("case_id")) == str(case_id)
+                    and int(ref.get("case_revision", 0)) == int(stored["case_revision"])
+                ), None)
+                case_definition = next((
+                    row for row in definition.get("cases", [])
+                    if str(row.get("case_id")) == str(case_id)
+                    and int(row.get("case_revision", 0)) == int(stored["case_revision"])
+                ), None)
+                if case_ref and case_definition and (
+                    not case_ref.get("content_hash")
+                    or str(case_ref["content_hash"]) == str(case_definition.get("revision_hash"))
+                ):
+                    case_snapshot = {
+                        "module": str(run.get("module") or run_snapshot.get("module") or ""),
+                        "input": case_definition.get("input_json") or {},
+                        "expected": case_definition.get("expected_json") or {},
+                        "evidence": case_definition.get("evidence_json") or [],
+                    }
+                    masked_case, _changed = sanitize_candidate_payload(
+                        mask_result_for_viewer(case_snapshot)
+                    )
+                    case_snapshot = safe_jsonable(masked_case)
 
         masked = mask_result_for_viewer(item.model_dump(mode="json"))
         safe_result, _changed = sanitize_candidate_payload(masked)
@@ -439,6 +615,9 @@ async def get_eval_run_case_detail(
             "case_id": str(case_id),
             "case_revision": stored["case_revision"],
             "result": safe_jsonable(safe_result),
+            "case_snapshot": case_snapshot,
+            "evaluation_mode": run_snapshot.get("evaluation_mode") if isinstance(run_snapshot, dict) else None,
+            "execution_semantics": run_snapshot.get("execution_semantics") if isinstance(run_snapshot, dict) else None,
             "trace_id": stored["trace_id"],
             "latency_ms": stored["latency_ms"],
             "cost_amount": stored["cost_amount"],

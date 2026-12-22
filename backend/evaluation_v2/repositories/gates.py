@@ -93,6 +93,7 @@ def terminate_run_with_gate(
     policy_hash: str,
     verdict: str,
     reasons: list[dict[str, Any]],
+    partial_results: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """在一个事务中写入失败/取消终态、Gate 裁决和审计。"""
     tenant_id = _tenant(tenant_id)
@@ -102,6 +103,9 @@ def terminate_run_with_gate(
         raise ValueError("Gate 裁决无效")
     if not re.fullmatch(r"[a-f0-9]{64}", policy_hash):
         raise ValueError("Gate 策略摘要无效")
+
+    if partial_results and (status != "cancelled" or verdict != "INVALID"):
+        raise ValueError("Partial results require invalid cancellation")
 
     with _transaction(tenant_id) as (_conn, cur):
         cur.execute(
@@ -149,6 +153,13 @@ def terminate_run_with_gate(
                 and content_hash(existing["reasons_json"]) == content_hash(reasons)
             ):
                 return existing
+
+        if partial_results and current_status != status:
+            if current_status not in {"running", "aggregating"}:
+                raise RepositoryConflictError("Partial results require an executing run")
+            from backend.evaluation_v2.repositories.runs import _append_run_results
+
+            _append_run_results(cur, tenant_id, actor, run_id, partial_results)
 
         cur.execute(
             """

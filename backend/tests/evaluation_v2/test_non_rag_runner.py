@@ -162,6 +162,57 @@ def test_contract_only_runner_cannot_pass_quality_gate():
     }]
 
 
+def test_sql_readonly_real_run_is_gated_by_quality_policy_not_contract_shortcut():
+    """sql_readonly 实跑声明 system_quality，按真实质量门禁评估而非模块契约短路。"""
+    report = SimpleNamespace(
+        metadata={
+            "run_validity": {"validity": "VALID"},
+            "execution_semantics": "system_quality",
+        },
+        results=[
+            SimpleNamespace(case_id="case-1", status="pass", error_stage=None),
+            SimpleNamespace(case_id="case-2", status="fail", error_stage=None),
+        ],
+    )
+    definition = {
+        "module": "sql",
+        "minimum_valid_samples": 2,
+        "metric_policy": {"min_pass_rate": 0.5},
+        "security_policy": {},
+        "cases": [],
+    }
+
+    verdict, reasons = runner._gate(report, definition)
+
+    assert verdict == "PASS"
+    assert reasons == [{"code": "policy_satisfied", "pass_rate": 0.5, "valid_cases": 2}]
+
+
+def test_sql_readonly_real_run_below_pass_rate_fails_gate():
+    report = SimpleNamespace(
+        metadata={
+            "run_validity": {"validity": "VALID"},
+            "execution_semantics": "system_quality",
+        },
+        results=[
+            SimpleNamespace(case_id="case-1", status="pass", error_stage=None),
+            SimpleNamespace(case_id="case-2", status="fail", error_stage=None),
+        ],
+    )
+    definition = {
+        "module": "sql",
+        "minimum_valid_samples": 2,
+        "metric_policy": {"min_pass_rate": 0.75},
+        "security_policy": {},
+        "cases": [],
+    }
+
+    verdict, reasons = runner._gate(report, definition)
+
+    assert verdict == "FAIL"
+    assert reasons == [{"code": "min_pass_rate", "required": 0.75, "actual": 0.5}]
+
+
 @pytest.mark.parametrize("operation", ["list", "record"])
 def test_contract_only_run_cannot_be_used_for_human_quality_review(monkeypatch, operation):
     from backend.evaluation_v2 import repository

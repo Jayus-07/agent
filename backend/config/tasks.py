@@ -178,6 +178,7 @@ CELERY_RAG_INDEX_QUEUE = os.getenv("CELERY_RAG_INDEX_QUEUE", "rag_index")
 # 任务 backlog 之后，报表长任务不再占用 agent 并发槽。
 CELERY_MAINTENANCE_QUEUE = os.getenv("CELERY_MAINTENANCE_QUEUE", "maintenance")
 CELERY_REPORT_QUEUE = os.getenv("CELERY_REPORT_QUEUE", "report")
+CELERY_EVALUATION_QUEUE = os.getenv("CELERY_EVALUATION_QUEUE", "evaluation")
 
 # worker 存活探测超时（秒，/admin/tasks/queues 用）。2s 在 worker 事件循环
 # 滞后（重启后 gossip/心跳积压，实测 drift 183s 警告伴随）时会误报全部

@@ -150,8 +150,25 @@ def compare_runs(tenant_id: str, baseline_run_id: str, candidate_run_id: str) ->
         baseline_snapshot = json.loads(baseline_snapshot)
     if isinstance(candidate_snapshot, str):
         candidate_snapshot = json.loads(candidate_snapshot)
-    if baseline_snapshot.get("dataset_hash") != candidate_snapshot.get("dataset_hash"):
+    if (
+        baseline_snapshot.get("dataset_hash") != candidate_snapshot.get("dataset_hash")
+        or baseline_snapshot.get("dataset_version_id") != candidate_snapshot.get("dataset_version_id")
+    ):
         reasons.append("Golden 数据集版本不一致")
+    if baseline_snapshot.get("evaluation_mode") != candidate_snapshot.get("evaluation_mode"):
+        reasons.append("评测方式不一致")
+    baseline_target = baseline_snapshot.get("evaluation_target")
+    candidate_target = candidate_snapshot.get("evaluation_target")
+    b_target = baseline_target if isinstance(baseline_target, dict) else None
+    c_target = candidate_target if isinstance(candidate_target, dict) else None
+    if b_target or c_target:
+        if not b_target or not c_target:
+            reasons.append("旧运行未冻结评测对象，不能用于对象版本对比")
+        elif any(
+            b_target.get(field) != c_target.get(field)
+            for field in ("id", "type", "assessment_kind")
+        ):
+            reasons.append("评测对象或执行口径不一致")
     baseline_slice_tags = {
         str(item.get("case_id")): item.get("slice_tags") or {}
         for item in baseline_snapshot.get("cases", [])
