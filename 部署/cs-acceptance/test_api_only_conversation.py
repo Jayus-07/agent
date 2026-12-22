@@ -80,7 +80,7 @@ def _target() -> tuple[
             "CS_API_ACCEPTANCE_DATABASE_HOST": "postgres",
             "CS_API_ACCEPTANCE_DATABASE_NAME": "agent_memory",
             "CS_API_ACCEPTANCE_CUSTOMER_USERNAME": f"{profile['runId']}-customer",
-            "CS_API_ACCEPTANCE_CUSTOMER_PASSWORD": "synthetic-only-secret",
+            "CS_API_ACCEPTANCE_CUSTOMER_PASSWORD": "test-synthetic-only-secret",
         }
     )
     database_config = {"host": "postgres", "port": 5432, "dbname": "agent_memory"}
@@ -146,7 +146,7 @@ class ApiOnlyConversationTests(unittest.TestCase):
     def _login(self, _url, run_id, role, username, password):
         self.assertEqual("http://apisix:9080/api", _url)
         self.assertEqual(f"{run_id}-customer", username)
-        self.assertEqual("synthetic-only-secret", password)
+        self.assertEqual("test-synthetic-only-secret", password)
         self.assertEqual("customer", role)
         return (
             "synthetic-token-never-emitted",
@@ -252,7 +252,7 @@ class ApiOnlyConversationTests(unittest.TestCase):
             self.assertEqual("ConversationManager.create", manifest["createdBy"])
             self.assertNotIn(USER_ID, str(manifest))
             self.assertNotIn("synthetic-token", str(manifest))
-            self.assertNotIn("synthetic-only-secret", str(manifest))
+            self.assertNotIn("test-synthetic-only-secret", str(manifest))
             self.assertEqual(1, len(_RecordingManager.creates))
             self.assertEqual(USER_ID, _RecordingManager.creates[0]["user_id"])
             self.assertEqual(
