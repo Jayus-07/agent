@@ -315,7 +315,7 @@ async def _create_admin_async(
     *,
     target: _CreatedTarget,
     port: int,
-    database_password: str,
+    db_password: str,
     receipt,
     username: str,
     admin_password: str,
@@ -327,7 +327,7 @@ async def _create_admin_async(
     url = URL.create(
         "postgresql+asyncpg",
         username=_OPERATOR_ROLE,
-        password=database_password,
+        password=db_password,
         host="127.0.0.1",
         port=port,
         database=target.name,
@@ -391,8 +391,8 @@ def main() -> int:
         return 2
 
     port = _read_port()
-    database_password = getpass.getpass("本机操作角色口令：")
-    if not database_password:
+    db_password = getpass.getpass("本机操作角色口令：")
+    if not db_password:
         print("口令不能为空。")
         return 2
 
@@ -401,7 +401,7 @@ def main() -> int:
     created: _CreatedTarget | None = None
     lock_acquired = False
     try:
-        admin_connection = _connect("127.0.0.1", port, "postgres", database_password)
+        admin_connection = _connect("127.0.0.1", port, "postgres", db_password)
         _verify_operator(admin_connection)
         admin_connection.autocommit = True
         with admin_connection.cursor() as cursor:
@@ -420,7 +420,7 @@ def main() -> int:
         )
 
         migration_connection = _connect(
-            "127.0.0.1", port, created.name, database_password
+            "127.0.0.1", port, created.name, db_password
         )
         _verify_empty_target(migration_connection, created)
         _run_official_memory_migrations(migration_connection, init_db)
@@ -436,7 +436,7 @@ def main() -> int:
         account = asyncio.run(_create_admin_async(
             target=created,
             port=port,
-            database_password=database_password,
+            db_password=db_password,
             receipt=receipt,
             username=username,
             admin_password=admin_password,
