@@ -526,7 +526,7 @@ def static_check() -> tuple[bool, list[str], str, str]:
         "MCP_ACCEPTANCE_MCP_RESOURCE_URL": LOCAL_MCP_RESOURCE_URL,
         "MCP_ACCEPTANCE_IDP_CLIENT_ID": LOCAL_INTROSPECTION_CLIENT_ID,
         "MCP_ACCEPTANCE_IDP_AUDIENCE": LOCAL_IDP_AUDIENCES,
-        "MCP_ACCEPTANCE_IDP_TEST_PASSWORD": "STATIC_CHECK_ONLY_NOT_A_CREDENTIAL",
+        "MCP_ACCEPTANCE_IDP_TEST_PASSWORD": "TEST_STATIC_CHECK_ONLY_NOT_A_CREDENTIAL",
     }
     configured_values = {
         line.partition("=")[0]: line.partition("=")[2]
