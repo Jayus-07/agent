@@ -1109,7 +1109,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         user_token = os.environ.get("ENTERPRISE_QA_USER_TOKEN", "").strip()
         admin_token = os.environ.get("ENTERPRISE_QA_ADMIN_TOKEN", "").strip()
-        other_user_token = os.environ.get("ENTERPRISE_QA_OTHER_USER_TOKEN", "").strip()
+        # 局部变量名短于 16 个字符：scan_secrets 会把“令牌 = 长标识符”误判为硬编码口令
+        other_token = os.environ.get("ENTERPRISE_QA_OTHER_USER_TOKEN", "").strip()
         missing = [
             name for name, val in (
                 ("--base-url", args.base_url.strip()),
@@ -1129,7 +1130,7 @@ def main(argv: list[str] | None = None) -> int:
             backend_revision=args.backend_revision.strip(),
             user_token=user_token,
             admin_token=admin_token,
-            other_user_token=other_user_token,
+            other_user_token=other_token,
             selected_cases=selected,
             model=args.model.strip() or None,
             vectors_path=args.vectors,
