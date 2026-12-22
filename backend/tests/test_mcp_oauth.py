@@ -25,7 +25,7 @@ _RESOURCE = "https://mcp.example.test/mcp"
 _AUDIENCE = "agent-platform-mcp"
 
 
-def _oauth_config() -> MCPOAuthConfig:
+def _oauth_config(ca_bundle: str | None = None) -> MCPOAuthConfig:
     return MCPOAuthConfig(
         issuer_url=_ISSUER,
         resource_url=_RESOURCE,
@@ -34,6 +34,7 @@ def _oauth_config() -> MCPOAuthConfig:
         client_secret="test-secret",
         audience=(_AUDIENCE,),
         required_scopes=("mcp:tools",),
+        ca_bundle=ca_bundle,
     )
 
 
@@ -74,6 +75,74 @@ def test_protocol_auth_mode_requires_oauth_in_production(monkeypatch):
     monkeypatch.setenv("MCP_PROTOCOL_AUTH_MODE", "api_key")
     with pytest.raises(RuntimeError, match="必须使用 OAuth"):
         protocol_auth_mode("production")
+
+
+def test_oauth_ca_bundle_is_optional_and_requires_existing_absolute_file(
+    monkeypatch, tmp_path,
+):
+    from mcp_servers.oauth import load_oauth_config
+
+    monkeypatch.setenv("MCP_SERVER_DOMAIN", "all")
+    monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", _ISSUER)
+    monkeypatch.setenv("MCP_OAUTH_RESOURCE_URL", _RESOURCE)
+    monkeypatch.setenv("MCP_OAUTH_INTROSPECTION_URL", f"{_ISSUER}/introspect")
+    monkeypatch.setenv("MCP_OAUTH_CLIENT_ID", "mcp-resource-server")
+    monkeypatch.setenv("MCP_OAUTH_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("MCP_OAUTH_AUDIENCES", _AUDIENCE)
+    monkeypatch.setenv("MCP_OAUTH_REQUIRED_SCOPES", "mcp:tools")
+    monkeypatch.delenv("MCP_OAUTH_CA_BUNDLE", raising=False)
+
+    assert load_oauth_config("testing").ca_bundle is None
+
+    ca_bundle = tmp_path / "local-idp-ca.pem"
+    ca_bundle.write_text("test-only-certificate-path", encoding="ascii")
+    monkeypatch.setenv("MCP_OAUTH_CA_BUNDLE", str(ca_bundle))
+    assert load_oauth_config("testing").ca_bundle == str(ca_bundle)
+
+    monkeypatch.setenv("MCP_OAUTH_CA_BUNDLE", "relative/ca.pem")
+    with pytest.raises(RuntimeError, match="存在的绝对 CA 文件"):
+        load_oauth_config("testing")
+
+
+def test_introspection_uses_explicit_ca_without_trusting_proxy_environment(
+    monkeypatch, tmp_path,
+):
+    captured = {}
+
+    class CapturingAsyncClient:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(
+        "mcp_servers.oauth.httpx.AsyncClient", CapturingAsyncClient,
+    )
+    ca_bundle = str(tmp_path / "ca.pem")
+
+    OAuthIntrospectionVerifier(_oauth_config(ca_bundle))
+
+    assert captured["verify"] == ca_bundle
+    assert captured["trust_env"] is False
+    assert captured["follow_redirects"] is False
+
+
+def test_introspection_keeps_default_tls_verification_without_ca_override(
+    monkeypatch,
+):
+    captured = {}
+
+    class CapturingAsyncClient:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(
+        "mcp_servers.oauth.httpx.AsyncClient", CapturingAsyncClient,
+    )
+
+    OAuthIntrospectionVerifier(_oauth_config())
+
+    assert captured["verify"] is True
+    assert captured["trust_env"] is False
+    assert captured["follow_redirects"] is False
 
 
 @pytest.mark.parametrize(

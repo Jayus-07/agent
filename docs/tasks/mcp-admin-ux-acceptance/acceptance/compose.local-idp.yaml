@@ -1,0 +1,152 @@
+services:
+  preflight-app:
+    command: ["python", "/acceptance/preflight.py", "--container-gate", "local-idp-config"]
+    volumes:
+      - ./local_idp_config.py:/acceptance/local_idp_config.py:ro
+      - ./keycloak/mcp-acceptance-realm.json:/acceptance/mcp-acceptance-realm.json:ro
+      - ./keycloak/mcp-acceptance-users-0.json:/acceptance/mcp-acceptance-users-0.json:ro
+      - ../../../../apisix/apisix.yaml:/acceptance/apisix.base.yaml:ro
+      - ./runtime/apisix.local.yaml:/acceptance/apisix.local.yaml:ro
+      - ${MCP_ACCEPTANCE_LOCAL_IDP_TLS_DIR:?必须使用仓库外的本机 TLS 目录}:/acceptance/tls:ro
+    environment:
+      MCP_ACCEPTANCE_LOCAL_IDP_ISSUER_URL: ${MCP_ACCEPTANCE_IDP_ISSUER_URL:?本机 IdP issuer 必须指向隔离 Keycloak}
+      MCP_ACCEPTANCE_LOCAL_IDP_INTROSPECTION_URL: ${MCP_ACCEPTANCE_IDP_INTROSPECTION_URL:?本机 IdP introspection 地址必须指向隔离 Keycloak}
+      MCP_ACCEPTANCE_LOCAL_IDP_DISCOVERY_URL: ${MCP_ACCEPTANCE_IDP_DISCOVERY_URL:?本机 discovery 必须走隔离网络}
+      MCP_ACCEPTANCE_LOCAL_MCP_RESOURCE_URL: ${MCP_ACCEPTANCE_MCP_RESOURCE_URL:?需要隔离 MCP 资源地址}
+      MCP_ACCEPTANCE_LOCAL_IDP_AUDIENCE: ${MCP_ACCEPTANCE_IDP_AUDIENCE:?需要隔离 MCP audience}
+      MCP_ACCEPTANCE_LOCAL_IDP_CLIENT_ID: ${MCP_ACCEPTANCE_IDP_CLIENT_ID:?需要隔离 MCP 客户端 ID}
+
+  preflight-local-idp:
+    profiles: ["local-idp"]
+    image: python:3.10-slim
+    command: ["python", "/acceptance/preflight.py", "--container-gate", "local-idp-ready"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./preflight.py:/acceptance/preflight.py:ro
+      - ./local_idp_config.py:/acceptance/local_idp_config.py:ro
+      - ./readiness.json:/acceptance/readiness.json:ro
+      - ${MCP_ACCEPTANCE_LOCAL_IDP_TLS_DIR:?必须使用仓库外的本机 TLS 目录}/ca.pem:/acceptance/tls/ca.pem:ro
+    environment:
+      MCP_ACCEPTANCE_SOURCE_SHA256: ${MCP_ACCEPTANCE_SOURCE_SHA256:?需要候选源码指纹}
+      MCP_ACCEPTANCE_LOCAL_IDP_ISSUER_URL: ${MCP_ACCEPTANCE_IDP_ISSUER_URL:?本机 IdP issuer 必须指向隔离 Keycloak}
+      MCP_ACCEPTANCE_LOCAL_IDP_DISCOVERY_URL: ${MCP_ACCEPTANCE_IDP_DISCOVERY_URL:?本机 discovery 必须走隔离网络}
+      MCP_ACCEPTANCE_LOCAL_IDP_CA_BUNDLE: /acceptance/tls/ca.pem
+    networks: [acceptance_private]
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+      local-idp:
+        condition: service_started
+    restart: "no"
+
+  keycloak-data-init:
+    profiles: ["local-idp"]
+    image: python:3.10-slim
+    user: "1000:0"
+    command:
+      - python
+      - -c
+      - >-
+        import os; root='/keycloak-data';
+        [os.chmod(os.path.join(directory, name), 0o770)
+        for directory, subdirs, files in os.walk(root)
+        for name in subdirs];
+        os.chmod(root, 0o770)
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - keycloak_data:/keycloak-data
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+    restart: "no"
+
+  local-idp:
+    profiles: ["local-idp"]
+    platform: linux/amd64
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+    mem_limit: 1536m
+    cpus: 1.0
+    command: ["start-dev", "--import-realm", "--https-port=18543"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${MCP_ACCEPTANCE_LOCAL_IDP_ADMIN_USERNAME:?需要本机 Keycloak 管理账号}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${MCP_ACCEPTANCE_LOCAL_IDP_ADMIN_PASSWORD:?需要本机 Keycloak 管理密码}
+      KC_HTTP_ENABLED: "false"
+      KC_HTTPS_PORT: "18543"
+      KC_HTTPS_CERTIFICATE_FILE: /opt/keycloak/conf/tls/server.crt
+      KC_HTTPS_CERTIFICATE_KEY_FILE: /opt/keycloak/conf/tls/server.key
+      KC_HOSTNAME: https://127.0.0.1:18543
+      KC_HOSTNAME_STRICT: "true"
+      MCP_ACCEPTANCE_IDP_CLIENT_SECRET: ${MCP_ACCEPTANCE_IDP_CLIENT_SECRET:?需要隔离 MCP introspection 客户端密钥}
+      MCP_ACCEPTANCE_IDP_TEST_PASSWORD: ${MCP_ACCEPTANCE_IDP_TEST_PASSWORD:?需要隔离合成测试用户口令}
+    ports:
+      - "127.0.0.1:18543:18543"
+    volumes:
+      - ./keycloak/mcp-acceptance-realm.json:/opt/keycloak/data/import/mcp-acceptance-realm.json:ro
+      - ./keycloak/mcp-acceptance-users-0.json:/opt/keycloak/data/import/mcp-acceptance-users-0.json:ro
+      - ${MCP_ACCEPTANCE_LOCAL_IDP_TLS_DIR:?必须使用仓库外的本机 TLS 目录}:/opt/keycloak/conf/tls:ro
+      - keycloak_data:/opt/keycloak/data/h2
+    networks:
+      loopback_ingress: {}
+      acceptance_private: {}
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+      keycloak-data-init:
+        condition: service_completed_successfully
+    restart: "no"
+    stop_grace_period: 20s
+
+  api:
+    depends_on:
+      preflight-local-idp:
+        condition: service_completed_successfully
+    environment:
+      NO_PROXY: localhost,127.0.0.1,postgres,cache-redis,auth-redis,apisix,mcp-knowledge,frontend-admin,egress-proxy,local-idp
+      no_proxy: localhost,127.0.0.1,postgres,cache-redis,auth-redis,apisix,mcp-knowledge,frontend-admin,egress-proxy,local-idp
+
+  mcp-knowledge:
+    depends_on:
+      preflight-local-idp:
+        condition: service_completed_successfully
+    environment:
+      MCP_OAUTH_ISSUER_URL: ${MCP_ACCEPTANCE_IDP_ISSUER_URL:?本机 IdP issuer 必须指向隔离 Keycloak}
+      MCP_OAUTH_RESOURCE_URL: ${MCP_ACCEPTANCE_MCP_RESOURCE_URL:?需要隔离 MCP 资源地址}
+      MCP_OAUTH_INTROSPECTION_URL: ${MCP_ACCEPTANCE_IDP_INTROSPECTION_URL:?本机 IdP introspection 地址必须指向隔离 Keycloak}
+      MCP_OAUTH_CLIENT_ID: ${MCP_ACCEPTANCE_IDP_CLIENT_ID:?需要隔离 MCP 客户端 ID}
+      MCP_OAUTH_CLIENT_SECRET: ${MCP_ACCEPTANCE_IDP_CLIENT_SECRET:?需要隔离 MCP introspection 客户端密钥}
+      MCP_OAUTH_AUDIENCES: ${MCP_ACCEPTANCE_IDP_AUDIENCE:?需要隔离 MCP audience}
+      MCP_OAUTH_CA_BUNDLE: /acceptance/tls/ca.pem
+      MCP_ALLOWED_ORIGINS: http://127.0.0.1:19080,http://127.0.0.1:6274
+      NO_PROXY: localhost,127.0.0.1,postgres,cache-redis,auth-redis,apisix,mcp-knowledge,frontend-admin,egress-proxy,local-idp
+      no_proxy: localhost,127.0.0.1,postgres,cache-redis,auth-redis,apisix,mcp-knowledge,frontend-admin,egress-proxy,local-idp
+    volumes:
+      - ${MCP_ACCEPTANCE_LOCAL_IDP_TLS_DIR:?必须使用仓库外的本机 TLS 目录}/ca.pem:/acceptance/tls/ca.pem:ro
+
+  apisix:
+    volumes:
+      - ./runtime/apisix.local.yaml:/usr/local/apisix/conf/apisix.yaml:ro
+
+networks:
+  acceptance_egress:
+    internal: true
+  loopback_ingress:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.inhibit_ipv4: "true"
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+      com.docker.network.bridge.enable_icc: "false"
+      com.docker.network.bridge.host_binding_ipv4: "127.0.0.1"
+
+volumes:
+  keycloak_data:

@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { usePathname } from 'next/navigation'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import Sidebar from '@/components/layout/Sidebar'
@@ -11,6 +11,14 @@ import './globals.css'
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const pathname = usePathname()
+
+  useEffect(() => {
+    const mediaQuery = window.matchMedia('(max-width: 767px)')
+    const updateSidebar = () => setSidebarOpen(!mediaQuery.matches)
+    updateSidebar()
+    mediaQuery.addEventListener('change', updateSidebar)
+    return () => mediaQuery.removeEventListener('change', updateSidebar)
+  }, [])
 
   // React Query（2026-09-16 起）：轮询/缓存/去重统一收口，取代手写 setInterval。
   // refetchOnWindowFocus 开启 → 切回前台自动补一次刷新（此前手写在 gateway 页）。

@@ -1,0 +1,24 @@
+{
+  "realm": "mcp-acceptance",
+  "users": [
+    {
+      "username": "mcp-acceptance-user",
+      "enabled": true,
+      "attributes": {
+        "tenant_id": [
+          "mcp-acceptance-tenant"
+        ],
+        "dept": [
+          "general"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${MCP_ACCEPTANCE_IDP_TEST_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}

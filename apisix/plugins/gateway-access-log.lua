@@ -14,7 +14,8 @@
 -- 审计完整性以 stdout 日志兜底。
 --
 -- 安全红线：条目只含网关侧可信变量（验证后注入的 user_id / 网关看到的 IP），
--- 不含 token / secret / Cookie。auth/sys 白名单路由的 X-User-Id 是客户端
+-- 不含 token / secret / Cookie。OAuth authorize 的 state/PKCE 查询参数单独脱敏。
+-- auth/sys 白名单路由的 X-User-Id 是客户端
 -- 自带头（未验签），消费侧展示时按 auth_type 区分可信性。
 --
 -- 配置全部来自环境变量（不落 Git）：AUTH_REDIS_HOST / PORT / PASSWORD，
@@ -120,6 +121,13 @@ function _M.log(_, _)
 
     -- 变量读取/时间戳必须在 log 阶段（依赖请求上下文）；IO 挪进 timer
     -- 字段与 stdout access_log_format 一一对应（见 apisix/config.yaml 注释）
+    local uri = v("uri")
+    local query = v("args")
+    if uri == "/login" or uri == "/api/auth/oauth/authorize"
+        or uri == "/auth/oauth/authorize" then
+        query = "[redacted]"
+    end
+
     local entry = cjson.encode({
         time        = ngx_utctime(),
         client_ip   = v("remote_addr"),
@@ -127,8 +135,8 @@ function _M.log(_, _)
         auth_type   = v("http_x_auth_type"),
         trace_id    = v("http_x_trace_id"),
         method      = v("request_method"),
-        uri         = v("uri"),
-        query       = v("args"),
+        uri         = uri,
+        query       = query,
         status      = tonumber(v("status")) or 0,
         bytes       = tonumber(v("body_bytes_sent")) or 0,
         -- request_time 单位是秒（含小数），统一转 ms 与字段名对齐

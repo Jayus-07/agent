@@ -65,6 +65,7 @@ def validate_production_env(path: Path) -> list[str]:
         "MCP_OAUTH_INTROSPECTION_URL",
         "MCP_OAUTH_CLIENT_ID",
         "MCP_OAUTH_CLIENT_SECRET",
+        "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS",
     ]
     for name in required_mcp_values:
         if not (values.get(name) or "").strip():
@@ -94,6 +95,64 @@ def validate_production_env(path: Path) -> list[str]:
         value = (values.get(name) or "").strip()
         if value and not is_production_https_url(value):
             errors.append(f"{name} must be a valid HTTPS URL without query or credentials")
+
+    issuer_value = (values.get("MCP_OAUTH_ISSUER_URL") or "").strip().rstrip("/")
+    issuer = urlparse(issuer_value)
+    if issuer_value and issuer.path not in {"", "/"}:
+        errors.append("MCP_OAUTH_ISSUER_URL must be the Agent Platform site root")
+
+    introspection_value = (
+        values.get("MCP_OAUTH_INTROSPECTION_URL") or ""
+    ).strip()
+    introspection = urlparse(introspection_value)
+    if issuer_value and introspection_value and is_production_https_url(issuer_value):
+        try:
+            same_origin = (
+                introspection.scheme.lower() == issuer.scheme.lower()
+                and (introspection.hostname or "").lower() == (issuer.hostname or "").lower()
+                and introspection.port == issuer.port
+            )
+        except ValueError:
+            same_origin = False
+        if not same_origin or introspection.path != "/api/auth/oauth/introspect":
+            errors.append(
+                "MCP_OAUTH_INTROSPECTION_URL must use the local endpoint "
+                "<issuer>/api/auth/oauth/introspect"
+            )
+
+    resource_server_secret = (values.get("MCP_OAUTH_CLIENT_SECRET") or "").strip()
+    jwt_secret = (values.get("JWT_SECRET") or "").strip()
+    if resource_server_secret and len(resource_server_secret) < 32:
+        errors.append("MCP_OAUTH_CLIENT_SECRET must contain at least 32 characters")
+    if resource_server_secret and jwt_secret and resource_server_secret == jwt_secret:
+        errors.append("MCP_OAUTH_CLIENT_SECRET must be separate from JWT_SECRET")
+
+    try:
+        access_token_ttl = int(
+            (values.get("MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS") or "").strip()
+        )
+    except ValueError:
+        access_token_ttl = 0
+    if not 60 <= access_token_ttl <= 3600:
+        errors.append(
+            "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS must be between 60 and 3600"
+        )
+
+    try:
+        verifier_max_ttl = int(
+            (values.get("MCP_OAUTH_MAX_TOKEN_TTL_SECONDS") or "3600").strip()
+        )
+    except ValueError:
+        verifier_max_ttl = 0
+    if not 60 <= verifier_max_ttl <= 86400:
+        errors.append(
+            "MCP_OAUTH_MAX_TOKEN_TTL_SECONDS must be between 60 and 86400"
+        )
+    elif 60 <= access_token_ttl <= 3600 and access_token_ttl > verifier_max_ttl:
+        errors.append(
+            "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS must not exceed "
+            "MCP_OAUTH_MAX_TOKEN_TTL_SECONDS"
+        )
 
     egress_allowlist = tuple(
         value.strip()

@@ -107,6 +107,15 @@ describe('Cs2DashboardPage（P7 数据看板）', () => {
     expect(c.textContent).toContain('supervisor：全量')
   })
 
+  it('坐席视角明确标记为个人范围', async () => {
+    const supervisorView = await api.getDashboard('today')
+    api.getDashboard.mockResolvedValueOnce({ ...supervisorView, scope: 'self' })
+    const c = await mount()
+
+    expect(c.textContent).toContain('agent：个人')
+    expect(c.textContent).not.toContain('supervisor：全量')
+  })
+
   it('近7日趋势双柱与意图分布渲染；绩效表两行含质检分与状态', async () => {
     const c = await mount()
     await act(async () => {})

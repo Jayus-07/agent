@@ -1,0 +1,367 @@
+name: agent-mcp-acceptance
+
+x-backend-build: &backend-build
+  context: ../../../../
+  dockerfile: Dockerfile
+  args:
+    GIT_COMMIT: ${MCP_ACCEPTANCE_BASE_HEAD:?需要候选基线 HEAD}
+    GIT_DIRTY: "true"
+    BUILD_TIME: ${MCP_ACCEPTANCE_BUILD_TIME:?需要候选构建时间}
+
+services:
+  # 最终启动门禁。受限出站探针未实测并核对前，不启动验收服务。
+  preflight-app:
+    image: python:3.10-slim
+    command: ["python", "/acceptance/preflight.py", "--container-gate", "app"]
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./preflight.py:/acceptance/preflight.py:ro
+      - ./readiness.json:/acceptance/readiness.json:ro
+      - ./idp-allowlist.txt:/acceptance/idp-allowlist.txt:ro
+      - ./egress-probe-result.json:/acceptance/egress-probe-result.json:ro
+    environment:
+      MCP_ACCEPTANCE_SOURCE_SHA256: ${MCP_ACCEPTANCE_SOURCE_SHA256:?需要候选源码指纹}
+      MCP_ACCEPTANCE_IDP_ISSUER_URL: ${MCP_ACCEPTANCE_IDP_ISSUER_URL:?需要获批 IdP issuer 地址}
+      MCP_ACCEPTANCE_IDP_INTROSPECTION_URL: ${MCP_ACCEPTANCE_IDP_INTROSPECTION_URL:?需要获批 IdP introspection 地址}
+    restart: "no"
+
+  postgres:
+    profiles: ["acceptance"]
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${MCP_ACCEPTANCE_POSTGRES_PASSWORD:?需要隔离 PostgreSQL 密码}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks: [acceptance_private]
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+    restart: "no"
+
+  cache-redis:
+    profiles: ["acceptance"]
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${MCP_ACCEPTANCE_CACHE_REDIS_PASSWORD:?需要隔离缓存 Redis 密码}
+    environment:
+      REDIS_PASSWORD: ${MCP_ACCEPTANCE_CACHE_REDIS_PASSWORD:?需要隔离缓存 Redis 密码}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping 2>/dev/null | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - cache_redis_data:/data
+    networks: [acceptance_private]
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+    restart: "no"
+
+  auth-redis:
+    profiles: ["acceptance"]
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 48mb
+      - --maxmemory-policy
+      - noeviction
+      - --requirepass
+      - ${MCP_ACCEPTANCE_AUTH_REDIS_PASSWORD:?需要隔离认证 Redis 密码}
+    environment:
+      REDIS_PASSWORD: ${MCP_ACCEPTANCE_AUTH_REDIS_PASSWORD:?需要隔离认证 Redis 密码}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping 2>/dev/null | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - auth_redis_data:/data
+    networks: [acceptance_private]
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+    restart: "no"
+
+  # 只有该代理接外网；Squid 仅允许清单里的 HTTPS IdP 主机，其它目标全部拒绝。
+  egress-proxy:
+    profiles: ["acceptance"]
+    image: ubuntu/squid:6.6-24.04_beta
+    command: ["squid", "-N", "-f", "/etc/squid/squid.conf"]
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+      - ./idp-allowlist.txt:/etc/squid/idp-allowlist.txt:ro
+    networks:
+      - acceptance_private
+      - acceptance_egress
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+    restart: "no"
+
+  db-migrate:
+    profiles: ["acceptance"]
+    image: agent-mcp-acceptance-backend:${MCP_ACCEPTANCE_SOURCE_SHA256:?需要候选源码指纹}
+    build: *backend-build
+    command: ["python", "scripts/init_db.py"]
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: ${MCP_ACCEPTANCE_POSTGRES_PASSWORD:?需要隔离 PostgreSQL 密码}
+      MEMORY_PGDATABASE: agent_memory
+      BUSINESS_PGDATABASE: agent_business
+      PG_READONLY_USER: agent_readonly
+      PG_READONLY_PASSWORD: ${MCP_ACCEPTANCE_READONLY_PASSWORD:?需要隔离只读角色密码}
+    networks: [acceptance_private]
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  seed-synthetic-data:
+    profiles: ["acceptance"]
+    image: pgvector/pgvector:pg16
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - >-
+        PGPASSWORD="$$MCP_ACCEPTANCE_POSTGRES_PASSWORD"
+        psql -h postgres -U postgres -d agent_memory
+        -v ON_ERROR_STOP=1 -f /seed/seed-documents.sql
+    environment:
+      MCP_ACCEPTANCE_POSTGRES_PASSWORD: ${MCP_ACCEPTANCE_POSTGRES_PASSWORD:?需要隔离 PostgreSQL 密码}
+    volumes:
+      - ./seed-documents.sql:/seed/seed-documents.sql:ro
+    networks: [acceptance_private]
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+      db-migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  api:
+    profiles: ["acceptance"]
+    image: agent-mcp-acceptance-backend:${MCP_ACCEPTANCE_SOURCE_SHA256:?需要候选源码指纹}
+    build: *backend-build
+    command: ["python", "-m", "uvicorn", "backend.app.server:app", "--host", "0.0.0.0", "--port", "8000"]
+    expose: ["8000"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    labels:
+      com.agent-platform.mcp-acceptance.source-sha256: ${MCP_ACCEPTANCE_SOURCE_SHA256:?需要候选源码指纹}
+      com.agent-platform.mcp-acceptance.base-head: ${MCP_ACCEPTANCE_BASE_HEAD:?需要候选基线 HEAD}
+    environment:
+      ENVIRONMENT: acceptance
+      MAIN_LLM_WARMUP_ENABLED: "false"
+      API_KEY: ${MCP_ACCEPTANCE_API_KEY:?需要隔离管理端 API key}
+      JWT_SECRET: ${MCP_ACCEPTANCE_JWT_SECRET:?需要隔离平台 JWT 密钥}
+      JWT_ISSUER: agent-platform-mcp-acceptance
+      IDENTITY_SOURCE: header
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: ${MCP_ACCEPTANCE_POSTGRES_PASSWORD:?需要隔离 PostgreSQL 密码}
+      PGDATABASE: agent_memory
+      MEMORY_PGDATABASE: agent_memory
+      BUSINESS_PGDATABASE: agent_business
+      PG_READONLY_USER: agent_readonly
+      PG_READONLY_PASSWORD: ${MCP_ACCEPTANCE_READONLY_PASSWORD:?需要隔离只读角色密码}
+      REDIS_ENABLED: "true"
+      REDIS_URL: redis://:${MCP_ACCEPTANCE_CACHE_REDIS_PASSWORD:?需要隔离缓存 Redis 密码}@cache-redis:6379/1
+      AUTH_REDIS_ENABLED: "true"
+      AUTH_REDIS_URL: redis://:${MCP_ACCEPTANCE_AUTH_REDIS_PASSWORD:?需要隔离认证 Redis 密码}@auth-redis:6379/0
+      TRACE_SAMPLING_RATE: "1.0"
+      TRACE_PII_MASKING_ENABLED: "true"
+      TRACE_PG_MIRROR_ENABLED: "false"
+      HTTP_PROXY: http://egress-proxy:3128
+      HTTPS_PROXY: http://egress-proxy:3128
+      NO_PROXY: localhost,127.0.0.1,postgres,cache-redis,auth-redis,apisix,mcp-knowledge,frontend-admin,egress-proxy
+      http_proxy: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      no_proxy: localhost,127.0.0.1,postgres,cache-redis,auth-redis,apisix,mcp-knowledge,frontend-admin,egress-proxy
+      RAG_MODE: remote
+      TRAVEL_ENABLED: "false"
+      CS_ENABLED: "false"
+      KAFKA_ENABLED: "false"
+      KAFKA_CONSUMER_ENABLED: "false"
+    networks:
+      acceptance_private:
+        aliases: [app]
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+      seed-synthetic-data:
+        condition: service_completed_successfully
+      cache-redis:
+        condition: service_healthy
+      auth-redis:
+        condition: service_healthy
+      egress-proxy:
+        condition: service_started
+    restart: "no"
+
+  mcp-knowledge:
+    profiles: ["acceptance"]
+    image: agent-mcp-acceptance-backend:${MCP_ACCEPTANCE_SOURCE_SHA256:?需要候选源码指纹}
+    build: *backend-build
+    command: ["python", "-m", "uvicorn", "mcp_servers.protocol_app:app", "--host", "0.0.0.0", "--port", "8091"]
+    expose: ["8091"]
+    labels:
+      com.agent-platform.mcp-acceptance.source-sha256: ${MCP_ACCEPTANCE_SOURCE_SHA256:?需要候选源码指纹}
+      com.agent-platform.mcp-acceptance.base-head: ${MCP_ACCEPTANCE_BASE_HEAD:?需要候选基线 HEAD}
+    environment:
+      ENVIRONMENT: acceptance
+      MAIN_LLM_WARMUP_ENABLED: "false"
+      RAG_MODE: remote
+      MCP_SERVER_DOMAIN: knowledge
+      MCP_PROTOCOL_AUTH_MODE: oauth
+      MCP_OAUTH_ISSUER_URL: ${MCP_ACCEPTANCE_IDP_ISSUER_URL:?需要获批 IdP issuer 地址}
+      MCP_OAUTH_RESOURCE_URL: ${MCP_ACCEPTANCE_MCP_RESOURCE_URL:?需要 MCP 资源地址}
+      MCP_OAUTH_INTROSPECTION_URL: ${MCP_ACCEPTANCE_IDP_INTROSPECTION_URL:?需要获批 IdP introspection 地址}
+      MCP_OAUTH_CLIENT_ID: ${MCP_ACCEPTANCE_IDP_CLIENT_ID:?需要专用 MCP OAuth 客户端 ID}
+      MCP_OAUTH_CLIENT_SECRET: ${MCP_ACCEPTANCE_IDP_CLIENT_SECRET:?需要专用 MCP OAuth 客户端凭据}
+      MCP_OAUTH_AUDIENCES: ${MCP_ACCEPTANCE_IDP_AUDIENCE:?需要 IdP 签发的 MCP audience}
+      MCP_OAUTH_REQUIRED_SCOPES_KNOWLEDGE: mcp:knowledge
+      MCP_OAUTH_CLIENT_AUTH_METHOD: client_secret_basic
+      MCP_OAUTH_MAX_TOKEN_TTL_SECONDS: "900"
+      MCP_OAUTH_USER_CLAIM: sub
+      MCP_OAUTH_TENANT_CLAIM: tenant_id
+      MCP_OAUTH_ROLES_CLAIM: roles
+      MCP_OAUTH_PERMISSIONS_CLAIM: permissions
+      MCP_OAUTH_DEPARTMENT_CLAIM: dept
+      MCP_TENANT_RATE_LIMIT_REQUESTS: "60"
+      MCP_TENANT_RATE_LIMIT_WINDOW_SECONDS: "60"
+      MCP_ALLOWED_HOSTS: mcp-knowledge:8091
+      MCP_ALLOWED_ORIGINS: http://127.0.0.1:19080
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: ${MCP_ACCEPTANCE_POSTGRES_PASSWORD:?需要隔离 PostgreSQL 密码}
+      PGDATABASE: agent_memory
+      MEMORY_PGDATABASE: agent_memory
+      BUSINESS_PGDATABASE: agent_business
+      PG_READONLY_USER: agent_readonly
+      PG_READONLY_PASSWORD: ${MCP_ACCEPTANCE_READONLY_PASSWORD:?需要隔离只读角色密码}
+      REDIS_ENABLED: "true"
+      REDIS_URL: redis://:${MCP_ACCEPTANCE_CACHE_REDIS_PASSWORD:?需要隔离缓存 Redis 密码}@cache-redis:6379/1
+      AUTH_REDIS_ENABLED: "true"
+      AUTH_REDIS_URL: redis://:${MCP_ACCEPTANCE_AUTH_REDIS_PASSWORD:?需要隔离认证 Redis 密码}@auth-redis:6379/0
+      TRACE_SAMPLING_RATE: "1.0"
+      TRACE_PII_MASKING_ENABLED: "true"
+      TRACE_PG_MIRROR_ENABLED: "false"
+      HTTP_PROXY: http://egress-proxy:3128
+      HTTPS_PROXY: http://egress-proxy:3128
+      NO_PROXY: localhost,127.0.0.1,postgres,cache-redis,auth-redis,apisix,mcp-knowledge,frontend-admin,egress-proxy
+      http_proxy: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      no_proxy: localhost,127.0.0.1,postgres,cache-redis,auth-redis,apisix,mcp-knowledge,frontend-admin,egress-proxy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8091/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+    networks: [acceptance_private]
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+      seed-synthetic-data:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      auth-redis:
+        condition: service_healthy
+      egress-proxy:
+        condition: service_started
+    restart: "no"
+
+  apisix:
+    profiles: ["acceptance"]
+    image: apache/apisix:3.13.0-debian
+    ports:
+      - "127.0.0.1:19090:9080"
+    volumes:
+      - ../../../../apisix/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
+      - ../../../../apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+      - ../../../../apisix/plugins:/usr/local/apisix/custom_plugins/apisix/plugins:ro
+    environment:
+      GATEWAY_AUTH_MODE: enforce
+      GATEWAY_SESSION_CHECK: enforce
+      JWT_SECRET: ${MCP_ACCEPTANCE_JWT_SECRET:?需要隔离平台 JWT 密钥}
+      JWT_ISSUER: agent-platform-mcp-acceptance
+      AUTH_REDIS_HOST: auth-redis
+      AUTH_REDIS_PORT: "6379"
+      AUTH_REDIS_PASSWORD: ${MCP_ACCEPTANCE_AUTH_REDIS_PASSWORD:?需要隔离认证 Redis 密码}
+    networks: [acceptance_private]
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+      mcp-knowledge:
+        condition: service_healthy
+      auth-redis:
+        condition: service_healthy
+    restart: "no"
+
+  frontend-admin:
+    profiles: ["acceptance"]
+    image: agent-mcp-acceptance-admin:${MCP_ACCEPTANCE_SOURCE_SHA256:?需要候选源码指纹}
+    build:
+      context: ../../../../frontend-admin
+      dockerfile: Dockerfile
+      args:
+        API_URL: http://apisix:9080
+    ports:
+      - "127.0.0.1:19080:3000"
+    labels:
+      com.agent-platform.mcp-acceptance.source-sha256: ${MCP_ACCEPTANCE_SOURCE_SHA256:?需要候选源码指纹}
+      com.agent-platform.mcp-acceptance.base-head: ${MCP_ACCEPTANCE_BASE_HEAD:?需要候选基线 HEAD}
+    environment:
+      API_URL: http://apisix:9080
+      API_KEY: ${MCP_ACCEPTANCE_API_KEY:?需要隔离管理端 API key}
+    networks: [acceptance_private]
+    depends_on:
+      preflight-app:
+        condition: service_completed_successfully
+      apisix:
+        condition: service_started
+    restart: "no"
+
+networks:
+  acceptance_private:
+    internal: true
+  acceptance_egress:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  cache_redis_data:
+  auth_redis_data:

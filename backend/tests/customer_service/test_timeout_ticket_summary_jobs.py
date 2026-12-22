@@ -227,6 +227,28 @@ def test_retry_backoff_is_bounded():
     assert reaper._summary_retry_delay(100) == timedelta(seconds=900)
 
 
+def test_summary_switch_off_skips_model_scheduling(monkeypatch):
+    from backend.config import customer_service as cs_config
+
+    monkeypatch.setattr(cs_config, "CS_TIMEOUT_TICKET_SUMMARY_ENABLED", False)
+    monkeypatch.setattr(reaper, "_summary_tasks", set())
+    monkeypatch.setattr(reaper, "_pending_summary_scan_task", None)
+    monkeypatch.setattr(
+        reaper.asyncio,
+        "create_task",
+        lambda *_args, **_kwargs: pytest.fail("关闭摘要时不应调度模型任务"),
+    )
+    job = SimpleNamespace(ticket_id="synthetic-ticket")
+    session = SimpleNamespace(info={reaper._SUMMARY_JOBS: [job]})
+
+    reaper.start_committed_timeout_summaries(session)
+    reaper.start_pending_timeout_ticket_summaries()
+
+    assert session.info[reaper._SUMMARY_JOBS] == [job]
+    assert reaper._summary_tasks == set()
+    assert reaper._pending_summary_scan_task is None
+
+
 def test_summary_migration_is_registered_for_customer_service_smoke():
     migration = "159_cs_timeout_ticket_summary_jobs.sql"
     ordered, unregistered = discover_migrations()
