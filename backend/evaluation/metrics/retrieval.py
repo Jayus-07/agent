@@ -203,3 +203,12 @@ def stage_rerank_metrics(
         "top1_is_relevant": top1_relevant,
         "top3_relevant_ratio": round(top3_ratio, 4),
     }
+
+
+def scored_rerank_details(details: list[dict]) -> list[dict]:
+    """过滤无重排分数或标记为编号/词覆盖兜底的评测详情。"""
+    return [
+        detail for detail in details
+        if detail.get("rerank_score") is not None
+        and not detail.get("rescue_source")
+    ]

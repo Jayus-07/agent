@@ -206,6 +206,40 @@ routes:
       proxy-rewrite:
         host: "mcp-results:8091"
 
+  # 本地 Agent Platform OAuth 授权服务器发现；元数据公开。
+  - id: oauth-authorization-server-metadata
+    uri: /.well-known/oauth-authorization-server
+    upstream_id: app
+    plugins:
+      prometheus: {}
+      limit-count:
+        key: remote_addr
+        count: 300
+        time_window: 60
+        rejected_code: 429
+      proxy-rewrite:
+        host: "app:8000"
+
+  # MCP 域服务每次请求会调用 introspection；独立服务凭据认证，使用更高
+  # 的服务间配额，避免与用户登录的 30 次/分钟额度互相挤占。
+  - id: oauth-token-introspection
+    uri: /api/auth/oauth/introspect
+    upstream_id: app
+    plugins:
+      prometheus: {}
+      limit-count:
+        key: remote_addr
+        count: 1800
+        time_window: 60
+        rejected_code: 429
+      client-control:
+        max_body_size: 8192
+      proxy-rewrite:
+        regex_uri: ["^/api/(.*)$", "/$1"]
+        headers:
+          set:
+            X-Tenant-Id: "default"
+
   # ── 认证（2026-09-15 拆分：py 自建 auth 模块，strip /api → /auth/*）──
   # login/refresh/logout 公开可达；logout 的令牌吊销由后端写 Redis 黑名单
   # 2026-09-21 补全租户注入链：72be04d 起后端 login/refresh 要求可信
@@ -225,6 +259,8 @@ routes:
         count: 30
         time_window: 60
         rejected_code: 429
+      client-control:
+        max_body_size: 65536
       proxy-rewrite:
         regex_uri: ["^/api/(.*)$", "/$1"]
         headers:

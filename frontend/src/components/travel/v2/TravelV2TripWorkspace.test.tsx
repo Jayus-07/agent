@@ -729,6 +729,55 @@ describe('V2 工作台 Trip 状态隔离', () => {
     expect(page.container.textContent).toContain('新增 v3')
   })
 
+  it('恢复新增 Revision 后刷新显示 v3 为当前版本且不保留旧撤销入口', async () => {
+    const trip = makeTrip('trip-a', '行程 A', 2)
+    let restored = false
+    mocks.fetchRevisions.mockImplementation(async (tripId: string) => ({
+      trip_id: tripId,
+      revisions: restored
+        ? [
+          { trip_id: tripId, revision: 3, parent_revision: 2, snapshot: trip.document, change_type: 'restore_revision', change_summary: '恢复到 v1 的内容', actor_id: 'user-a', created_at: '2026-10-11T10:00:00Z' },
+          { trip_id: tripId, revision: 2, parent_revision: 1, snapshot: trip.document, change_type: 'manual_edit', change_summary: '当前 v2', actor_id: 'user-a', created_at: '2026-10-10T10:00:00Z' },
+          { trip_id: tripId, revision: 1, parent_revision: null, snapshot: trip.document, change_type: 'create', change_summary: '初始 v1', actor_id: 'user-a', created_at: '2026-10-09T10:00:00Z' },
+        ]
+        : [
+          { trip_id: tripId, revision: 2, parent_revision: 1, snapshot: trip.document, change_type: 'manual_edit', change_summary: '当前 v2', actor_id: 'user-a', created_at: '2026-10-10T10:00:00Z' },
+          { trip_id: tripId, revision: 1, parent_revision: null, snapshot: trip.document, change_type: 'create', change_summary: '初始 v1', actor_id: 'user-a', created_at: '2026-10-09T10:00:00Z' },
+        ],
+    }))
+    mocks.restoreTrip.mockImplementation(async () => {
+      restored = true
+      return { saved: true, trip_id: 'trip-a', revision: 3, document: trip.document }
+    })
+    const page = mount('trip-a')
+    await load(tripRequest(0), trip)
+    await click(page.container, (button) => button.getAttribute('aria-label') === '查看版本历史')
+    await settle()
+    await click(page.container, (button) =>
+      button.textContent === '恢复此版本' && button.closest('li')?.textContent?.includes('版本 v1') === true)
+    await click(page.container, (button) => button.textContent === '确认恢复 v1')
+    await settle()
+
+    expect(page.container.textContent).toContain('已恢复到 v1 的内容，并新增 v3。')
+    expect(mocks.toastShow).toHaveBeenCalledWith(
+      '已恢复到 v1 的内容，并新增 v3。', 'success', 4500,
+    )
+    expect(page.container.textContent).toContain('v3')
+
+    const refreshed = mount('trip-a')
+    const currentTrip = makeTrip('trip-a', '行程 A', 3)
+    await load(tripRequest(1), currentTrip)
+    expect(refreshed.container.querySelector('button[aria-label="撤销最近一次正式变更"]')).toBeNull()
+    await click(refreshed.container, (button) => button.getAttribute('aria-label') === '查看版本历史')
+    await settle()
+
+    const currentEntry = [...refreshed.container.querySelectorAll('[role="dialog"] li')]
+      .find((entry) => entry.textContent?.includes('版本 v3'))
+    expect(currentEntry?.textContent).toContain('当前')
+    expect(currentEntry?.textContent).toContain('恢复到 v1 的内容')
+    expect(currentEntry?.querySelector('button')?.textContent).not.toContain('恢复此版本')
+  })
+
   it('恢复请求链接自动定位指定历史，但仍须确认后调用 Restore API', async () => {
     const originalUrl = window.location.href
     window.history.replaceState({}, '', '/travel/itineraries/trip-a?restore_revision=1')

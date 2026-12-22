@@ -193,3 +193,36 @@ def _windows_intersect(s_a: str, e_a: str, s_b: str, e_b: str) -> bool:
     lo_a, hi_a = s_a or "0000-01-01", e_a or "9999-12-31"
     lo_b, hi_b = s_b or "0000-01-01", e_b or "9999-12-31"
     return lo_a <= hi_b and lo_b <= hi_a
+
+
+_AS_OF_YM_RE = re.compile(r"(20\d{2})\s*年\s*(\d{1,2})\s*月")
+_AS_OF_CONTEXT_HINTS = ("执行", "适用", "出差", "当时", "时", "制度", "办法", "规定", "标准")
+_COMPARE_VERSION_HINTS = ("对比", "比较", "区别", "差异", "至今", "调整过", "演进", "历版", "所有版本")
+_EFFECTIVE_DATE_TEXT_RE = re.compile(r"(?:生效日期|自)[：:\s]*(20\d{2}-\d{2}-\d{2})")
+
+
+def infer_version_requirement_from_query(query: str) -> dict:
+    """从自然语言问句中确定性推导时间点版本要求（仅作显式缺省时的补充）。"""
+    q = (query or "").strip()
+    if not q or any(h in q for h in _COMPARE_VERSION_HINTS):
+        return {"type": "any", "date": ""}
+    if not any(h in q for h in _AS_OF_CONTEXT_HINTS):
+        return {"type": "any", "date": ""}
+    matches = _AS_OF_YM_RE.findall(q)
+    if len(matches) != 1:
+        return {"type": "any", "date": ""}
+    year, month = int(matches[0][0]), int(matches[0][1])
+    if not (1 <= month <= 12):
+        return {"type": "any", "date": ""}
+    return {"type": "as_of", "date": f"{year:04d}-{month:02d}-01"}
+
+
+def extract_effective_from_doc(doc: Any) -> str:
+    """读取文档生效起期：优先 metadata['effective_from']，其次正文首部生效日期声明。"""
+    md = getattr(doc, "metadata", None) or {}
+    meta_from = str(md.get("effective_from") or "").strip()
+    if _ISO_DATE_RE.match(meta_from):
+        return meta_from
+    content = str(getattr(doc, "page_content", "") or "")
+    m = _EFFECTIVE_DATE_TEXT_RE.search(content[:400])
+    return m.group(1) if m else ""

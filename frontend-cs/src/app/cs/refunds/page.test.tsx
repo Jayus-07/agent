@@ -2,6 +2,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { ApiError } from '@/api/client'
 
 const api = vi.hoisted(() => ({
   listRefundQueue: vi.fn(async () => ({
@@ -138,5 +139,34 @@ describe('Cs2RefundsPage（P5 退款审核）', () => {
       tab.click()
     })
     expect(api.listRefundQueue).toHaveBeenLastCalledWith('pending_review')
+  })
+
+  it('403 时明确说明无权访问，并隐藏队列和审核入口', async () => {
+    api.listRefundQueue.mockRejectedValueOnce(new ApiError('forbidden', 403))
+    const c = await mount()
+
+    expect(c.textContent).toContain('无权查看退款审核')
+    expect(c.textContent).toContain('仅限客服主管或平台管理员')
+    expect(c.querySelector('button')).toBeNull()
+    expect(c.textContent).not.toContain('暂无退款申请')
+  })
+
+  it('加载失败时清空旧队列并提供重试', async () => {
+    api.listRefundQueue
+      .mockRejectedValueOnce(new Error('synthetic network failure'))
+      .mockResolvedValueOnce({
+        items: [], total: 0, mode: 'sandbox',
+      })
+    const c = await mount()
+
+    expect(c.textContent).toContain('审核队列加载失败')
+    expect(c.textContent).toContain('重试')
+    expect(c.textContent).not.toContain('RA-P5A0001')
+    const retry = Array.from(c.querySelectorAll('button')).find((button) =>
+      button.textContent?.trim() === '重试',
+    )
+    await act(async () => { retry?.click() })
+    expect(api.listRefundQueue).toHaveBeenCalledTimes(2)
+    expect(c.textContent).toContain('暂无退款申请')
   })
 })

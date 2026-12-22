@@ -388,13 +388,12 @@ type ProcessStep = {
   key: string
   title: string
   detail?: string
-  state: 'running' | 'success' | 'warning' | 'error' | 'cancelled'
+  state: 'running' | 'success' | 'warning' | 'error' | 'cancelled' | 'unconfirmed'
 }
 
 function processSteps(events: SSEStreamEvent[], labels: Record<string, string>, streaming: boolean): ProcessStep[] {
   const steps: ProcessStep[] = []
   const statusRows = new Map<string, number>()
-  const toolRows = new Map<string, number>()
   events.forEach((event, index) => {
     if (event.event === 'status') {
       const data = event.data as StatusEvent
@@ -412,31 +411,25 @@ function processSteps(events: SSEStreamEvent[], labels: Record<string, string>, 
         steps[existing] = { ...steps[existing], state, detail: detail || steps[existing].detail }
       } else {
         statusRows.set(key, steps.length)
-        steps.push({ key: `status-${key}`, title: labels[data.node] || data.node, detail, state })
+        steps.push({ key: `status-${key}`, title: labels[data.node] || '处理步骤', detail, state })
       }
     } else if (event.event === 'log') {
-      const payload = event.data.payload || {}
-      const phase = typeof payload.phase === 'string' ? payload.phase : ''
-      const tool = typeof payload.tool === 'string' ? payload.tool : ''
-      const toolKey = tool || event.data.node
-      if (phase === 'tool_start') {
-        const row = steps.length
-        toolRows.set(toolKey, row)
-        steps.push({ key: `tool-${toolKey}-${index}`, title: `调用 ${tool || event.data.node}`, detail: event.data.message, state: 'running' })
-      } else {
-        const state: ProcessStep['state'] = event.data.level === 'error' ? 'error' : event.data.level === 'warn' ? 'warning' : 'success'
-        steps.push({ key: `log-${event.data.step_id}-${index}`, title: event.data.message, detail: event.data.node === 'request_entry' ? '请求准备' : labels[event.data.node] || event.data.node, state })
+      const phase = event.data.payload?.phase
+      if (phase === 'tool_start' && streaming) {
+        steps.push({ key: `tool-start-${index}`, title: '正在执行任务步骤', state: 'running' })
+      } else if (phase === 'tool_result') {
+        const degraded = event.data.payload?.degraded === true || event.data.payload?.tool_status === 'degraded'
+        const state = event.data.level === 'error' ? 'error' : event.data.level === 'warn' || degraded ? 'warning' : 'success'
+        steps.push({ key: `tool-result-${event.data.step_id}-${index}`, title: event.data.message, state })
       }
     } else if (event.event === 'file') {
       steps.push({ key: `file-${event.data.step_id}-${index}`, title: '生成文件', detail: event.data.files.join('、'), state: 'success' })
     } else if (event.event === 'context' && event.data.saved_tokens > 0) {
-      steps.push({ key: `context-${index}`, title: '已整理对话上下文', detail: `节省 ${event.data.saved_tokens.toLocaleString()} tokens`, state: 'success' })
+      steps.push({ key: `context-${index}`, title: '已整理对话上下文', state: 'success' })
     }
   })
   if (!streaming) {
-    for (const row of toolRows.values()) {
-      if (steps[row]?.state === 'running') steps[row] = { ...steps[row], state: 'success', detail: '已完成' }
-    }
+    return steps.map((step): ProcessStep => step.state === 'running' ? { ...step, state: 'unconfirmed', detail: '未收到步骤结果' } : step).slice(-18)
   }
   return steps.slice(-18)
 }
@@ -466,13 +459,13 @@ function ProcessPanel({
   return (
     <section className="mb-3 overflow-hidden rounded-xl border border-slate-200 bg-slate-50/80">
       <button type="button" onClick={() => setExpanded((value) => !value)} aria-expanded={expanded} className="flex w-full items-center gap-2 px-3 py-2.5 text-left">
-        {streaming ? <LoaderCircle size={14} className="motion-safe:animate-spin text-indigo-500" /> : <CheckCircle2 size={14} className="text-emerald-500" />}
+        {streaming ? <LoaderCircle size={14} className="motion-safe:animate-spin text-indigo-500" /> : <Clock3 size={14} className="text-slate-500" />}
         <span className="flex-1 text-[11px] font-medium text-slate-700">{streaming ? '执行过程' : '本轮过程'}{steps.length ? ` · ${steps.length} 步` : ''}</span>
         <ChevronDown size={13} className={`text-slate-400 transition-transform ${expanded ? 'rotate-180' : ''}`} />
       </button>
       {expanded && <div className="space-y-1 border-t border-slate-200/80 px-3 py-2.5">
         {steps.map((step) => <div key={step.key} className="flex items-start gap-2 rounded-lg px-1 py-1">
-          <span className="mt-0.5 shrink-0"><StepIcon state={step.state} /></span>
+          <span className="mt-0.5 shrink-0" aria-label={step.state === 'error' ? '步骤失败' : undefined}><StepIcon state={step.state} /></span>
           <span className="min-w-0 flex-1 text-[11px] leading-4 text-slate-700"><span>{step.title}</span>{step.detail && <span className="ml-2 text-slate-400">{step.detail}</span>}</span>
         </div>)}
         {todos.length > 0 && <div className="mt-2 space-y-1 border-t border-slate-200/80 pt-2">
@@ -557,8 +550,8 @@ function LongTaskReply({ taskId, blocked }: { taskId: string; blocked: boolean }
   const { task, error, operation, control } = useAgentTask(taskId)
   const labels = task?.node_labels || {}
   const events: SSEStreamEvent[] = (task?.steps || []).map((step) => ({
-    event: 'log', data: { level: 'info', node: step.node, step_id: '',
-      message: `${labels[step.node] || step.node}已完成`, payload: {}, ts: new Date(step.at).getTime() / 1000 },
+    event: 'status', data: {
+      node: step.node, phase: 'completed', ts: new Date(step.at).getTime() / 1000, },
   }))
   const statusText = { PENDING: '排队中', RUNNING: '执行中', PAUSED: '已暂停', WAITING_USER: '等待补充信息', SUCCESS: '已完成', FAILED: '执行失败', CANCELLED: '已结束' }
   return <div className="space-y-3" aria-label="长任务进度">
@@ -599,7 +592,14 @@ function AssistantMessage({
 }) {
   const events = message.trace?.streamEvents ?? message.streamEvents ?? []
   const answer = active ? deltaText : message.content
-  const errorMessage = error instanceof Error ? error.message : ''
+  const restoredFailure = message.restoredFailure === 'timeout'
+    ? '这次回复超时，请重新提问。'
+    : message.restoredFailure === 'unavailable'
+      ? '这次回复未完成，服务暂不可用，请稍后重新提问。'
+      : message.restoredFailure ? '这次回复未完成，请重新提问。' : ''
+  const errorMessage = restoredFailure || (error instanceof Error ? error.message : '')
+  const duplicateErrorAnswer = !active && !message.pause && Boolean(errorMessage) &&
+    answer.trim().replace(/^#{1,6}\s+/, '') === errorMessage.trim()
   const sources = message.sources || []
   return (
     <article className="flex gap-3 sm:gap-3.5">
@@ -609,10 +609,25 @@ function AssistantMessage({
         <div className="rounded-2xl rounded-tl-md border border-slate-200 bg-white px-4 py-3 shadow-[0_1px_3px_rgba(15,23,42,.035)] sm:px-5">
           {message.taskId ? <LongTaskReply taskId={message.taskId} blocked={blocked} /> : <>
           <ProcessPanel events={events} labels={labels} todos={active ? todos : message.trace?.todoItems || []} streaming={active} />
-          {active && !answer ? <div className="flex items-center gap-2 py-1 text-xs text-slate-500"><span className="flex gap-1"><i className="h-1.5 w-1.5 rounded-full bg-indigo-400 motion-safe:animate-pulse" /><i className="h-1.5 w-1.5 rounded-full bg-indigo-400 motion-safe:animate-pulse [animation-delay:150ms]" /><i className="h-1.5 w-1.5 rounded-full bg-indigo-400 motion-safe:animate-pulse [animation-delay:300ms]" /></span>正在处理请求…</div> : <RichAnswer content={answer} />}
+          {active && !answer ? <div className="flex items-center gap-2 py-1 text-xs text-slate-500"><span className="flex gap-1"><i className="h-1.5 w-1.5 rounded-full bg-indigo-400 motion-safe:animate-pulse" /><i className="h-1.5 w-1.5 rounded-full bg-indigo-400 motion-safe:animate-pulse [animation-delay:150ms]" /><i className="h-1.5 w-1.5 rounded-full bg-indigo-400 motion-safe:animate-pulse [animation-delay:300ms]" /></span>正在处理请求…</div> : duplicateErrorAnswer || restoredFailure ? null : <RichAnswer content={answer} />}
           {message.pause && <PauseNotice message={message.pause.message} disabled={blocked} onRetry={onRetry} />}
-          {errorMessage && !message.pause && <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs leading-5 text-rose-800"><AlertCircle size={14} className="mt-0.5 shrink-0" />{errorMessage}</div>}
-          {sources.length > 0 && <div className="mt-4 border-t border-slate-100 pt-3"><p className="mb-2 text-[10px] font-medium uppercase tracking-wide text-slate-400">参考来源</p><div className="flex flex-wrap gap-1.5">{sources.map((source, index) => <span key={`${source.filename}-${index}`} title={source.section || source.filename} className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[10px] text-slate-600"><FileText size={12} className="shrink-0 text-indigo-400" /><span className="truncate">{source.filename}</span></span>)}</div></div>}
+          {errorMessage && !message.pause && <div role="alert" className="mt-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs leading-5 text-rose-800"><AlertCircle size={14} className="mt-0.5 shrink-0" />{errorMessage}</div>}
+          {sources.length > 0 && <section aria-label="参考来源" className="mt-4 border-t border-slate-100 pt-3">
+            <p className="mb-2 text-[10px] font-medium tracking-wide text-slate-500">参考来源</p>
+            <ul className="flex flex-wrap gap-1.5">
+              {sources.map((source, index) => {
+                const location = [source.section, source.pages?.length ? `第 ${source.pages.join('、')} 页` : null].filter(Boolean).join(' · ')
+                return <li key={`${source.filename}-${index}`} className="flex max-w-full items-start gap-1.5 rounded-lg bg-slate-50 px-2.5 py-1.5 text-xs text-slate-600">
+                  <FileText size={12} className="mt-0.5 shrink-0 text-indigo-400" />
+                  <span className="min-w-0 break-words">
+                    {source.index != null && <strong className="mr-1 font-medium text-indigo-700">[{source.index}]</strong>}
+                    {source.filename}
+                    {location && <small className="block text-[11px] text-slate-500">{location}</small>}
+                  </span>
+                </li>
+              })}
+            </ul>
+          </section>}
           {message.usage && <div className="mt-3 flex items-center gap-1.5 text-[10px] text-slate-400"><Clock3 size={11} />{message.trace?.elapsed ? `${message.trace.elapsed.toFixed(1)} 秒 · ` : ''}{message.usage.total_tokens.toLocaleString()} tokens{message.usage.calls != null ? ` · ${message.usage.calls} 次模型调用` : ''}</div>}
           </>}
         </div>
@@ -650,6 +665,7 @@ function Composer({
     onSend(text)
   }
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
       send()

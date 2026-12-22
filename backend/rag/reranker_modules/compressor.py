@@ -245,6 +245,9 @@ class RerankCompressor(BaseDocumentCompressor):
         result_docs = self._rescue_exact_code_docs(
             documents, result_docs, queries[0] if queries else "",
         )
+        result_docs = self._rescue_high_lexical_on_empty(
+            documents, result_docs, queries[0] if queries else "",
+        )
         trace_collector.add_event(
             span, "multi_query_rerank", "info" if overall == "success" else "warn",
             f"多查询评分 {len(scored_queries)}/{len(queries)} 条查询，"
@@ -274,14 +277,30 @@ class RerankCompressor(BaseDocumentCompressor):
 
         短表格切片仅含紧凑 KV 字段时，Cross-Encoder 可能打分低于 threshold=0.3
         而被全数误杀为空召回；若原查询含复合编号且候选正文精确匹配该编号，
-        保留最先命中的候选（优先非 parent）进入后续证据链。
+        优先保留同时覆盖查询描述词的候选，再按 leaf 优先和原顺序稳定排序。
         """
-        from backend.rag.retrieval.pg_fulltext_retriever import extract_exact_codes
+        import re
+
+        from backend.rag.retrieval.pg_fulltext_retriever import (
+            _tokenize_for_pg_tsquery,
+            extract_exact_codes,
+        )
 
         codes = extract_exact_codes(query)
         if not codes or not documents:
             return result_docs
         code_lows = [c.lower() for c in codes]
+        code_patterns = [
+            re.compile(
+                rf"(?<![A-Za-z0-9]){re.escape(code)}(?![A-Za-z0-9])",
+                re.IGNORECASE,
+            )
+            for code in codes
+        ]
+
+        def _has_exact_code(text: str) -> bool:
+            return any(pattern.search(text or "") for pattern in code_patterns)
+
         existing_ids = {
             id(d) for d in result_docs
         } | {
@@ -290,35 +309,96 @@ class RerankCompressor(BaseDocumentCompressor):
             if (d.metadata or {}).get("chunk_id")
         }
         already_matched = any(
-            any(c in (d.page_content or "").lower() for c in code_lows)
+            _has_exact_code(d.page_content or "")
             for d in result_docs
         )
         if already_matched:
             return result_docs
 
-        rescued = []
-        for d in sorted(
-            documents,
-            key=lambda doc: (
-                0 if (doc.metadata or {}).get("granularity") != "parent" else 1,
-            ),
-        ):
-            cid = (d.metadata or {}).get("chunk_id")
-            if id(d) in existing_ids or (cid and cid in existing_ids):
+        extra_terms = [
+            term.lower()
+            for term in _tokenize_for_pg_tsquery(query)
+            if len(term) >= 2 and term.lower() not in code_lows and not term.isdigit()
+        ]
+
+        def _extra_hits(doc) -> int:
+            text = (doc.page_content or "").lower()
+            source = str((doc.metadata or {}).get("source_file") or "").lower()
+            return sum(1 for term in extra_terms if term in text or term in source)
+
+        scored_candidates = []
+        for index, doc in enumerate(documents):
+            chunk_id = (doc.metadata or {}).get("chunk_id")
+            if id(doc) in existing_ids or (chunk_id and chunk_id in existing_ids):
                 continue
-            text_low = (d.page_content or "").lower()
-            if any(c in text_low for c in code_lows):
-                d.metadata["exact_code_rescue"] = True
-                d.metadata.setdefault("rerank_score", round(max(float(self.threshold), 0.35), 4))
-                rescued.append(d)
-                if len(rescued) >= 2:
-                    break
-        if not rescued:
+            text = (doc.page_content or "").lower()
+            if _has_exact_code(text):
+                is_leaf = 1 if (doc.metadata or {}).get("granularity") != "parent" else 0
+                scored_candidates.append((_extra_hits(doc), is_leaf, index, doc))
+
+        if not scored_candidates:
             return result_docs
+        scored_candidates.sort(key=lambda row: (-row[0], -row[1], row[2]))
+        rescued = []
+        for _extra, _leaf, _index, doc in scored_candidates[:2]:
+            doc.metadata["exact_code_rescue"] = True
+            # 这些候选没有通过本轮重排阈值；旧分数也不能冒充本轮评分。
+            doc.metadata.pop("rerank_score", None)
+            doc.metadata.pop("support_score", None)
+            rescued.append(doc)
         if not result_docs:
             return rescued
         keep_head = max(0, self.top_k - len(rescued))
         return list(result_docs[:keep_head]) + rescued
+
+    def _rescue_high_lexical_on_empty(self, documents, result_docs, query: str) -> list:
+        """当重排阈值淘汰全部候选时，保守保留核心词覆盖率较高的文档。"""
+        if result_docs or not documents or not (query or "").strip():
+            return result_docs
+
+        import re
+
+        import jieba
+
+        stop_fillers = {
+            "本周", "下周", "现在", "目前", "时候", "如果", "按照", "根据",
+            "请问", "什么", "多少", "哪些", "哪个", "哪里", "怎么", "如何",
+            "时间", "定在", "定的", "环境", "出差", "执行", "适用", "办法",
+            "制度", "功能", "问题", "公司",
+        }
+        query_terms: list[str] = []
+        seen_terms: set[str] = set()
+        for word in jieba.cut(query):
+            term = re.sub(r"[\s，。？！、；：“”‘’（）()]+", "", word).strip().lower()
+            if len(term) < 2 or term.isdigit() or term in stop_fillers or term in seen_terms:
+                continue
+            seen_terms.add(term)
+            query_terms.append(term)
+        if len(query_terms) < 2:
+            return result_docs
+
+        min_hits = max(2, (len(query_terms) + 1) // 2)
+        scored = []
+        for idx, doc in enumerate(documents):
+            text = (doc.page_content or "").lower()
+            source = str((doc.metadata or {}).get("source_file") or "").lower()
+            combined = f"{source}\n{text}"
+            hits = sum(1 for term in query_terms if term in combined)
+            if hits >= min_hits:
+                is_leaf = 1 if (doc.metadata or {}).get("granularity") != "parent" else 0
+                scored.append((hits, is_leaf, -idx, doc))
+        if not scored:
+            return result_docs
+
+        scored.sort(key=lambda row: (-row[0], -row[1], -row[2]))
+        rescued = []
+        for _hits, _is_leaf, _index, doc in scored[:2]:
+            doc.metadata["lexical_empty_rescue"] = True
+            # 词覆盖只负责保留候选，不生成 CrossEncoder 分数或引用支持分。
+            doc.metadata.pop("rerank_score", None)
+            doc.metadata.pop("support_score", None)
+            rescued.append(doc)
+        return rescued
 
     def compress_documents(self, documents, query, **kwargs):
         from backend.observability.tracer import trace_collector
@@ -381,6 +461,7 @@ class RerankCompressor(BaseDocumentCompressor):
                 threshold=self.threshold,
             )
             result_docs = self._rescue_exact_code_docs(documents, result_docs, query)
+            result_docs = self._rescue_high_lexical_on_empty(documents, result_docs, query)
             self._log_evictions(documents, result_docs, span)
 
             trace_collector.end_span(

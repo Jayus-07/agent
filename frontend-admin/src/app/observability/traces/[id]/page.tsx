@@ -17,7 +17,7 @@ import { deriveDomainLabel, deriveRunKind, runKindBadgeClass } from "@/lib/obser
 /**
  * Trace 详情页（2026-10-30 按模拟页「四问」布局重写，不复用旧 StepTimeline/FlameGraph/
  * GraphTopology 等区块组件）：
- *   ① 错在哪——问题与结果 + 错误诊断卡（含「错误题加入候选评测集」入口）
+ *   ① 业务结果——按成功、失败、降级展示中性结果或对应诊断
  *   ② 慢在哪——Span 甘特时间线（SpanGantt，含未埋点黑洞）
  *   ③ 答了什么——模型调用明细；区分聊天生成与 embedding / rerank Provider 调用
  *   ④ 花了多少——概要侧卡（成本/Token/模型/Prompt 版本/SLA 语义修正）
@@ -146,6 +146,8 @@ export default function TraceDetailPage() {
   const errorCode = typeof err.code === "string" ? err.code.trim() : "";
   const errorMessage = typeof err.message === "string" ? err.message.trim() : "";
   const errorClass = typeof err.class === "string" ? err.class.trim() : "";
+  const diagnosticStep = safeRuntimeLabel(String(err.error_node ?? ""), "");
+  const diagnosticRetryCount = typeof err.retry_count === "number" ? safeNum(err.retry_count) : null;
 
   const rootSpan = useMemo(() => spans.find((s) => s.parent_id === null), [spans]);
   const uncoveredMs = rootSpan ? Number(rootSpan.metrics?.uncovered_ms ?? 0) : 0;
@@ -193,6 +195,14 @@ export default function TraceDetailPage() {
   const kind = deriveRunKind(trace);
   const domain = deriveDomainLabel(trace);
   const isFailure = runStatus === "error" || runStatus === "timeout" || runStatus === "failed";
+  const isDegraded = runStatus === "degraded" || runStatus === "partial";
+  const resultSectionTitle = isDegraded
+    ? "① 部分结果 · 降级说明"
+    : isFailure
+      ? "① 错误诊断 · 业务结果"
+      : runStatus === "success"
+        ? "① 业务结果"
+        : "① 执行结果";
 
   return (
     <div className="min-h-screen bg-slate-50">
@@ -241,10 +251,20 @@ export default function TraceDetailPage() {
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-4">
           <div className="space-y-5 lg:col-span-3">
             <section>
-              <h2 className="mb-3 text-sm font-semibold text-slate-700">① 错在哪 · 业务结果与错误诊断</h2>
+              <h2 className="mb-3 text-sm font-semibold text-slate-700">{resultSectionTitle}</h2>
+              {isDegraded && (
+                <p className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900" role="status">
+                  本次只返回部分结果；请结合降级说明和下方执行步骤确认缺失内容。
+                  {(diagnosticStep || diagnosticRetryCount !== null) && (
+                    <span className="mt-1 block text-xs text-amber-800">
+                      降级阶段：{diagnosticStep || "未记录"} · 重试 {diagnosticRetryCount ?? "未采集"} 次
+                    </span>
+                  )}
+                </p>
+              )}
               <div className="space-y-3">
-                <InputOutputPanel question={trace.question} answer={trace.answer_preview} answerLen={trace.answer_len} error={trace.error} />
-                {hasError && (
+                <InputOutputPanel question={trace.question} answer={trace.answer_preview} answerLen={trace.answer_len} error={trace.error} degraded={isDegraded} />
+                {hasError && !isDegraded && (
                   <div className="rounded-xl border border-red-200 bg-red-50 p-5">
                     <div className="flex items-start justify-between gap-3">
                       <div>

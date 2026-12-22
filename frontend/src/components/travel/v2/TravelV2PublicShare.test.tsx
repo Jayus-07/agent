@@ -1,6 +1,7 @@
 import { act, createElement, StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/api/client'
 
 const mocks = vi.hoisted(() => ({
   fetchPublicShare: vi.fn(),
@@ -104,5 +105,35 @@ describe('TravelV2PublicShare', () => {
 
     expect(mocks.fetchPublicShare).not.toHaveBeenCalled()
     expect(container.textContent).toContain('无效、已撤销或已过期')
+  })
+
+  it('服务端拒绝已撤销或过期链接时不呈现固定行程或下载入口', async () => {
+    mocks.fetchPublicShare.mockRejectedValue(new ApiError('share not found', 404))
+    const container = mount()
+    await settle()
+
+    expect(mocks.fetchPublicShare).toHaveBeenCalledWith(SHARE_ID, 'one-time-token')
+    expect(window.location.hash).toBe('')
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('无效、已撤销或已过期')
+    expect(container.textContent).not.toContain('杭州慢游')
+    expect(container.textContent).not.toContain('固定版本 v2')
+    expect(container.textContent).not.toContain('西湖')
+    expect([...container.querySelectorAll('button')].some((button) => button.textContent?.includes('下载此版本 ICS'))).toBe(false)
+    expect(mocks.downloadICS).not.toHaveBeenCalled()
+    expect(mocks.saveDownload).not.toHaveBeenCalled()
+  })
+
+  it('匿名访客的 ICS 导出失败时只显示错误反馈，不保存文件', async () => {
+    mocks.downloadICS.mockRejectedValue(new ApiError('export unavailable', 503))
+    const container = mount()
+    await settle()
+
+    await click(container, '下载此版本 ICS')
+
+    expect(mocks.downloadICS).toHaveBeenCalledWith(SHARE_ID, 'one-time-token')
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('日历文件暂时无法下载')
+    expect(container.textContent).toContain('杭州慢游')
+    expect(container.textContent).toContain('固定版本 v2')
+    expect(mocks.saveDownload).not.toHaveBeenCalled()
   })
 })

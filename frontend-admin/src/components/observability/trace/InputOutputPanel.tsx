@@ -5,6 +5,7 @@ interface Props {
   answer: string;
   answerLen?: number;
   error?: Record<string, unknown>;
+  degraded?: boolean;
 }
 
 /**
@@ -13,7 +14,7 @@ interface Props {
  * （full 原文 / masked PII 打码 / summary 剥离原文），本组件只渲染
  * 下发字段；空值如实显示「未采集」，不伪造占位内容。
  */
-export default function InputOutputPanel({ question, answer, answerLen, error }: Props) {
+export default function InputOutputPanel({ question, answer, answerLen, error, degraded = false }: Props) {
   const rawErrorCode = error?.code
   const errorCode = safeDiagnosticCode(rawErrorCode)
   const hasErrorCode = typeof rawErrorCode === 'string' && rawErrorCode.trim().length > 0
@@ -23,6 +24,16 @@ export default function InputOutputPanel({ question, answer, answerLen, error }:
   const trimmedAnswer = answer.trim()
   const previewTruncated = typeof answerLen === 'number'
     && answerLen > trimmedAnswer.length && trimmedAnswer.length > 0
+  const diagnosticSurface = degraded
+    ? 'border-amber-100 bg-amber-50'
+    : 'border-red-100 bg-red-50'
+  const diagnosticLabel = degraded ? '降级说明' : '错误信息'
+  const diagnosticCodeLabel = degraded ? '原因码' : '错误码'
+  const hiddenCodeMessage = degraded ? '原因码文本已隐藏。' : '错误码文本已隐藏。'
+  const diagnosticClassLabel = degraded ? '原因类别' : '错误类别'
+  const diagnosticLabelTone = degraded ? 'text-amber-700' : 'text-red-400'
+  const diagnosticTone = degraded ? 'text-amber-900' : 'text-red-700'
+  const diagnosticMutedTone = degraded ? 'text-amber-700' : 'text-red-500'
 
   return (
     <section className="rounded-md border border-slate-200 bg-white p-4" aria-label="问题与结果">
@@ -46,20 +57,22 @@ export default function InputOutputPanel({ question, answer, answerLen, error }:
           )}
         </div>
         {hasErrorInfo && (
-          <div className="rounded-md border border-red-100 bg-red-50 px-3 py-2">
-            <p className="text-[10px] uppercase tracking-widest text-red-400">错误信息</p>
+          <div className={`rounded-md border px-3 py-2 ${diagnosticSurface}`}>
+            <p className={`text-[10px] uppercase tracking-widest ${diagnosticLabelTone}`}>{diagnosticLabel}</p>
             {errorCode && (
-              <p className="mt-1 text-xs text-red-700">
-                错误码：<code className="font-mono">{errorCode}</code>
+              <p className={`mt-1 text-xs ${diagnosticTone}`}>
+                {diagnosticCodeLabel}：<code className="font-mono">{errorCode}</code>
               </p>
             )}
-            {!errorCode && hasErrorCode && <p className="mt-1 text-xs text-red-700">错误码文本已隐藏。</p>}
-            {errorClass && <p className="mt-0.5 text-xs text-red-500">错误类别：{errorClass}</p>}
+            {!errorCode && hasErrorCode && <p className={`mt-1 text-xs ${diagnosticTone}`}>{hiddenCodeMessage}</p>}
+            {errorClass && <p className={`mt-0.5 text-xs ${diagnosticMutedTone}`}>{diagnosticClassLabel}：{errorClass}</p>}
             {errorMessage ? (
-              <p className="mt-1 whitespace-pre-wrap break-words text-sm text-red-700">{errorMessage}</p>
+              <p className={`mt-1 whitespace-pre-wrap break-words text-sm ${diagnosticTone}`}>{errorMessage}</p>
             ) : (
               (errorCode || hasErrorCode) && (
-                <p className="mt-1 text-xs text-red-500">错误消息未采集；可结合失败步骤与受控服务端日志排查。</p>
+                <p className={`mt-1 text-xs ${diagnosticMutedTone}`}>
+                  {degraded ? '降级原因未采集；可结合下方执行步骤确认返回范围。' : '错误消息未采集；可结合失败步骤与受控服务端日志排查。'}
+                </p>
               )
             )}
           </div>

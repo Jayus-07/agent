@@ -490,6 +490,324 @@ class TripEditService:
                 )
         return {**response, "replayed": False}
 
+    def persist_ai_pending_confirmation(
+        self, *, trip_id: str | UUID, tenant_id: str, owner_id: str,
+        expected_revision: int, idempotency_key: str, response: dict,
+        metadata: dict, request_id: UUID | str, request_sha256: str,
+    ) -> dict:
+        """持久保存普通 AI 草案，不修改正式 Trip 或 Revision。"""
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                current = self._trips.get(
+                    cursor, trip_id, tenant_id=tenant_id,
+                    owner_id=owner_id, for_update=True,
+                )
+                if not current:
+                    raise TripNotFound("行程不存在")
+                request = self._ai_edit_requests.get(
+                    cursor, trip_id=trip_id, tenant_id=tenant_id,
+                    owner_id=owner_id, idempotency_key=idempotency_key,
+                    for_update=True,
+                )
+                if not request:
+                    raise RuntimeError("AI 编辑请求账本不存在")
+                if (
+                    request["request_id"] != str(request_id)
+                    or request["request_sha256"] != request_sha256
+                    or request["expected_revision"] != expected_revision
+                ):
+                    raise RuntimeError("AI 编辑请求身份不匹配")
+                stale_unknown = (
+                    request["status"] == "unknown"
+                    and request["metadata"].get("unknown_reason")
+                    == "stale_processing"
+                )
+                if request["status"] != "processing" and not stale_unknown:
+                    return {**request["response"], "replayed": True}
+                if int(current["revision"]) != expected_revision:
+                    result = {
+                        "status": "failed", "saved": False,
+                        "trip_id": str(trip_id),
+                        "base_revision": expected_revision,
+                        "operation_key": idempotency_key,
+                        "code": "VERSION_CONFLICT",
+                        "conflicts": [{
+                            "conflict_code": "VERSION_CONFLICT",
+                            "severity": "BLOCKED",
+                            "message": "行程版本已变化，请刷新后重试。",
+                            "affected_item_ids": [],
+                            "allowed_resolutions": [],
+                        }],
+                    }
+                    self._ai_edit_requests.finish(
+                        cursor, trip_id=trip_id, tenant_id=tenant_id,
+                        owner_id=owner_id, idempotency_key=idempotency_key,
+                        status="failed", response=result,
+                        metadata={**metadata, "result": "version_conflict"},
+                        allow_unknown=True,
+                    )
+                    return {**result, "replayed": False}
+                self._ai_edit_requests.finish_pending_confirmation(
+                    cursor, request_id=request_id, trip_id=trip_id,
+                    tenant_id=tenant_id, owner_id=owner_id,
+                    idempotency_key=idempotency_key,
+                    request_sha256=request_sha256,
+                    expected_revision=expected_revision,
+                    response=response, metadata=metadata,
+                )
+        return {**response, "replayed": False}
+
+    def confirm_ai_edit_draft(
+        self, *, trip_id: str | UUID, tenant_id: str, owner_id: str,
+        actor_id: str, pending_id: UUID | str,
+    ) -> dict | None:
+        """原子消费普通 AI 草案并写一次 Revision；Trip/草案共用事务锁。"""
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                current = self._trips.get(
+                    cursor, trip_id, tenant_id=tenant_id,
+                    owner_id=owner_id, for_update=True,
+                )
+                if not current:
+                    raise TripNotFound("行程不存在")
+                pending = self._ai_edit_requests.get_pending_confirmation(
+                    cursor, trip_id=trip_id, tenant_id=tenant_id,
+                    owner_id=owner_id, pending_id=pending_id,
+                    for_update=True,
+                )
+                if not pending:
+                    return None
+                key = pending["idempotency_key"]
+                request_hash = pending["request_sha256"]
+                response = pending["response"]
+                contract = response.get("pending_confirmation") or {}
+                expected_revision = pending["expected_revision"]
+
+                if pending["status"] == "succeeded":
+                    replay = self._replay_if_present(
+                        cursor, trip_id=trip_id, tenant_id=tenant_id,
+                        owner_id=owner_id, idempotency_key=key,
+                        request_hash=request_hash,
+                    )
+                    if replay is None:
+                        raise RuntimeError("AI 草案成功状态与正式操作账本不一致")
+                    return {
+                        **replay, "status": "succeeded", "saved": True,
+                        "pending_id": str(pending_id),
+                        "pending_confirmation": {
+                            **contract, "status": "consumed",
+                        },
+                    }
+                if pending["status"] != "pending_confirmation":
+                    return {**response, "replayed": True}
+
+                expires_at = datetime.fromisoformat(
+                    str(contract.get("expires_at", "")).replace("Z", "+00:00"),
+                )
+                if expires_at <= datetime.now(timezone.utc):
+                    expired = {
+                        **response, "status": "expired", "saved": False,
+                        "pending_confirmation": {
+                            **contract, "status": "expired",
+                        },
+                    }
+                    self._ai_edit_requests.transition_pending_confirmation(
+                        cursor, trip_id=trip_id, tenant_id=tenant_id,
+                        owner_id=owner_id, idempotency_key=key,
+                        status="expired", response=expired,
+                    )
+                    return {**expired, "replayed": False}
+
+                if int(current["revision"]) != expected_revision:
+                    conflict = {
+                        "conflict_code": "VERSION_CONFLICT",
+                        "severity": "BLOCKED",
+                        "message": "行程版本已变化，不能应用旧的 AI 草案。",
+                        "affected_item_ids": [],
+                        "allowed_resolutions": [],
+                    }
+                    failed = {
+                        **response, "status": "failed", "saved": False,
+                        "code": "VERSION_CONFLICT",
+                        "conflicts": [conflict],
+                        "pending_confirmation": {
+                            **contract, "status": "version_conflict",
+                        },
+                    }
+                    self._ai_edit_requests.transition_pending_confirmation(
+                        cursor, trip_id=trip_id, tenant_id=tenant_id,
+                        owner_id=owner_id, idempotency_key=key,
+                        status="failed", response=failed,
+                    )
+                    return {**failed, "replayed": False}
+
+                diff = contract.get("diff") or {}
+                changes = diff.get("changes") if isinstance(diff, dict) else None
+                if not isinstance(changes, list) or not changes:
+                    failed = {
+                        **response, "status": "failed", "saved": False,
+                        "code": "AI_EDIT_NO_CHANGES",
+                        "message": "这项修改没有实际差异，正式行程没有变化。",
+                        "pending_confirmation": {
+                            **contract, "status": "blocked",
+                        },
+                    }
+                    self._ai_edit_requests.transition_pending_confirmation(
+                        cursor, trip_id=trip_id, tenant_id=tenant_id,
+                        owner_id=owner_id, idempotency_key=key,
+                        status="failed", response=failed,
+                    )
+                    return {**failed, "replayed": False}
+
+                plan = pending["metadata"].get("pending_confirmation") or {}
+                operation = plan.get("operation")
+                if not isinstance(operation, dict):
+                    raise RuntimeError("AI 草案缺少服务端操作内容")
+                summary = str(plan.get("change_summary") or "")
+                try:
+                    command = StructuredTripEditCommand.model_validate({
+                        "expected_revision": expected_revision,
+                        "change_summary": summary,
+                        "operation": operation,
+                    })
+                    normalized_operation = command.operation.model_dump(
+                        mode="json", exclude_unset=True,
+                    )
+                    snapshot = self._apply_structured_operation(
+                        current["document"], normalized_operation,
+                    )
+                    validate_trip_write(
+                        snapshot, current_document=current["document"],
+                    )
+                    saved = self._commit_locked(
+                        cursor, trip_id=trip_id, tenant_id=tenant_id,
+                        owner_id=owner_id, actor_id=actor_id,
+                        expected_revision=expected_revision,
+                        idempotency_key=key, request_hash=request_hash,
+                        command_type="ai_edit",
+                        change_summary=summary, current=current, snapshot=snapshot,
+                        response_extra={
+                            "status": "succeeded", "base_revision": expected_revision,
+                            "new_revision": expected_revision + 1,
+                            "operation_key": key,
+                            "pending_id": str(pending_id),
+                            "change_summary": summary,
+                            "diff": contract.get("diff") or {"changes": []},
+                            "conflicts": [],
+                            "pending_confirmation": {
+                                **contract, "status": "consumed",
+                            },
+                        },
+                    )
+                except VersionConflict:
+                    conflict = {
+                        "conflict_code": "VERSION_CONFLICT",
+                        "severity": "BLOCKED",
+                        "message": "行程版本已变化，不能应用旧的 AI 草案。",
+                        "affected_item_ids": [], "allowed_resolutions": [],
+                    }
+                    failed = {
+                        **response, "status": "failed", "saved": False,
+                        "code": "VERSION_CONFLICT", "conflicts": [conflict],
+                        "pending_confirmation": {
+                            **contract, "status": "version_conflict",
+                        },
+                    }
+                    self._ai_edit_requests.transition_pending_confirmation(
+                        cursor, trip_id=trip_id, tenant_id=tenant_id,
+                        owner_id=owner_id, idempotency_key=key,
+                        status="failed", response=failed,
+                    )
+                    return {**failed, "replayed": False}
+                except TripWriteConflictError as exc:
+                    failed = {
+                        **response, "status": "failed", "saved": False,
+                        "code": "AI_EDIT_VALIDATION_REJECTED",
+                        "conflicts": [exc.conflict],
+                        "pending_confirmation": {
+                            **contract, "status": "blocked",
+                        },
+                    }
+                    self._ai_edit_requests.transition_pending_confirmation(
+                        cursor, trip_id=trip_id, tenant_id=tenant_id,
+                        owner_id=owner_id, idempotency_key=key,
+                        status="failed", response=failed,
+                    )
+                    return {**failed, "replayed": False}
+                except ValueError:
+                    failed = {
+                        **response, "status": "failed", "saved": False,
+                        "code": "AI_EDIT_VALIDATION_REJECTED",
+                        "pending_confirmation": {
+                            **contract, "status": "blocked",
+                        },
+                    }
+                    self._ai_edit_requests.transition_pending_confirmation(
+                        cursor, trip_id=trip_id, tenant_id=tenant_id,
+                        owner_id=owner_id, idempotency_key=key,
+                        status="failed", response=failed,
+                    )
+                    return {**failed, "replayed": False}
+
+                consumed = {
+                    **saved, "status": "succeeded",
+                    "pending_confirmation": {
+                        **contract, "status": "consumed",
+                    },
+                }
+                persisted = {
+                    name: value for name, value in consumed.items()
+                    if name != "document"
+                }
+                self._ai_edit_requests.transition_pending_confirmation(
+                    cursor, trip_id=trip_id, tenant_id=tenant_id,
+                    owner_id=owner_id, idempotency_key=key,
+                    status="succeeded", response=persisted,
+                )
+        return {**consumed, "replayed": False}
+
+    def cancel_ai_edit_draft(
+        self, *, trip_id: str | UUID, tenant_id: str, owner_id: str,
+        pending_id: UUID | str,
+    ) -> dict | None:
+        """取消未确认的普通 AI 草案；不能触发 Trip 或 Revision 写入。"""
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                current = self._trips.get(
+                    cursor, trip_id, tenant_id=tenant_id,
+                    owner_id=owner_id, for_update=True,
+                )
+                if not current:
+                    raise TripNotFound("行程不存在")
+                pending = self._ai_edit_requests.get_pending_confirmation(
+                    cursor, trip_id=trip_id, tenant_id=tenant_id,
+                    owner_id=owner_id, pending_id=pending_id,
+                    for_update=True,
+                )
+                if not pending:
+                    return None
+                response = pending["response"]
+                contract = response.get("pending_confirmation") or {}
+                if pending["status"] != "pending_confirmation":
+                    return {**response, "replayed": True}
+                expires_at = datetime.fromisoformat(
+                    str(contract.get("expires_at", "")).replace("Z", "+00:00"),
+                )
+                status = (
+                    "expired" if expires_at <= datetime.now(timezone.utc)
+                    else "cancelled"
+                )
+                result = {
+                    **response, "status": status, "saved": False,
+                    "pending_confirmation": {**contract, "status": status},
+                }
+                self._ai_edit_requests.transition_pending_confirmation(
+                    cursor, trip_id=trip_id, tenant_id=tenant_id,
+                    owner_id=owner_id, idempotency_key=pending["idempotency_key"],
+                    status=status, response=result,
+                )
+        return {**result, "replayed": False}
+
     def resolve_ai_pending(
         self, *, trip_id: str | UUID, tenant_id: str, owner_id: str,
         actor_id: str, pending_id: UUID | str, resolution_id: str,

@@ -139,6 +139,9 @@ class MemoryManager:
             idempotency_key=idempotency_key, product=product,
             trace_id=trace_id, answer_metadata=answer_metadata))
 
+    def record_failed_attempt(self, session_id: str, **kwargs) -> None:
+        self._run(lambda: self._service.record_failed_attempt(session_id, **kwargs), timeout=1.0)
+
     @property
     def service(self) -> MemoryService:
         """底层 MemoryService（供记忆工具等需要完整超时/报错的调用方使用）。"""

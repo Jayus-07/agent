@@ -78,6 +78,8 @@ flowchart TD
 
 矩阵给出检查**类别**，不宣称上述所有领域的权限码均已注册。新增权限码必须同步审查 `ROLE_PERMISSION_CODES`、角色管理 UI、API 依赖、跨租户测试和服务身份策略。
 
+旅游 V2 AI 草案按 owner 与 tenant 隔离读取和确认的 API 契约回归见 [`backend/tests/travel_v2/test_ai_edit_drafts.py`](../../backend/tests/travel_v2/test_ai_edit_drafts.py)。
+
 ## 5. 验收（AU-01～AU-12）
 
 | 编号 | 最低证明 |

@@ -33,6 +33,7 @@ from backend.evaluation.metrics import (
     stage_rerank_metrics,
     stage_retrieval_metrics,
 )
+from backend.evaluation.metrics.retrieval import scored_rerank_details
 from backend.evaluation.models import EvalResult, TestCase
 from backend.evaluation.registry import register_runner
 from backend.evaluation.runners._common import (
@@ -758,6 +759,11 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                     # 判分（as_of 问 V2 时 V1 的金额不得计入召回），保留在
                     # details 供留痕。any/all_versions 恒可见。
                     _v_ok = is_version_visible(doc.metadata, _vreq_norm)
+                    _rescue_source = (
+                        "exact_code" if doc.metadata.get("exact_code_rescue")
+                        else "lexical_empty" if doc.metadata.get("lexical_empty_rescue")
+                        else None
+                    )
                     if _perm_ok and _v_ok and identifier not in seen:
                         seen.add(identifier)
                         actual_doc_strs.append(identifier)
@@ -772,7 +778,8 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                         "permission_denied": not _perm_ok,
                         "version_id": doc.metadata.get("version_id", ""),
                         "version_visible": _v_ok,
-                        "rerank_score": doc.metadata.get("rerank_score"),
+                        "rerank_score": None if _rescue_source else doc.metadata.get("rerank_score"),
+                        "rescue_source": _rescue_source,
                         "source": source,
                         "snippet": doc.page_content[:200].replace("\n", " "),
                         "page_content": doc.page_content,
@@ -797,6 +804,8 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                 _v_denied_details = [d for d in details if d.get("version_visible") is False]
                 if _v_denied_details:
                     details = [d for d in details if d.get("version_visible") is not False]
+
+                scored_details = scored_rerank_details(details)
 
                 doc_counter = Counter(d["doc_id"] for d in details if d["doc_id"])
                 total = len(details)
@@ -870,9 +879,7 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                     )
                     stage_metrics["S1_doc_retrieval"] = s1
 
-                rerank_scores = [
-                    d.get("rerank_score") or 0.0 for d in details
-                ]
+                rerank_scores = [float(d["rerank_score"]) for d in scored_details]
                 if expected_docs:
                     relevant_mask = [
                         any(
@@ -881,14 +888,14 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                             or (d.get("canonical_id", "") and d["canonical_id"] == resolver.canonical(exp, kb_id, department))
                             for exp in expected_docs
                         )
-                        for d in details
+                        for d in scored_details
                     ]
                 elif gate_mode() in ("shadow", "semantic") and case.expected.get("ground_truth_context"):
                     from backend.evaluation.runners.rag_semantic import _extract_gt_texts, _get_scorer
                     gt_texts = _extract_gt_texts(case.expected)
-                    if gt_texts and details:
+                    if gt_texts and scored_details:
                         scorer = _get_scorer()
-                        retrieved_texts = [d.get("page_content", "") for d in details]
+                        retrieved_texts = [d.get("page_content", "") for d in scored_details]
                         relevant_mask = []
                         for rt in retrieved_texts:
                             if not rt:
@@ -898,9 +905,9 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                             scores = scorer.score_pairs(queries, gt_texts)
                             relevant_mask.append(max(scores) >= 0.50)
                     else:
-                        relevant_mask = [False] * len(details)
+                        relevant_mask = [False] * len(scored_details)
                 else:
-                    relevant_mask = [False] * len(details)
+                    relevant_mask = [False] * len(scored_details)
                 if rerank_scores and any(relevant_mask):
                     stage_metrics["S4_rerank"] = stage_rerank_metrics(
                         rerank_scores, relevant_mask,
@@ -1114,7 +1121,7 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                     confidence = "none"
                     reject_gate = "retrieval"
                     reject_reason = "no_evidence"
-                elif not any(d.get("rerank_score") is not None for d in details):
+                elif not scored_details:
                     # 检索路径未跑 reranker（如 ablation 的 vector_only/bm25_only）：
                     # 无 rerank 分数无法做置信度分级。若按 0.0 处理，should_reject
                     # 用例会白送 reject_accuracy=1.0、正常用例一律 fail，指标完全失真
@@ -1122,8 +1129,8 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                     reject_gate = None
                     reject_reason = None
                 else:
-                    top1_score = float(details[0]["rerank_score"])
-                    top2_score = float(details[1]["rerank_score"]) if len(details) > 1 and details[1].get("rerank_score") is not None else 0.0
+                    top1_score = float(scored_details[0]["rerank_score"])
+                    top2_score = float(scored_details[1]["rerank_score"]) if len(scored_details) > 1 else 0.0
                     score_gap = top1_score - top2_score
                     if top1_score < thresh_low:
                         confidence = "none"
@@ -1406,7 +1413,7 @@ def _run_rag(cases: list[TestCase], **kwargs) -> list[EvalResult]:
                             "confidence": confidence,
                             "reject_gate": reject_gate,
                             "reject_reason": reject_reason,
-                            "top1_rerank_score": details[0].get("rerank_score") if details else None,
+                            "top1_rerank_score": scored_details[0].get("rerank_score") if scored_details else None,
                             "query_entities": query_entities or None,
                             "entity_absent": entity_absent,
                             # §4 权限范围消费方留痕：请求者持有权限 + 越权证据数

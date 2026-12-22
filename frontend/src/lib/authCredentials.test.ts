@@ -7,8 +7,14 @@
  * 脚本或能读浏览器 profile 的主体可取回可复用密码；修复后只记用户名，
  * 历史明文键在首次读取登录态时清除，凭据记忆交浏览器密码管理器。
  */
-import { beforeEach, describe, expect, it } from "vitest";
-import { clearSavedUsername, getSavedUsername, safeRedirectPath } from "@/lib/auth";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import nextConfig from "../../next.config.js";
+import {
+  clearSavedUsername,
+  getSavedUsername,
+  navigateAfterLogin,
+  safeRedirectPath,
+} from "@/lib/auth";
 
 const USERNAME_KEY = "agent.saved_username";
 const SAVED_CREDENTIALS_KEY = "agent.saved_credentials_v1";
@@ -34,6 +40,51 @@ describe("safeRedirectPath（S6：登录回跳白名单）", () => {
   ])("%s 一律回退默认页", (_name, input) => {
     expect(safeRedirectPath(input as string | null, "/agent")).toBe("/agent");
   });
+});
+
+describe("MCP OAuth 登录回跳", () => {
+  it("MCP 授权回跳使用整页导航以跟随服务端重定向", () => {
+    const replace = vi.fn();
+    const assign = vi.fn();
+    const target = "/api/auth/oauth/authorize?client_id=mcp_demo&state=state";
+
+    navigateAfterLogin(target, replace, assign);
+
+    expect(assign).toHaveBeenCalledWith(target);
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("普通登录仍使用 SPA 导航，危险回跳退回默认页", () => {
+    const replace = vi.fn();
+    const assign = vi.fn();
+
+    navigateAfterLogin("/travel/plans", replace, assign);
+    navigateAfterLogin("//evil.example/auth", replace, assign);
+
+    expect(replace.mock.calls).toEqual([["/travel/plans"], ["/agent"]]);
+    expect(assign).not.toHaveBeenCalled();
+  });
+});
+
+describe("登录页来源保护", () => {
+  it.each(["/login", "/login/sso/callback"])(
+    "%s 不向其他请求发送带授权参数的来源地址",
+    async (source) => {
+      const getHeaders = nextConfig.headers;
+      if (!getHeaders) throw new Error("Next.js headers 配置缺失");
+      const rules = await getHeaders();
+      const rule = rules.find((item) => item.source === source);
+
+      expect(rule?.headers).toContainEqual({
+        key: "Referrer-Policy",
+        value: "no-referrer",
+      });
+      expect(rule?.headers).toContainEqual({
+        key: "Cache-Control",
+        value: "no-store",
+      });
+    },
+  );
 });
 
 describe("明文凭据废除（S7）", () => {

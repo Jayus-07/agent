@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   completeSsoLogin,
-  safeRedirectPath,
+  navigateAfterLogin,
   type SsoProvider,
 } from "@/lib/auth";
 
@@ -39,7 +39,11 @@ export default function SsoCallbackPage() {
       .then(({ redirectTo }) => {
         if (!active) return;
         setMessage("身份已确认，正在进入系统…");
-        router.replace(safeRedirectPath(redirectTo, "/agent"));
+        navigateAfterLogin(
+          redirectTo,
+          (target) => router.replace(target),
+          (target) => window.location.assign(target),
+        );
       })
       .catch((reason: unknown) => {
         if (!active) return;

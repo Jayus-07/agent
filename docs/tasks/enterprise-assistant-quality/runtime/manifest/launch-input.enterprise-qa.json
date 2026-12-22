@@ -1,0 +1,193 @@
+{
+  "schema_version": "enterprise-qa-launch-input-v1",
+  "slot_id": "enterprise-qa-8b89",
+  "purpose": "企业助手 SYN-HR-LV-04173（U2/U3/U3-A/U3-B）同版合成单槽真实入口启动输入包",
+  "worktree": {
+    "path": "D:/Program Files/workplace/agent-enterprise-fullpage-qa-20261206",
+    "branch": "codex/enterprise-fullpage-qa-20261206",
+    "base_commit": "8b8903dcc5952ab503a72231f31bb87ccc707802",
+    "base_commit_short": "8b8903d"
+  },
+  "same_version_evidence": {
+    "pairing_rule": "后端容器镜像与前端 standalone 产物均构建于同一工作树 8b8903d + failure-history-20261207 候选快照，源码 mtime 全部早于对应产物构建时间，且 SHA-256 锁定未漂移。",
+    "backend": {
+      "image_id": "sha256:4100ccb42a3766821f31d806111792c855af33f61adb1ac36b566cbe20c816f7",
+      "base_ghcr_digest": "ghcr.io/jayus-07/agent@sha256:d152b09d1c7b21b16ff40b6418cb96c57f2abb973af97744e167d81da4779ed1",
+      "oci_revision_label": "8b8903dcc5952ab503a72231f31bb87ccc707802",
+      "patch_label": "agent.acceptance.patch=enterprise-failure-history-20261207",
+      "image_created_utc": "2026-12-07T05:42:53.520745504Z",
+      "expected_applied_max_migration": "161_agent_failed_attempt_history.sql",
+      "candidate_source_sha256": {
+        "backend/app/api/routes/memory.py": "09c2adc51311f4b3bb9d851aad731d36f9e2e509e84cc64f20bef67f1f6aa4ed",
+        "backend/memory/failure_history.py": "bdaa314170f9a2fef2cc8c983c8436cf34b74884fa870d68198e367e9711dac7",
+        "backend/memory/manager.py": "0e5bf95ca139156d056e758a93ebe8394d73e785c4b0b751cc794d5db5d07f91",
+        "backend/memory/models/session.py": "6c9b22499bdc68c3ac112b2114a0a9bd0238da79c2f177486feecee5a304df0a",
+        "backend/memory/service.py": "4e5e20f3ea8fe905a49668c7fd94d6b7104f9cffbe23ea7eb711b88402dc6fde",
+        "backend/orchestration/graph/engine/dispatcher.py": "d0bced7bbab6f3aba5d315d80d768044a9afedcc34c2846b77bf89ace3fa7291",
+        "backend/sql/migrations/161_agent_failed_attempt_history.sql": "75da0d74ece6903408f30e1213b0cb75c4e88f967e114ada72b6a4b18a03adf9",
+        "scripts/init_db.py": "d52c735dffa38594b1ab3449e4514c83c315ed7a3cf4724fab3c7ad28adedb0d"
+      }
+    },
+    "frontend": {
+      "runtime_kind": "windows_loopback_nextjs_standalone",
+      "entrypoint": "frontend/.next/standalone/server.js",
+      "build_id_file": "frontend/.next/BUILD_ID",
+      "build_id": "qWEJ-0SWXqv1c2LSppF47",
+      "build_created_local": "2026-12-07T13:43:33+08:00",
+      "required_static_dirs": [
+        "frontend/.next/standalone/.next/static",
+        "frontend/.next/standalone/public"
+      ],
+      "candidate_source_sha256": {
+        "frontend/src/components/enterprise-assistant/AgentWorkspace.tsx": "d8e990c51882d61c437ee9a0f617cf76c2c856f3c9887d192c4ae9d8bca0e6df",
+        "frontend/src/hooks/useSSE.ts": "e95926661833369a6e5c8f5db0265601b20db559f989d6ce8297bfa0cead3f25",
+        "frontend/src/store/chat.ts": "fc420bd8783169d0e078949ad0605ede37cf25366e4067ae30688b764fc29424",
+        "frontend/src/api/memory.ts": "cbbc37ae27eda7b023b17b5ede91a3ab62fa28dafd57de01be1048ece737b5d6",
+        "frontend/src/lib/types.ts": "8c73d4d50d680191ccea80f36da78913493526d7eaaeb1649b3b3fc743f95de2"
+      }
+    }
+  },
+  "single_slot_runtime": {
+    "compose_file": "docs/tasks/enterprise-assistant-quality/runtime/compose/docker-compose.enterprise-qa.yml",
+    "compose_project_name": "enterprise-qa-8b89",
+    "network_name": "ent-qa-net",
+    "volumes": [
+      "ent_qa_pg_data",
+      "ent_qa_redis_data",
+      "ent_qa_auth_redis_data",
+      "ent_qa_redis_broker_data",
+      "ent_qa_app_data",
+      "ent_qa_app_cache"
+    ],
+    "ports": {
+      "frontend_bff": {
+        "bind": "127.0.0.1",
+        "port": 18495,
+        "role": "Windows loopback Next.js standalone BFF（对外浏览器入口 http://127.0.0.1:18495/agent）"
+      },
+      "apisix_gateway": {
+        "bind": "127.0.0.1",
+        "port": 18496,
+        "role": "隔离 APISIX 网关（仅 BFF 服务端反代，GATEWAY_AUTH_MODE=enforce）"
+      },
+      "app_health_probe": {
+        "bind": "127.0.0.1",
+        "port": 18497,
+        "role": "仅用于只读 /health 版本与迁移回读核验，不作为业务认证绕过入口"
+      },
+      "rag_readyz_probe": {
+        "bind": "127.0.0.1",
+        "port": 18498,
+        "role": "仅用于只读 /healthz /readyz 核验"
+      },
+      "host_specialized_models": {
+        "bind": "127.0.0.1",
+        "port": 8088,
+        "container_url": "http://host.docker.internal:8088",
+        "role": "宿主已就绪的本地 embedding(bge-m3)/rerank(bge-reranker-v2-m3) 专项服务，严禁代替聊天模型"
+      }
+    },
+    "forbidden_shared_ports": [3100, 3200, 5433, 6379, 6380, 8000, 8081, 8090, 9080, 13200, 18000, 19080],
+    "memory_limit_budget_mib": 3968,
+    "slot_isolation_note": "不接手、不停止、不修改共享栈 agent、评测槽 eval-acc-b1 或任何旅游验收槽；实际启动前需先核对当前 Docker VM 空闲内存是否满足约 4 GiB 余量。"
+  },
+  "required_config_names_only": {
+    "policy": "本启动输入包严格禁止写入、读取或打印任何密钥值；以下仅列出运行时需由外部隔离 env 文件或运维会话注入的变量名称。",
+    "compose_env_file_vars": [
+      "PGPASSWORD",
+      "PG_READONLY_PASSWORD",
+      "REDIS_PASSWORD",
+      "AUTH_REDIS_PASSWORD",
+      "REDIS_BROKER_PASSWORD",
+      "JWT_SECRET",
+      "GATEWAY_TRUST_SECRET",
+      "API_KEY",
+      "SECRETS_ENCRYPTION_KEY",
+      "LLM_BUDGET_MODE"
+    ],
+    "frontend_bff_process_env_vars": [
+      "PORT",
+      "HOSTNAME",
+      "API_URL",
+      "API_KEY",
+      "NODE_OPTIONS"
+    ],
+    "glm_provider_injection_env_vars": [
+      "GLM_API_BASE_URL",
+      "GLM_API_KEY",
+      "GLM_MODEL_NAME",
+      "GLM_UPSTREAM_MODEL_NAME",
+      "GLM_BILLING_MODE",
+      "GLM_INPUT_PRICE_PER_1M",
+      "GLM_OUTPUT_PRICE_PER_1M",
+      "GLM_PRICE_CURRENCY"
+    ],
+    "synthetic_acceptance_account_env_vars": [
+      "SYN_ADMIN_USERNAME",
+      "SYN_ADMIN_PASSWORD",
+      "SYN_USER_A_USERNAME",
+      "SYN_USER_A_PASSWORD",
+      "SYN_USER_B_USERNAME",
+      "SYN_USER_B_PASSWORD",
+      "ENTERPRISE_QA_USER_TOKEN",
+      "ENTERPRISE_QA_ADMIN_TOKEN",
+      "ENTERPRISE_QA_OTHER_USER_TOKEN"
+    ]
+  },
+  "initialization_and_indexing_flow": [
+    {
+      "step": 1,
+      "name": "隔离库初始化与迁移",
+      "mechanism": "Compose 依赖服务 db-migrate（镜像 sha256:4100ccb4...）自动执行 python scripts/init_db.py",
+      "verify": "GET http://127.0.0.1:18497/health 返回 migrations.applied_max == '161_agent_failed_attempt_history.sql' 且 schema_consistency.status == 'ok'"
+    },
+    {
+      "step": 2,
+      "name": "启动 Windows loopback 前端 BFF",
+      "mechanism": "在原工作树 frontend/.next/standalone 下设置 PORT=18495、HOSTNAME=127.0.0.1、API_URL=http://127.0.0.1:18496、API_KEY=<同隔离栈 API_KEY> 启动 node server.js",
+      "verify": "GET http://127.0.0.1:18495/login 返回 HTTP 200，且 /api/* 代理经由隔离 APISIX 18496 转发"
+    },
+    {
+      "step": 3,
+      "name": "正常注册合成账号（不绕过鉴权）",
+      "mechanism": "经 BFF http://127.0.0.1:18495 调 GET /api/sys/users/captcha 与 POST /api/sys/users/register（账号须为 11 位合成数字，带 captchaTicket/captchaCode/password/confirmPassword/realName）分别注册 1 名管理账号与 2 名普通用户（用于跨用户隔离验证）",
+      "verify": "3 个合成账号均经正常注册接口返回成功"
+    },
+    {
+      "step": 4,
+      "name": "受控提权首个隔离 super_admin",
+      "mechanism": "在隔离 app 容器内执行仓库自带运维 CLI：python backend/scripts/bootstrap_super_admin.py --tenant default --username <SYN_ADMIN_USERNAME>（单一事务提权、写审计、吊销旧会话）",
+      "verify": "管理员经 POST http://127.0.0.1:18495/api/auth/login 登录取得正常 JWT，roles 含 super_admin"
+    },
+    {
+      "step": 5,
+      "name": "绑定本地 8088 专项模型（仅 embedding + rerank）",
+      "mechanism": "使用 super_admin JWT + Idempotency-Key 调 POST http://127.0.0.1:18495/api/sys/specialized-models/test-and-save：provider.baseUrl=http://host.docker.internal:8088, networkScope=private, billing=local；bindings.embedding={adapter:'openai_embedding', modelName:'bge-m3', baseUrl:'http://host.docker.internal:8088'}；bindings.rerank={adapter:'dashscope_rerank', modelName:'bge-reranker-v2-m3', baseUrl:'http://host.docker.internal:8088'}",
+      "verify": "返回成功且 GET http://127.0.0.1:18498/readyz 确认 RAG 服务就绪"
+    },
+    {
+      "step": 6,
+      "name": "经现有数据库模型治理链路注入真实云端 GLM 对话模型",
+      "mechanism": "模型选型权威来源为数据库 model_roles + provider_credentials（由 SECRETS_ENCRYPTION_KEY 加密，旧 .env LLM_* 不参与解析）。使用管理员 JWT + Idempotency-Key：(a) 订阅/Coding Plan 路径调 POST /api/sys/providers（driver='openai', baseUrl=<GLM_API_BASE_URL>, apiKey=<GLM_API_KEY>, modelName=<GLM_MODEL_NAME>, upstreamModelName=<GLM_UPSTREAM_MODEL_NAME>, modelKind='chat', networkScope='public', billing='subscription'）；若为按量计费（metered），需在对应 provider 下调 POST /api/sys/providers/{provider_id}/models 并同时提供 inputPricePer1m/outputPricePer1m/priceCurrency（因 ProviderCreateRequest 不携带单价字段且 metered 强制有价）；(b) 调 PUT /api/sys/model-roles/main（带 Idempotency-Key）将主问答角色 main 绑定为该 GLM 模型（tool_selector/context_compactor/multi_query 默认继承 main）",
+      "verify": "GET /api/sys/model-roles 显示 main 绑定至真实 GLM 模型名；POST /api/sys/providers/{provider_id}/verify 可按需探测连通性（本单不调用 GLM）"
+    },
+    {
+      "step": 7,
+      "name": "经正常授权路由上传并索引合成文档 SYN-HR-LV-04173",
+      "mechanism": "使用 super_admin JWT 调 POST http://127.0.0.1:18495/api/rag/upload（multipart form: file=SYN-HR-LV-04173-青禾演示员工假期管理办法.md, kb_id='policy_general', department='general'），由隔离栈 rag-index-worker 消费 rag_index 队列完成切片与向量入库",
+      "verify": "轮询 GET /api/rag/documents 与 GET /api/rag/documents/{doc_id}/processing-runs 确认 SYN-HR-LV-04173 索引状态就绪，且库内仅含该合成文档（无其他真实业务资料）"
+    }
+  ],
+  "synthetic_fixture": {
+    "document_path": "docs/tasks/enterprise-assistant-quality/qa-fixtures/SYN-HR-LV-04173-青禾演示员工假期管理办法.md",
+    "document_sha256": "74b0a35ee9d10ebace430f5db9a0ebd75a10873a9b59cd8ea893981ad60d1f74",
+    "vectors_path": "docs/tasks/enterprise-assistant-quality/qa-fixtures/enterprise-u2-u3.browser-vectors.json",
+    "vectors_sha256": "d239860e358fb65e76d8970b254ed371a8f7cab271cc78bcaaa994cb9dedf461",
+    "target_kb_id": "policy_general",
+    "target_department": "general"
+  },
+  "acceptance_handoff": {
+    "reused_verifier_script": "docs/tasks/enterprise-assistant-quality/qa-fixtures/verify_enterprise_u2_u3_batch.py",
+    "command_template": "D:/Python/python.exe \"D:/Program Files/workplace/agent-enterprise-fullpage-qa-20261206/docs/tasks/enterprise-assistant-quality/qa-fixtures/verify_enterprise_u2_u3_batch.py\" --mode live --base-url http://127.0.0.1:18495 --frontend-revision 8b8903d --backend-revision 8b8903dcc5952ab503a72231f31bb87ccc707802 --cases U2,U3,U3-A,U3-B"
+  }
+}

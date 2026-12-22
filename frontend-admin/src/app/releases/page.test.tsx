@@ -43,6 +43,8 @@ beforeAll(() => {
 afterEach(() => {
   document.body.innerHTML = ''
   navigation.params = new URLSearchParams()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   vi.clearAllMocks()
 })
 
@@ -141,6 +143,68 @@ describe('ReleasesPage 治理配置发布档', () => {
     expect(document.body.textContent).toContain('差异预览')
     expect(document.querySelectorAll('[data-testid="gov-diff-entry"]').length).toBe(1)
     expect(document.body.textContent).toContain('base_url')
+    act(() => root.unmount())
+  })
+
+  it('配置预览只读，审核发布后可正常确认回滚并生成新版本', async () => {
+    const published = { ...RELEASE, status: 'published' as const, published_by: 'admin' }
+    const afterRollback = {
+      ...published, id: 'gov_rel_rollback', version: 2, description: '回滚自 v1',
+    }
+    listGovernanceReleases
+      .mockResolvedValueOnce({ releases: [RELEASE] })
+      .mockResolvedValueOnce({ releases: [published] })
+      .mockResolvedValueOnce({ releases: [{ ...RELEASE, status: 'rolled_back' }, afterRollback] })
+    getGovernanceReleaseDiff.mockResolvedValue({
+      changes: [{
+        kind: 'connection', name: 'synthetic-connection', change: 'modified',
+        fields: [{ field: 'base_url', release: 'https://old.example/mcp', current: 'https://new.example/mcp' }],
+      }],
+      counts: { modified: 1, added: 0, removed: 0 },
+    })
+    publishGovernanceRelease.mockResolvedValueOnce(published)
+    rollbackGovernanceRelease.mockResolvedValueOnce({
+      rolled_back_to: 1,
+      new_release_id: 'gov_rel_rollback',
+      new_version: 2,
+      restored_connections: 1,
+      restored_bundles: 1,
+    })
+    const confirm = vi.fn().mockReturnValue(true)
+    vi.stubGlobal('confirm', confirm)
+    const root = mount()
+    await flush()
+
+    const diffButton = [...document.querySelectorAll('button')]
+      .find((button) => button.textContent === '查看差异') as HTMLButtonElement
+    act(() => diffButton.click())
+    await flush()
+    expect(document.body.textContent).toContain('差异预览')
+    expect(document.body.textContent).toContain('https://old.example/mcp')
+    expect(document.body.textContent).toContain('https://new.example/mcp')
+    expect(getGovernanceReleaseDiff).toHaveBeenCalledWith(RELEASE.id)
+    expect(createGovernanceRelease).not.toHaveBeenCalled()
+    expect(publishGovernanceRelease).not.toHaveBeenCalled()
+    expect(rollbackGovernanceRelease).not.toHaveBeenCalled()
+    expect(importGovernanceConfiguration).not.toHaveBeenCalled()
+
+    const publishButton = document.querySelector<HTMLButtonElement>('[data-testid="gov-publish-1"]')
+    expect(publishButton).toBeTruthy()
+    act(() => publishButton!.click())
+    await flush()
+    expect(publishGovernanceRelease).toHaveBeenCalledWith(RELEASE.id)
+    expect(document.querySelector('[data-testid="gov-release-notice"]')?.textContent)
+      .toContain('v1 已发布生效')
+
+    const rollbackButton = document.querySelector<HTMLButtonElement>('[data-testid="gov-rollback-1"]')
+    expect(rollbackButton).toBeTruthy()
+    act(() => rollbackButton!.click())
+    await flush()
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('不恢复凭据'))
+    expect(rollbackGovernanceRelease).toHaveBeenCalledWith(RELEASE.id)
+    expect(document.querySelector('[data-testid="gov-release-notice"]')?.textContent)
+      .toContain('生成新版本 v2')
+    expect(document.body.textContent).toContain('回滚自 v1')
     act(() => root.unmount())
   })
 })

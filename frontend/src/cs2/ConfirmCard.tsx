@@ -2,7 +2,8 @@
 
 // cs-workstation-v2 P2：确认卡（退款/取消两类）——消费权威待确认快照，
 // 有效期倒计时（过期置灰）、修改退款原因（版本 CAS）、确认/取消幂等提交。
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ApiError } from '@/api/client'
 import {
   confirmAction,
   fetchPendingSnapshot,
@@ -43,6 +44,7 @@ export default function ConfirmCard({
   const [reason, setReason] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const submissionInFlight = useRef(false)
 
   const reload = useCallback(() => {
     fetchPendingSnapshot(conversationId)
@@ -66,7 +68,21 @@ export default function ConfirmCard({
     return () => clearInterval(t)
   }, [])
 
-  if (!loaded || !snapshot || snapshot.state === 'paused_handoff') return null
+  if (!loaded) return null
+  if (!snapshot) {
+    return error ? (
+      <p role="status" className="mx-auto w-full max-w-md rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+        {error}
+      </p>
+    ) : null
+  }
+  if (snapshot.state === 'paused_handoff') {
+    return error ? (
+      <p role="status" className="mx-auto w-full max-w-md rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+        {error}
+      </p>
+    ) : null
+  }
   if (snapshot.state === 'expired') {
     return (
       <div className="mx-auto w-full max-w-md rounded-xl border border-slate-200 bg-white p-3 text-xs">
@@ -75,6 +91,7 @@ export default function ConfirmCard({
           <span className="rounded-full bg-red-50 px-2 py-0.5 text-[11px] text-red-500">已过期</span>
         </div>
         <p className="text-slate-500">此确认已过期，请重新发起。</p>
+        {error && <p role="status" className="mt-1.5 text-amber-700">{error}</p>}
       </div>
     )
   }
@@ -82,13 +99,18 @@ export default function ConfirmCard({
   const secondsLeft = leftSeconds(snapshot.expires_at, now)
   const isRefund = snapshot.action_type === 'refund_request'
   const refundNotice = snapshot.refund_review_mode === 'sandbox'
-    ? '确认后进入沙箱人工审核，审核只更新申请记录，钱包余额不变。'
+    ? '提交后进入沙箱人工审核，审核只更新申请记录，钱包余额不变。'
     : '确认后进入人工审核，退款结果以审核通知为准。'
   const label = ACTION_LABELS[snapshot.action_type] ?? '业务操作'
+  const confirmButtonLabel = isRefund && snapshot.refund_review_mode === 'sandbox'
+    ? '提交审核申请'
+    : isRefund ? '确认退款' : '确认取消订单'
   // 后端权威判定：need_info（缺槽位）提案 confirmable=false；字段缺省视为可确认。
   const confirmable = snapshot.confirmable
 
   const submit = async (decision: 'confirm' | 'cancel') => {
+    if (submissionInFlight.current) return
+    submissionInFlight.current = true
     setSubmitting(true)
     setError(null)
     try {
@@ -104,9 +126,23 @@ export default function ConfirmCard({
       }
       onReceipt(`${zh[outcome.status] ?? outcome.status}：${outcome.answer ?? ''}`)
       setSnapshot(null)
-    } catch {
-      setError('确认请求失败，请稍后重试')
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        try {
+          const latestSnapshot = await fetchPendingSnapshot(conversationId)
+          setSnapshot(latestSnapshot)
+          setError(latestSnapshot
+            ? '确认信息已更新，请核对最新内容后再操作。'
+            : '确认信息已更新或已处理，请刷新会话核对最新状态。')
+        } catch {
+          setSnapshot(null)
+          setError('确认信息已更新，但最新状态暂时无法读取，请刷新会话后再操作。')
+        }
+      } else {
+        setError('确认请求失败，请稍后重试')
+      }
     } finally {
+      submissionInFlight.current = false
       setSubmitting(false)
     }
   }
@@ -203,7 +239,7 @@ export default function ConfirmCard({
             disabled={submitting || (secondsLeft != null && secondsLeft <= 0)}
             onClick={() => void submit('confirm')}
           >
-            {isRefund ? '确认退款' : '确认取消订单'}
+            {confirmButtonLabel}
           </button>
           <button
             type="button"

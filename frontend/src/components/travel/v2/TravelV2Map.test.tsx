@@ -106,6 +106,30 @@ describe('TravelV2Map 点位可信度与空态', () => {
     act(() => root.unmount())
   })
 
+  it('行程已有地点但都缺少有效坐标时说明无法定位，不误报行程为空', () => {
+    const container = document.createElement('div')
+    const root = createRoot(container)
+    act(() => root.render(createElement(TravelV2Map, {
+      days: [makeDay([{
+        item_id: 'place-without-coordinates',
+        kind: 'place',
+        title: '西湖',
+        place: { place_id: 'west-lake', name: '西湖', lat: null, lng: null },
+      }])],
+      activeDayIndex: 0,
+      selectedItemId: 'place-without-coordinates',
+      selectedLocation: null,
+      onSelectItem: () => undefined,
+    })))
+
+    const emptyState = container.querySelector('[role="status"]')
+    expect(emptyState?.textContent).toContain('已有安排的地点缺少有效坐标')
+    expect(emptyState?.textContent).not.toContain('这一天还没有行程地点')
+    expect(container.querySelector('.leaflet-container')).toBeNull()
+
+    act(() => root.unmount())
+  })
+
   it('全天数取点带天标签，候选点挂当前选中天（按天分色连线的数据源）', () => {
     const dayOne = makeDay([
       { item_id: 'd1a', title: '第一天甲', place: { lat: 30.2, lng: 120.1 } },

@@ -1,0 +1,70 @@
+name: agent-mcp-egress-probe
+
+services:
+  preflight-probe:
+    image: python:3.10-slim
+    command: ["python", "/acceptance/preflight.py", "--container-gate", "probe"]
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./preflight.py:/acceptance/preflight.py:ro
+      - ./readiness.json:/acceptance/readiness.json:ro
+      - ./idp-allowlist.txt:/acceptance/idp-allowlist.txt:ro
+    environment:
+      MCP_ACCEPTANCE_SOURCE_SHA256: ${MCP_ACCEPTANCE_SOURCE_SHA256:?需要候选源码指纹}
+      MCP_ACCEPTANCE_IDP_ISSUER_URL: ${MCP_ACCEPTANCE_IDP_ISSUER_URL:?需要获批 IdP issuer 地址}
+      MCP_ACCEPTANCE_IDP_INTROSPECTION_URL: ${MCP_ACCEPTANCE_IDP_INTROSPECTION_URL:?需要获批 IdP introspection 地址}
+    restart: "no"
+
+  egress-proxy:
+    image: ubuntu/squid:6.6-24.04_beta
+    command: ["squid", "-N", "-f", "/etc/squid/squid.conf"]
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+      - ./idp-allowlist.txt:/etc/squid/idp-allowlist.txt:ro
+    networks:
+      - probe_private
+      - probe_egress
+    depends_on:
+      preflight-probe:
+        condition: service_completed_successfully
+    restart: "no"
+
+  egress-probe:
+    image: python:3.10-slim
+    command: ["python", "/acceptance/egress_probe.py"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./egress_probe.py:/acceptance/egress_probe.py:ro
+      - ./idp-allowlist.txt:/acceptance/idp-allowlist.txt:ro
+      - ./readiness.json:/acceptance/readiness.json:ro
+      - ./egress-probe-result.json:/evidence/egress-probe-result.json:rw
+    environment:
+      MCP_ACCEPTANCE_SOURCE_SHA256: ${MCP_ACCEPTANCE_SOURCE_SHA256:?需要候选源码指纹}
+      MCP_ACCEPTANCE_IDP_ISSUER_URL: ${MCP_ACCEPTANCE_IDP_ISSUER_URL:?需要获批 IdP issuer 地址}
+      MCP_ACCEPTANCE_IDP_INTROSPECTION_URL: ${MCP_ACCEPTANCE_IDP_INTROSPECTION_URL:?需要获批 IdP introspection 地址}
+      MCP_ACCEPTANCE_EGRESS_PROXY_HOST: egress-proxy
+      MCP_ACCEPTANCE_EGRESS_PROXY_PORT: "3128"
+    networks: [probe_private]
+    depends_on:
+      preflight-probe:
+        condition: service_completed_successfully
+      egress-proxy:
+        condition: service_started
+    restart: "no"
+
+networks:
+  probe_private:
+    internal: true
+  probe_egress:
+    driver: bridge

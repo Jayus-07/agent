@@ -53,7 +53,9 @@ vi.mock('next/navigation', () => ({
 }))
 
 import ToolsPage from './page'
+import { testInvokeFailureGuidance } from './DebugInvokeForm'
 import type { McpTool } from '@/api/mcp'
+import { ApiError } from '@/api/client'
 
 beforeAll(() => {
   ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
@@ -89,7 +91,12 @@ const mcpTool: McpTool = {
     content_hash: 'aabbccdd11223344',
     input_schema: {
       type: 'object',
-      properties: { question_id: { type: 'string', description: '问题 ID' } },
+      properties: {
+        question_id: {
+          type: 'string', description: '问题 ID', enum: ['Q-100', 'Q-200'],
+        },
+      },
+      required: ['question_id'],
     },
     output_schema: null,
     description: '获取回答',
@@ -172,7 +179,8 @@ beforeEach(() => {
   disableMcpTool.mockResolvedValue({ tool_id: 7, status: 'disabled' })
   testInvokeMcpTool.mockResolvedValue({
     tool_id: 7, capability: 'zhihu.get_answers', product_key: 'internal',
-    tool_status: 'success', error_code: '', error_message: '', elapsed_ms: 42, result: { ok: true },
+    tool_status: 'success', error_code: '', error_message: '', elapsed_ms: 42,
+    trace_id: 's1c2c3d4e5f6', result: { ok: true },
   })
   runFailureAnalysis.mockResolvedValue({
     analysis_id: 'tfa_abc123def456',
@@ -260,6 +268,12 @@ function visibleToolNames(container: HTMLElement): string[] {
 }
 
 describe('Tool 治理页面（V2 三 subTab）', () => {
+  it('未知测试调用错误给出不依赖 Trace 的检查建议', () => {
+    const guidance = testInvokeFailureGuidance('UNKNOWN_FAILURE')
+    expect(guidance).toContain('输入参数是否符合 Schema')
+    expect(guidance).not.toContain('Trace')
+  })
+
   it('registry 统一目录：静态行展开只读详情，动态行展示来源/业务域/状态徽章', async () => {
     const container = await mountPage()
 
@@ -388,7 +402,247 @@ describe('Tool 治理页面（V2 三 subTab）', () => {
       await Promise.resolve()
     })
     expect(testInvokeMcpTool).toHaveBeenCalled()
-    expect(container.textContent).toContain('success')
+    expect(container.textContent).toContain('成功')
+    expect(container.querySelector('a[href="/observability/traces/s1c2c3d4e5f6"]')?.textContent)
+      .toContain('查看 Trace')
+  })
+
+  it('待审核工具不能新增产品授权，但已有授权仍可撤销', async () => {
+    getMcpToolDetail.mockResolvedValue({ ...mcpTool, status: 'pending', grants: [] })
+    const container = await mountPage()
+    const mcpRow = Array.from(container.querySelectorAll('tbody tr'))
+      .find((tr) => tr.textContent?.includes('zhihu.get_answers'))
+    const detailButton = Array.from(mcpRow!.querySelectorAll('button'))
+      .find((item) => item.textContent?.trim() === '详情')
+    await act(async () => {
+      detailButton!.click()
+      await Promise.resolve()
+    })
+    const policyTab = Array.from(container.querySelectorAll('button[role="tab"]'))
+      .find((item): item is HTMLButtonElement => item.textContent === '执行策略')
+    await act(async () => {
+      policyTab!.click()
+      await Promise.resolve()
+    })
+
+    const pendingGrant = Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
+      .find((item) => item.textContent?.trim() === '主助手')
+    expect(pendingGrant?.disabled).toBe(true)
+    expect(container.textContent).toContain('工具审核并生效后才能新增授权')
+    await act(async () => { pendingGrant!.click() })
+    expect(grantMcpTool).not.toHaveBeenCalled()
+
+    getMcpToolDetail.mockResolvedValue({
+      ...mcpTool,
+      status: 'pending',
+      grants: [{ product_key: 'agent', granted_by: 'admin', granted_at: '2026-10-01T00:00:00Z' }],
+    })
+    const grantedContainer = await mountPage()
+    const grantedRow = Array.from(grantedContainer.querySelectorAll('tbody tr'))
+      .find((tr) => tr.textContent?.includes('zhihu.get_answers'))
+    const grantedDetailButton = Array.from(grantedRow!.querySelectorAll('button'))
+      .find((item) => item.textContent?.trim() === '详情')
+    await act(async () => {
+      grantedDetailButton!.click()
+      await Promise.resolve()
+    })
+    const grantedPolicyTab = Array.from(grantedContainer.querySelectorAll('button[role="tab"]'))
+      .find((item): item is HTMLButtonElement => item.textContent === '执行策略')
+    await act(async () => {
+      grantedPolicyTab!.click()
+      await Promise.resolve()
+    })
+    const activeGrant = Array.from(grantedContainer.querySelectorAll<HTMLButtonElement>('button'))
+      .find((item) => item.textContent?.includes('主助手（已授权）'))
+    expect(activeGrant?.disabled).toBe(false)
+    await act(async () => {
+      activeGrant!.click()
+      await Promise.resolve()
+    })
+    expect(grantMcpTool).toHaveBeenCalledWith(7, 'agent', true)
+  })
+
+  it('批准后的动态工具详情与调试表保留必填和枚举约束', async () => {
+    getMcpToolDetail
+      .mockResolvedValueOnce({ ...mcpTool, status: 'pending' })
+      .mockResolvedValueOnce({ ...mcpTool, status: 'approved' })
+    const container = await mountPage()
+    const mcpRow = Array.from(container.querySelectorAll('tbody tr'))
+      .find((tr) => tr.textContent?.includes('zhihu.get_answers'))
+    const detailButton = Array.from(mcpRow!.querySelectorAll('button'))
+      .find((item) => item.textContent?.trim() === '详情')
+    await act(async () => { detailButton!.click(); await Promise.resolve() })
+
+    const policyTab = Array.from(container.querySelectorAll('button[role="tab"]'))
+      .find((item): item is HTMLButtonElement => item.textContent === '执行策略')
+    await act(async () => { policyTab!.click(); await Promise.resolve() })
+    const approveButton = Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
+      .find((item) => item.textContent?.includes('审核通过并生效'))
+    await act(async () => { approveButton!.click(); await Promise.resolve() })
+
+    expect(reviewMcpTool).toHaveBeenCalledWith(7, expect.objectContaining({ action: 'approve' }))
+    expect(Array.from(container.querySelectorAll('button'))
+      .some((item) => item.textContent?.includes('停用工具'))).toBe(true)
+    const schemaTab = Array.from(container.querySelectorAll('button[role="tab"]'))
+      .find((item): item is HTMLButtonElement => item.textContent === 'Schema')
+    await act(async () => { schemaTab!.click(); await Promise.resolve() })
+    expect(container.textContent).toContain('问题 ID')
+    expect(container.textContent).toContain('必填')
+    expect(container.textContent).toContain('Q-100、Q-200')
+
+    const debugTab = Array.from(container.querySelectorAll('button[role="tab"]'))
+      .find((item): item is HTMLButtonElement => item.textContent === '调试')
+    await act(async () => { debugTab!.click(); await Promise.resolve() })
+    expect(container.textContent).toContain('允许值')
+    expect(container.textContent).toContain('Q-100、Q-200')
+  })
+
+  it('测试调用失败时给出可执行建议、Trace 入口并折叠原始返回', async () => {
+    testInvokeMcpTool.mockResolvedValue({
+      tool_id: 7,
+      capability: 'zhihu.get_answers',
+      product_key: 'agent',
+      tool_status: 'failed',
+      error_code: 'UPSTREAM_TIMEOUT',
+      error_message: '合成上游 10 秒内未返回结果。',
+      elapsed_ms: 10003,
+      trace_id: 'a1b2c3d4e5f6',
+      result: { retryable: true, reason: 'upstream_timeout' },
+    })
+    const container = await mountPage()
+    const mcpRow = Array.from(container.querySelectorAll('tbody tr'))
+      .find((tr) => tr.textContent?.includes('zhihu.get_answers'))
+    const detailButton = Array.from(mcpRow!.querySelectorAll('button'))
+      .find((item) => item.textContent?.trim() === '详情')
+    await act(async () => {
+      detailButton!.click()
+      await Promise.resolve()
+    })
+    const debugTab = Array.from(container.querySelectorAll('button[role="tab"]'))
+      .find((item): item is HTMLButtonElement => item.textContent === '调试')
+    await act(async () => {
+      debugTab!.click()
+      await Promise.resolve()
+    })
+    const invokeButton = Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
+      .find((item) => item.textContent?.includes('执行测试调用'))
+    await act(async () => {
+      invokeButton!.click()
+      await Promise.resolve()
+    })
+
+    expect(container.textContent).toContain('上游服务没有在时限内返回')
+    expect(container.querySelector('a[href="/observability/traces/a1b2c3d4e5f6"]')?.textContent)
+      .toContain('查看 Trace')
+    expect(container.querySelector('details[open]')).toBeNull()
+    expect(container.textContent).toContain('查看原始返回')
+  })
+
+  it('测试调用发生服务端异常时仍保留 Trace 入口', async () => {
+    testInvokeMcpTool.mockRejectedValueOnce(new ApiError(
+      '工具测试异常中止，已生成 Trace；请查看 Trace 详情。',
+      500,
+      {
+        detail: {
+          code: 'admin_test_exception',
+          message: '工具测试异常中止，已生成 Trace；请查看 Trace 详情。',
+          trace_id: 'a1b2c3d4e5f6',
+        },
+      },
+      'admin_test_exception',
+    ))
+    const container = await mountPage()
+    const mcpRow = Array.from(container.querySelectorAll('tbody tr'))
+      .find((tr) => tr.textContent?.includes('zhihu.get_answers'))
+    const detailButton = Array.from(mcpRow!.querySelectorAll('button'))
+      .find((item) => item.textContent?.trim() === '详情')
+    await act(async () => { detailButton!.click(); await Promise.resolve() })
+    const debugTab = Array.from(container.querySelectorAll('button[role="tab"]'))
+      .find((item): item is HTMLButtonElement => item.textContent === '调试')
+    await act(async () => { debugTab!.click(); await Promise.resolve() })
+    const invokeButton = Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
+      .find((item) => item.textContent?.includes('执行测试调用'))
+    await act(async () => { invokeButton!.click(); await Promise.resolve() })
+
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('已生成 Trace')
+    expect(container.querySelector('a[href="/observability/traces/a1b2c3d4e5f6"]')?.textContent)
+      .toContain('查看 Trace')
+  })
+
+  it('把降级封套显示为部分成功、降级原因和 Trace 入口', async () => {
+    testInvokeMcpTool.mockResolvedValueOnce({
+      tool_id: 7,
+      capability: 'zhihu.get_answers',
+      product_key: 'agent',
+      tool_status: 'degraded',
+      error_code: '',
+      error_message: '部分结果来自备用来源。',
+      elapsed_ms: 84,
+      trace_id: 'd1d2d3d4d5d6',
+      result: { status: 'degraded', data: { answer: '合成结果' } },
+    })
+    const container = await mountPage()
+    const mcpRow = Array.from(container.querySelectorAll('tbody tr'))
+      .find((tr) => tr.textContent?.includes('zhihu.get_answers'))
+    const detailButton = Array.from(mcpRow!.querySelectorAll('button'))
+      .find((item) => item.textContent?.trim() === '详情')
+    await act(async () => { detailButton!.click(); await Promise.resolve() })
+    const debugTab = Array.from(container.querySelectorAll('button[role="tab"]'))
+      .find((item): item is HTMLButtonElement => item.textContent === '调试')
+    await act(async () => { debugTab!.click(); await Promise.resolve() })
+    const invokeButton = Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
+      .find((item) => item.textContent?.includes('执行测试调用'))
+    await act(async () => { invokeButton!.click(); await Promise.resolve() })
+
+    expect(container.textContent).toContain('部分成功')
+    expect(container.textContent).toContain('部分结果来自备用来源。')
+    expect(container.querySelector('a[href="/observability/traces/d1d2d3d4d5d6"]')?.textContent)
+      .toContain('查看 Trace')
+  })
+
+  it('快速双击测试调用只提交一次', async () => {
+    let resolveInvoke!: (value: Awaited<ReturnType<typeof testInvokeMcpTool>>) => void
+    testInvokeMcpTool.mockImplementation(() => new Promise((resolve) => {
+      resolveInvoke = resolve
+    }))
+    const container = await mountPage()
+    const mcpRow = Array.from(container.querySelectorAll('tbody tr'))
+      .find((tr) => tr.textContent?.includes('zhihu.get_answers'))
+    const detailButton = Array.from(mcpRow!.querySelectorAll('button'))
+      .find((item) => item.textContent?.trim() === '详情')
+    await act(async () => {
+      detailButton!.click()
+      await Promise.resolve()
+    })
+    const debugTab = Array.from(container.querySelectorAll('button[role="tab"]'))
+      .find((item): item is HTMLButtonElement => item.textContent === '调试')
+    await act(async () => {
+      debugTab!.click()
+      await Promise.resolve()
+    })
+    const invokeButton = Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
+      .find((item) => item.textContent?.includes('执行测试调用'))
+    await act(async () => {
+      invokeButton!.click()
+      invokeButton!.click()
+      await Promise.resolve()
+    })
+
+    expect(testInvokeMcpTool).toHaveBeenCalledTimes(1)
+    expect(invokeButton?.disabled).toBe(true)
+    await act(async () => {
+      resolveInvoke({
+        tool_id: 7,
+        capability: 'zhihu.get_answers',
+        product_key: 'internal',
+        tool_status: 'success',
+        error_code: '',
+        error_message: '',
+        elapsed_ms: 12,
+        result: { ok: true },
+      })
+      await Promise.resolve()
+    })
   })
 
   it('AI 语义：草稿表单可编辑，保存草稿与审核并入调用对应 API', async () => {
