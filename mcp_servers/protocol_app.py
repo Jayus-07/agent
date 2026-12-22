@@ -48,7 +48,7 @@ from mcp_servers.trace_context import (
 )
 
 _MCP_PATH = "/mcp"
-_MCP_AUDIT_CONTEXT: ContextVar[dict[str, str]] = ContextVar(
+_MCP_AUDIT_CONTEXT: ContextVar[dict[str, Any]] = ContextVar(
     "mcp_protocol_audit_context", default={},
 )
 _MCP_REQUEST_CONTROLS: ContextVar[dict[str, str]] = ContextVar(
@@ -217,6 +217,65 @@ def _emit_tool_audit(
     )
 
 
+def _safe_tool_name(value: Any) -> str:
+    """Trace 与审计只保留单行、有限长度的工具名。"""
+    return str(value or "-").replace("\n", " ").replace("\r", " ")[:100]
+
+
+def _finish_mcp_tool_trace(
+    audit_context: dict[str, Any],
+    *,
+    status: str,
+    error_code: str = "",
+    identity=None,
+    started: float,
+) -> None:
+    """收口 MCP 工具 Span；仅记工具名、状态和稳定错误码，不存入参/结果。"""
+    record = audit_context.get("trace_record")
+    span = audit_context.get("trace_span")
+    if record is None or span is None or span.end_time:
+        return
+
+    try:
+        from backend.observability.tracer import trace_collector
+
+        if identity is not None:
+            record.tags.update({
+                "user_id": str(identity.user_id),
+                "tenant_id": str(identity.tenant_id),
+            })
+
+        span_status = "success"
+        if status == "rejected":
+            span_status = "rejected"
+            record.metadata["rejection"] = {
+                "rejected": True,
+                "layer": "mcp_protocol",
+                "reason": error_code or "tool_rejected",
+            }
+        elif status == "failed":
+            span_status = "error"
+            record.metadata["business_outcome"] = "failed"
+            record.error = {
+                "type": "mcp_tool_error",
+                "error_code": error_code or "internal_error",
+            }
+
+        safe_output = {"status": status}
+        if error_code:
+            safe_output["error_code"] = error_code
+
+        trace_collector.end_span(
+            span,
+            output=safe_output,
+            metrics={"latency_ms": round((time.perf_counter() - started) * 1000, 2)},
+            status=span_status,
+        )
+    except Exception as exc:
+        # 观测失败不能改变工具结果；日志只记异常类型，不记异常原文。
+        logger.warning("[MCP-Trace] 工具 Span 收口失败: %s", type(exc).__name__)
+
+
 def _make_tool_fn(
     server,
     tool_name: str,
@@ -265,6 +324,13 @@ def _make_tool_fn(
             if audit_state["logged"]:
                 return
             audit_state["logged"] = True
+            _finish_mcp_tool_trace(
+                _MCP_AUDIT_CONTEXT.get(),
+                status=status,
+                error_code=error_code,
+                identity=audit_identity,
+                started=started,
+            )
             _emit_tool_audit(
                 tool_name=tool_name,
                 schema_fingerprint=schema_fingerprint,
@@ -519,6 +585,9 @@ def build_protocol_app(mgr=None, *, oauth_verifier=None) -> FastAPI:
         auth_mode=auth_mode,
     )
     mcp_asgi = mcp.streamable_http_app()
+    registered_tool_names = {
+        tool.name for tool in mcp._tool_manager.list_tools()
+    }
 
     @asynccontextmanager
     async def _lifespan(app: FastAPI):
@@ -612,32 +681,7 @@ def build_protocol_app(mgr=None, *, oauth_verifier=None) -> FastAPI:
     @app.middleware("http")
     async def mcp_audit_middleware(request: Request, call_next):
         start = time.perf_counter()
-        trace_id = secrets.token_hex(16)
         request_headers = request.headers
-
-        def _fingerprint_header(value: str) -> str:
-            if not value or len(value) > 256:
-                return ""
-            return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
-
-        audit_token = _MCP_AUDIT_CONTEXT.set({
-            "trace_id": trace_id,
-            "approval_fp": _fingerprint_header(
-                request_headers.get("X-Tool-Confirmation-ID", "")
-            ),
-            "idempotency_fp": _fingerprint_header(
-                request_headers.get("Idempotency-Key", "")
-            ),
-        })
-        controls_token = _MCP_REQUEST_CONTROLS.set({
-            "confirmation_id": request_headers.get(
-                "X-Tool-Confirmation-ID", "",
-            ).strip(),
-            "idempotency_key": request_headers.get(
-                "Idempotency-Key", "",
-            ).strip(),
-        })
-        trace_token = set_mcp_request_trace_id(trace_id)
         rpc_method, tool = "", ""
         if request.method == "POST" and request.url.path.startswith(_MCP_PATH):
             try:
@@ -648,6 +692,89 @@ def build_protocol_app(mgr=None, *, oauth_verifier=None) -> FastAPI:
                     tool = (payload.get("params") or {}).get("name", "")
             except Exception:
                 pass  # 非 JSON-RPC 体（如探测请求）不阻断，只少记字段
+
+        # TraceCollector 的既有 ID 契约为 12 位十六进制。
+        trace_id = (
+            secrets.token_hex(6)
+            if rpc_method == "tools/call" and tool
+            else secrets.token_hex(16)
+        )
+        audit_context: dict[str, Any] = {
+            "trace_id": trace_id,
+            "approval_fp": "",
+            "idempotency_fp": "",
+        }
+
+        def _fingerprint_header(value: str) -> str:
+            if not value or len(value) > 256:
+                return ""
+            return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+        audit_context["approval_fp"] = _fingerprint_header(
+            request_headers.get("X-Tool-Confirmation-ID", "")
+        )
+        audit_context["idempotency_fp"] = _fingerprint_header(
+            request_headers.get("Idempotency-Key", "")
+        )
+
+        trace_collector_instance = None
+        trace_record = None
+        trace_span = None
+        safe_tool = _safe_tool_name(tool)
+        trace_tool = (
+            _safe_tool_name(tool)
+            if tool in registered_tool_names
+            else "unregistered"
+        )
+        if rpc_method == "tools/call" and tool:
+            try:
+                from backend.observability.tracer import (
+                    SpanKind,
+                    WorkflowKind,
+                    trace_collector,
+                )
+
+                trace_collector_instance = trace_collector
+                parent = trace_collector.current()
+                trace_record = trace_collector.start(
+                    question="MCP tools/call",
+                    session_id="mcp-protocol",
+                    workflow_name="mcp_protocol",
+                    workflow_kind=WorkflowKind.OTHER.value,
+                    parent_trace_id=parent.id if parent else None,
+                    trace_id=trace_id,
+                )
+                trace_record.metadata["entrypoint"] = "mcp_protocol"
+                trace_record.metadata["tool_name"] = trace_tool
+                trace_span = trace_collector.start_span(
+                    span_id="mcp_tool_call",
+                    parent_id=None,
+                    name=f"MCP 工具调用：{trace_tool}",
+                    type="tool_call",
+                    kind=SpanKind.TOOL.value,
+                    input={"tool_name": trace_tool},
+                )
+                audit_context.update(
+                    trace_record=trace_record,
+                    trace_span=trace_span,
+                )
+            except Exception as exc:
+                # Trace 不可用不能影响 MCP 请求；只记录类型，不记录异常原文。
+                logger.warning(
+                    "[MCP-Trace] 请求 Trace 启动失败: %s", type(exc).__name__,
+                )
+
+        audit_token = _MCP_AUDIT_CONTEXT.set(audit_context)
+        controls_token = _MCP_REQUEST_CONTROLS.set({
+            "confirmation_id": request_headers.get(
+                "X-Tool-Confirmation-ID", "",
+            ).strip(),
+            "idempotency_key": request_headers.get(
+                "Idempotency-Key", "",
+            ).strip(),
+        })
+        trace_token = set_mcp_request_trace_id(trace_id)
+        response = None
         try:
             response = await call_next(request)
             response.headers["X-Trace-ID"] = trace_id
@@ -663,7 +790,6 @@ def build_protocol_app(mgr=None, *, oauth_verifier=None) -> FastAPI:
                         caller = hashlib.sha256(
                             request.headers.get("X-API-Key", "").encode()
                         ).hexdigest()[:8]
-                safe_tool = str(tool or "-").replace("\n", " ").replace("\r", " ")[:100]
                 logger.info(
                     f"[MCP-Audit-HTTP] caller={caller} method={rpc_method} "
                     f"tool={safe_tool} status={response.status_code} "
@@ -671,6 +797,45 @@ def build_protocol_app(mgr=None, *, oauth_verifier=None) -> FastAPI:
                 )
             return response
         finally:
+            if trace_record is not None and trace_collector_instance is not None:
+                if trace_span is not None and not trace_span.end_time:
+                    if response is None or response.status_code >= 500:
+                        outcome = "failed"
+                        error_code = (
+                            "authorization_service_unavailable"
+                            if response is not None
+                            and response.status_code == 503
+                            else "internal_error"
+                        )
+                    else:
+                        outcome = "rejected"
+                        error_code = (
+                            "unauthenticated"
+                            if response.status_code == 401
+                            else "permission_denied"
+                            if response.status_code == 403
+                            else "tool_not_executed"
+                        )
+                    _finish_mcp_tool_trace(
+                        audit_context,
+                        status=outcome,
+                        error_code=error_code,
+                        started=start,
+                    )
+                try:
+                    trace_collector_instance.finish(
+                        trace_record,
+                        "",
+                        int((time.perf_counter() - start) * 1000),
+                        "",
+                        "",
+                    )
+                except Exception as exc:
+                    # 持久化不可用不能改变协议响应；不把异常原文写入日志。
+                    logger.warning(
+                        "[MCP-Trace] 请求 Trace 持久化失败: %s",
+                        type(exc).__name__,
+                    )
             reset_mcp_request_trace_id(trace_token)
             _MCP_REQUEST_CONTROLS.reset(controls_token)
             _MCP_AUDIT_CONTEXT.reset(audit_token)

@@ -9,6 +9,27 @@ import pytest
 from backend.scripts import verify_release_gate as gate
 
 
+def _authorization_server_metadata(issuer: str) -> dict:
+    base = f"{issuer}/api/auth/oauth"
+    return {
+        "issuer": issuer,
+        "authorization_endpoint": f"{base}/authorize",
+        "token_endpoint": f"{base}/token",
+        "registration_endpoint": f"{base}/register",
+        "introspection_endpoint": f"{base}/introspect",
+        "revocation_endpoint": f"{base}/revoke",
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "resource_parameter_supported": True,
+    }
+
+
+def _authorization_metadata_request(method, url, issuer):
+    if method == "GET" and url.endswith("/.well-known/oauth-authorization-server"):
+        return 200, json.dumps(_authorization_server_metadata(issuer))
+    return None
+
+
 def test_chat_captures_safe_error_code_and_requires_done(monkeypatch):
     body = (
         'event: error\ndata: {"code":"UPSTREAM_AUTH_FAILED",'
@@ -396,9 +417,19 @@ def test_g8_travel_direct_fails_on_non_200(monkeypatch):
     assert "http=503" in gate.DETAIL["g8"]
 
 
-def test_mcp_gate_checks_active_domains_and_unauthenticated_challenge(monkeypatch):
+@pytest.mark.parametrize(
+    ("active_services", "allow_transition"),
+    (
+        ("mcp-knowledge\nmcp-data\nmcp-results\n", False),
+        ("mcp-knowledge\nmcp-data\nmcp-results\nmcp-service\n", True),
+    ),
+    ids=("strict-domains", "legacy-service-during-transition"),
+)
+def test_mcp_gate_checks_active_domains_and_unauthenticated_challenge(
+    monkeypatch, active_services, allow_transition,
+):
     monkeypatch.setenv("COMPOSE_PROFILES", "mcp-domains")
-    monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", "https://idp.example.test/")
+    monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", "https://platform.example.test/")
     monkeypatch.setenv(
         "MCP_OAUTH_RESOURCE_URL_KNOWLEDGE",
         "https://mcp.example.test/mcp/domains/knowledge",
@@ -416,13 +447,18 @@ def test_mcp_gate_checks_active_domains_and_unauthenticated_challenge(monkeypatc
         "run",
         lambda *_args, **_kwargs: SimpleNamespace(
             returncode=0,
-            stdout="mcp-knowledge\nmcp-data\nmcp-results\n",
+            stdout=active_services,
         ),
     )
     requests = []
 
     def fake_request(method, url, **kwargs):
         requests.append((method, url, kwargs))
+        as_metadata = _authorization_metadata_request(
+            method, url, "https://platform.example.test",
+        )
+        if as_metadata:
+            return as_metadata
         path = url.removeprefix(gate.GATEWAY)
         if method == "GET":
             resource_path = path.removeprefix(
@@ -430,7 +466,7 @@ def test_mcp_gate_checks_active_domains_and_unauthenticated_challenge(monkeypatc
             )
             return 200, json.dumps({
                 "resource": f"https://mcp.example.test{resource_path}",
-                "authorization_servers": ["https://idp.example.test"],
+                "authorization_servers": ["https://platform.example.test"],
             })
         metadata_path = f"/.well-known/oauth-protected-resource{path}"
         response = (401, "")
@@ -446,8 +482,10 @@ def test_mcp_gate_checks_active_domains_and_unauthenticated_challenge(monkeypatc
     monkeypatch.setattr(gate, "_request", fake_request)
     gate.DETAIL.clear()
 
-    assert gate.g13_mcp() is True
-    assert len(requests) == 9
+    assert gate.g13_mcp(
+        allow_legacy_mcp_during_transition=allow_transition,
+    ) is True
+    assert len(requests) == 10
     assert all(item[2]["include_platform_api_key"] is False for item in requests)
     invalid_bearer_headers = [
         item[2]["headers"]["Authorization"]
@@ -466,9 +504,36 @@ def test_mcp_gate_checks_active_domains_and_unauthenticated_challenge(monkeypatc
         )
 
 
+def test_mcp_gate_rejects_incomplete_local_authorization_server_metadata(monkeypatch):
+    issuer = "https://platform.example.test"
+    monkeypatch.setenv("COMPOSE_PROFILES", "")
+    monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", issuer)
+    monkeypatch.setattr(
+        gate.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0, stdout="mcp-service\n",
+        ),
+    )
+    requests = []
+
+    def fake_request(method, url, **kwargs):
+        requests.append((method, url))
+        metadata = _authorization_server_metadata(issuer)
+        metadata["code_challenge_methods_supported"] = ["plain"]
+        return 200, json.dumps(metadata)
+
+    monkeypatch.setattr(gate, "_request", fake_request)
+    gate.DETAIL.clear()
+
+    assert gate.g13_mcp() is False
+    assert gate.DETAIL["g13"] == "authorization_server_metadata=200:invalid_contract"
+    assert len(requests) == 1
+
+
 def test_mcp_gate_fails_if_a_running_route_does_not_enforce_oauth(monkeypatch):
     monkeypatch.setenv("COMPOSE_PROFILES", "mcp-domains")
-    monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", "https://idp.example.test")
+    monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", "https://platform.example.test")
     monkeypatch.setenv(
         "MCP_OAUTH_RESOURCE_URL_KNOWLEDGE",
         "https://mcp.example.test/mcp/domains/knowledge",
@@ -491,10 +556,15 @@ def test_mcp_gate_fails_if_a_running_route_does_not_enforce_oauth(monkeypatch):
     )
 
     def fake_request(method, url, **kwargs):
+        as_metadata = _authorization_metadata_request(
+            method, url, "https://platform.example.test",
+        )
+        if as_metadata:
+            return as_metadata
         if method == "GET":
             return 200, json.dumps({
                 "resource": "https://mcp.example.test/mcp/domains/knowledge",
-                "authorization_servers": ["https://idp.example.test"],
+                "authorization_servers": ["https://platform.example.test"],
             })
         response = (200, "tools were exposed")
         return (*response, {}) if kwargs.get("return_headers") else response
@@ -546,7 +616,7 @@ def test_mcp_gate_rejects_production_topology_mismatch(
     ids=("unexpected-host", "ambiguous-duplicate"),
 )
 def test_mcp_gate_rejects_unexpected_challenge_metadata(monkeypatch, challenge_hosts):
-    monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", "https://idp.example.test")
+    monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", "https://platform.example.test")
     monkeypatch.setenv("MCP_OAUTH_RESOURCE_URL", "https://mcp.example.test/mcp")
     monkeypatch.setattr(
         gate.subprocess,
@@ -558,6 +628,11 @@ def test_mcp_gate_rejects_unexpected_challenge_metadata(monkeypatch, challenge_h
     )
 
     def fake_request(method, url, **kwargs):
+        as_metadata = _authorization_metadata_request(
+            method, url, "https://platform.example.test",
+        )
+        if as_metadata:
+            return as_metadata
         path = url.removeprefix(gate.GATEWAY)
         if method == "GET":
             resource_path = path.removeprefix(
@@ -565,7 +640,7 @@ def test_mcp_gate_rejects_unexpected_challenge_metadata(monkeypatch, challenge_h
             )
             return 200, json.dumps({
                 "resource": f"https://mcp.example.test{resource_path}",
-                "authorization_servers": ["https://idp.example.test"],
+                "authorization_servers": ["https://platform.example.test"],
             })
         metadata_path = f"/.well-known/oauth-protected-resource{path}"
         metadata_references = ", ".join(
@@ -587,7 +662,7 @@ def test_mcp_gate_rejects_unexpected_challenge_metadata(monkeypatch, challenge_h
 
 
 def test_mcp_gate_fails_when_oauth_introspection_is_unavailable(monkeypatch):
-    monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", "https://idp.example.test")
+    monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", "https://platform.example.test")
     monkeypatch.setenv("MCP_OAUTH_RESOURCE_URL", "https://mcp.example.test/mcp")
     monkeypatch.setattr(
         gate.subprocess,
@@ -599,6 +674,11 @@ def test_mcp_gate_fails_when_oauth_introspection_is_unavailable(monkeypatch):
     )
 
     def fake_request(method, url, **kwargs):
+        as_metadata = _authorization_metadata_request(
+            method, url, "https://platform.example.test",
+        )
+        if as_metadata:
+            return as_metadata
         path = url.removeprefix(gate.GATEWAY)
         if method == "GET":
             resource_path = path.removeprefix(
@@ -606,7 +686,7 @@ def test_mcp_gate_fails_when_oauth_introspection_is_unavailable(monkeypatch):
             )
             return 200, json.dumps({
                 "resource": f"https://mcp.example.test{resource_path}",
-                "authorization_servers": ["https://idp.example.test"],
+                "authorization_servers": ["https://platform.example.test"],
             })
         if "Authorization" in kwargs.get("headers", {}):
             return 503, "authorization service unavailable"
@@ -638,7 +718,7 @@ def test_mcp_gate_fails_when_no_mcp_service_is_running(monkeypatch):
 
 
 def test_mcp_gate_rejects_resource_or_issuer_drift(monkeypatch):
-    monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", "https://idp.expected.test")
+    monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", "https://platform.expected.test")
     monkeypatch.setenv("MCP_OAUTH_RESOURCE_URL", "https://mcp.example.test/mcp")
     monkeypatch.setattr(
         gate.subprocess,
@@ -648,17 +728,18 @@ def test_mcp_gate_rejects_resource_or_issuer_drift(monkeypatch):
             stdout="mcp-service\n",
         ),
     )
-    monkeypatch.setattr(
-        gate,
-        "_request",
-        lambda *_args, **_kwargs: (
-            200,
-            json.dumps({
-                "resource": "https://other.example.test/mcp",
-                "authorization_servers": ["https://other-idp.example.test"],
-            }),
-        ),
-    )
+    def fake_request(method, url, **kwargs):
+        as_metadata = _authorization_metadata_request(
+            method, url, "https://platform.expected.test",
+        )
+        if as_metadata:
+            return as_metadata
+        return 200, json.dumps({
+            "resource": "https://other.example.test/mcp",
+            "authorization_servers": ["https://other-platform.example.test"],
+        })
+
+    monkeypatch.setattr(gate, "_request", fake_request)
     gate.DETAIL.clear()
 
     assert gate.g13_mcp() is False

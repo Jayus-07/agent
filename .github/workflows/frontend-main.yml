@@ -1,0 +1,38 @@
+name: Main frontend CI
+
+on:
+  pull_request:
+    paths:
+      - "frontend/**"
+      - ".github/workflows/frontend-main.yml"
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/frontend-main.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-main:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: 安装锁定依赖
+        run: npm ci --prefer-offline
+      - name: 登录与 OAuth 回跳回归
+        run: npm test -- src/lib/authCredentials.test.ts
+      - name: TypeScript 检查
+        run: npx tsc --noEmit
+      - name: Next.js 构建
+        run: npm run build
