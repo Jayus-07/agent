@@ -28,7 +28,7 @@ import TravelV2PublicShare from './TravelV2PublicShare'
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 const SHARE_ID = 'a6d9b2a1-19f0-47e2-8b3d-4c57dd97da12'
-const SHARE_TOKEN = 'one-time-share-token'
+const SHARE_TOKEN = 'test-share-token'
 const publicShare = {
   share_id: SHARE_ID,
   owner_id: 'private-owner-marker',
