@@ -4,6 +4,8 @@
 // nav 已按角色隐藏；后端双重闸）。队列筛选 + 详情（原因/金额/政策版本）+
 // 意见必填 + 通过/驳回；终态锁定显示审核记录。
 import { useCallback, useEffect, useState } from 'react'
+import Link from 'next/link'
+import { ApiError } from '@/api/client'
 import {
   listRefundQueue,
   reviewRefund,
@@ -47,8 +49,9 @@ export default function Cs2RefundsPage() {
   const [status, setStatus] = useState('')
   const [items, setItems] = useState<RefundQueueItem[]>([])
   const [mode, setMode] = useState<string | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [forbidden, setForbidden] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [opinion, setOpinion] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -57,12 +60,21 @@ export default function Cs2RefundsPage() {
   const reload = useCallback(async (statusFilter: string) => {
     setLoading(true)
     setError(null)
+    setItems([])
+    setSelectedId(null)
+    setOpinion('')
+    setMode(null)
     try {
       const data = await listRefundQueue(statusFilter || undefined)
       setItems(data.items ?? [])
       setMode(data.mode)
-    } catch {
-      setError('审核队列加载失败，请重试')
+      setForbidden(false)
+    } catch (loadError) {
+      if (loadError instanceof ApiError && loadError.status === 403) {
+        setForbidden(true)
+      } else {
+        setError('审核队列加载失败，请检查连接后重试')
+      }
     } finally {
       setLoading(false)
     }
@@ -101,6 +113,20 @@ export default function Cs2RefundsPage() {
     [opinion, reload, selected, status, submitting],
   )
 
+  if (forbidden) {
+    return (
+      <div className="flex h-full min-h-0 flex-col items-center justify-center gap-2 p-6 text-center">
+        <h1 className="text-sm font-semibold text-slate-900">无权查看退款审核</h1>
+        <p role="alert" className="text-xs text-slate-500">
+          退款审核仅限客服主管或平台管理员。当前账号没有这项权限。
+        </p>
+        <Link href="/cs/workspace" className="mt-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-600">
+          返回工作台
+        </Link>
+      </div>
+    )
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex flex-none items-center gap-2 border-b border-slate-200 bg-white px-4 py-3">
@@ -132,7 +158,14 @@ export default function Cs2RefundsPage() {
       <div className="flex min-h-0 flex-1">
         <div className="min-h-0 w-[46%] overflow-auto border-r border-slate-200 bg-white p-2">
           {loading && <p className="p-3 text-xs text-slate-400">加载中…</p>}
-          {error && <p className="p-3 text-xs text-red-500">{error}</p>}
+          {error && (
+            <div role="alert" className="p-3 text-xs text-red-500">
+              <p>{error}</p>
+              <button type="button" className="mt-2 underline" onClick={() => void reload(status)}>
+                重试
+              </button>
+            </div>
+          )}
           {!loading && !error && items.length === 0 && (
             <p className="p-3 text-xs text-slate-400">暂无退款申请</p>
           )}

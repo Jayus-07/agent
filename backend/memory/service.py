@@ -635,6 +635,41 @@ class MemoryService:
                 logger.error(f"[MemoryService] start_session 失败: {e}")
                 raise
 
+    async def record_failed_attempt(
+        self, session_id: str, *, user_id: str, tenant_id: str, product: str,
+        request_id: str, trace_id: str, error_code: str,
+    ) -> None:
+        if product != "agent":
+            return
+        from backend.memory.failure_history import add_failure
+        from backend.memory.keying import normalize_tenant_id
+        from backend.memory.models.session import ChatSession
+
+        user_id, tenant_id, product = _resolve_memory_identity(user_id, tenant_id, product)
+        if product != "agent" or not user_id:
+            return
+        tenant_id = normalize_tenant_id(tenant_id)
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(select(
+                ChatSession.id, ChatSession.failed_attempt_history,
+            ).where(
+                ChatSession.session_id == session_id,
+                ChatSession.product == product,
+                ChatSession.tenant_id == tenant_id,
+                ChatSession.user_id == user_id,
+            ).with_for_update())
+            row = result.one_or_none()
+            # Never create or revive a deleted/mismatched session on a late error.
+            if row is None:
+                return
+            history = add_failure(row.failed_attempt_history, request_id, trace_id, error_code)
+            if history is None:
+                return
+            await db.execute(update(ChatSession).where(
+                ChatSession.id == row.id,
+            ).values(failed_attempt_history=history))
+            await db.commit()
+
     async def end_turn(self, session_id: str, question: str, answer: str,
                        user_id: str = "default", tenant_id: str = "",
                        idempotency_key: str = "", product: str = "",
@@ -1512,6 +1547,7 @@ class MemoryService:
     async def get_session_messages(
         self, session_id: str, user_id: str | None = None,
         tenant_id: str | None = None, product: str = "",
+        *, include_failed_attempts: bool = False,
     ) -> dict:
         """获取会话消息列表。"""
         _, tenant_id, product = _resolve_memory_identity(
@@ -1530,13 +1566,22 @@ class MemoryService:
                 if denied:
                     return {"session_id": session_id, "messages": [], "error": denied}
                 msgs = await repo.load_messages(session_id, product=product)
+                payload = [_history_message_payload(message) for message in msgs]
+                if include_failed_attempts and product == "agent" and user_id and tenant_id:
+                    from backend.memory.failure_history import history_time_key, public_failures
+                    from backend.memory.models.session import ChatSession
+
+                    result = await db_session.execute(select(ChatSession.failed_attempt_history).where(
+                        ChatSession.session_id == session_id,
+                        ChatSession.product == product,
+                        ChatSession.tenant_id == tenant_id,
+                        ChatSession.user_id == user_id,
+                    ))
+                    failures = public_failures(result.scalar_one_or_none())
+                    if failures:
+                        payload = sorted([*payload, *failures], key=history_time_key)
                 await db_session.commit()
-                return {
-                    "session_id": session_id,
-                    "messages": [
-                        _history_message_payload(message) for message in msgs
-                    ],
-                }
+                return {"session_id": session_id, "messages": payload}
             except Exception as e:
                 await db_session.rollback()
                 logger.error(f"[MemoryService] get_session_messages 失败: {e}")

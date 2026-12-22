@@ -224,6 +224,7 @@ export interface TestInvokeResult {
   error_message: string
   elapsed_ms: number
   result: unknown
+  trace_id?: string
 }
 
 // ── 读接口 ──────────────────────────────────────────────────

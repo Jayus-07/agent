@@ -538,14 +538,15 @@ SECRETS_ENCRYPTION_KEY={valid_key}
 ENVIRONMENT=production
 MCP_PROTOCOL_AUTH_MODE=oauth
 TOOL_APPROVAL_MODE=required
-MCP_OAUTH_ISSUER_URL=https://identity.example.com/issuer
+MCP_OAUTH_ISSUER_URL=https://platform.example.com
 MCP_OAUTH_RESOURCE_URL=https://mcp.example.com/mcp
 MCP_OAUTH_RESOURCE_URL_KNOWLEDGE=https://mcp.example.com/mcp/domains/knowledge
 MCP_OAUTH_RESOURCE_URL_DATA=https://mcp.example.com/mcp/domains/data
 MCP_OAUTH_RESOURCE_URL_RESULTS=https://mcp.example.com/mcp/domains/results
-MCP_OAUTH_INTROSPECTION_URL=https://identity.example.com/introspect
+MCP_OAUTH_INTROSPECTION_URL=https://platform.example.com/api/auth/oauth/introspect
 MCP_OAUTH_CLIENT_ID=mcp-production
-MCP_OAUTH_CLIENT_SECRET=example-ci-client-secret
+MCP_OAUTH_CLIENT_SECRET=example-ci-introspection-service-secret
+MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS=900
 MCP_ALLOWED_HOSTS=
 MCP_EGRESS_ALLOWLIST=mcp.example.com,mcp-backup.example.net
 COMPOSE_PROFILES=mcp-domains
@@ -598,7 +599,7 @@ def test_production_env_preflight_checks_mode_and_encryption_key(tmp_path):
     assert invalid.returncode == 1
     assert "SECRETS_ENCRYPTION_KEY" in invalid.stderr
     assert "change_me" not in invalid.stdout + invalid.stderr
-    assert "example-ci-client-secret" not in invalid.stdout + invalid.stderr
+    assert "example-ci-introspection-service-secret" not in invalid.stdout + invalid.stderr
 
 
 def test_production_env_preflight_rejects_mcp_auth_downgrade_and_bad_routes(tmp_path):
@@ -617,11 +618,11 @@ def test_production_env_preflight_rejects_mcp_auth_downgrade_and_bad_routes(tmp_
         "MCP_OAUTH_RESOURCE_URL_DATA=https://mcp.example.com/other",
     )
     invalid_env = invalid_env.replace(
-        "MCP_OAUTH_ISSUER_URL=https://identity.example.com/issuer",
+        "MCP_OAUTH_ISSUER_URL=https://platform.example.com",
         "MCP_OAUTH_ISSUER_URL=",
     )
     invalid_env = invalid_env.replace(
-        "MCP_OAUTH_CLIENT_SECRET=example-ci-client-secret",
+        "MCP_OAUTH_CLIENT_SECRET=example-ci-introspection-service-secret",
         "MCP_OAUTH_CLIENT_SECRET=",
     )
     env_file.write_text(invalid_env, encoding="utf-8")
@@ -640,7 +641,7 @@ def test_production_env_preflight_rejects_mcp_auth_downgrade_and_bad_routes(tmp_
     assert "MCP_OAUTH_ISSUER_URL must be configured" in result.stderr
     assert "MCP_OAUTH_CLIENT_SECRET must be configured" in result.stderr
     assert "MCP_OAUTH_RESOURCE_URL_DATA path must be /mcp/domains/data" in result.stderr
-    assert "example-ci-client-secret" not in result.stdout + result.stderr
+    assert "example-ci-introspection-service-secret" not in result.stdout + result.stderr
 
 
 def test_domain_profile_does_not_require_compat_resource_or_host(tmp_path):
@@ -662,7 +663,7 @@ def test_domain_profile_does_not_require_compat_resource_or_host(tmp_path):
     )
 
     assert result.returncode == 0, result.stderr
-    assert "example-ci-client-secret" not in result.stdout + result.stderr
+    assert "example-ci-introspection-service-secret" not in result.stdout + result.stderr
 
 
 def test_production_preflight_rejects_compat_only_profile(tmp_path):
@@ -726,7 +727,7 @@ def test_domain_profile_rejects_missing_or_invalid_domain_resources(tmp_path):
         )
         assert result.returncode == 1
         assert expected_error in result.stderr
-        assert "example-ci-client-secret" not in result.stdout + result.stderr
+        assert "example-ci-introspection-service-secret" not in result.stdout + result.stderr
 
 
 def test_production_env_preflight_requires_explicit_oauth_and_egress_allowlist(
@@ -780,7 +781,161 @@ def test_production_env_preflight_requires_explicit_oauth_and_egress_allowlist(
         )
         assert result.returncode == 1
         assert expected_error in result.stderr
-        assert "example-ci-client-secret" not in result.stdout + result.stderr
+        assert "example-ci-introspection-service-secret" not in result.stdout + result.stderr
+
+
+def test_published_8b8903d_oauth_preflight_contract_with_synthetic_config(tmp_path):
+    """锁定 8b8903d 发布预检的 OAuth 门槛，并检查错误输出不泄密。"""
+    validator = ROOT / ".github/scripts/validate_production_env.py"
+    env_file = tmp_path / "synthetic-preflight.conf"
+    valid_key = base64.urlsafe_b64encode(b"x" * 32).decode("ascii")
+    synthetic_secret = "TEST_SECRET_SENTINEL_DO_NOT_LOG_8B8903D"
+    valid_env = _valid_production_env_text(valid_key).replace(
+        "MCP_OAUTH_CLIENT_SECRET=example-ci-introspection-service-secret",
+        f"MCP_OAUTH_CLIENT_SECRET={synthetic_secret}",
+    )
+    if synthetic_secret not in valid_env:
+        raise AssertionError("synthetic fixture did not include its secret sentinel")
+
+    def set_setting(text, name, value):
+        lines = []
+        found = False
+        for line in text.splitlines():
+            if line.partition("=")[0] != name:
+                lines.append(line)
+                continue
+            found = True
+            if value is not None:
+                lines.append(f"{name}={value}")
+        if not found and value is not None:
+            lines.append(f"{name}={value}")
+        return "\n".join(lines) + "\n"
+
+    def run_preflight(text):
+        env_file.write_text(text, encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(validator), str(env_file)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=ROOT,
+            check=False,
+        )
+
+    def require_rejection(text, expected_error, case_name):
+        result = run_preflight(text)
+        output = result.stdout + result.stderr
+        if result.returncode != 1:
+            raise AssertionError(f"{case_name}: invalid config was not rejected")
+        if expected_error not in result.stderr:
+            raise AssertionError(
+                f"{case_name}: expected preflight rule was not reported"
+            )
+        if synthetic_secret in output:
+            raise AssertionError(f"{case_name}: preflight output exposed the secret")
+
+    valid_result = run_preflight(valid_env)
+    valid_output = valid_result.stdout + valid_result.stderr
+    if valid_result.returncode != 0:
+        raise AssertionError("fully compliant synthetic config did not pass")
+    if "required settings are valid" not in valid_result.stdout:
+        raise AssertionError("successful preflight did not report its safe status")
+    if synthetic_secret in valid_output:
+        raise AssertionError("successful preflight output exposed the secret")
+
+    # 这些 11 项是 8b8903d 的实际预检日志报告的门槛；逐项构造缺项和空值。
+    required_rules = (
+        (
+            "MCP_PROTOCOL_AUTH_MODE",
+            "MCP_PROTOCOL_AUTH_MODE must be oauth in production",
+        ),
+        ("TOOL_APPROVAL_MODE", "TOOL_APPROVAL_MODE must be required in production"),
+        (
+            "COMPOSE_PROFILES",
+            "COMPOSE_PROFILES must include mcp-domains for the production MCP cluster",
+        ),
+        (
+            "MCP_OAUTH_ISSUER_URL",
+            "MCP_OAUTH_ISSUER_URL must be configured for production MCP OAuth",
+        ),
+        (
+            "MCP_OAUTH_INTROSPECTION_URL",
+            "MCP_OAUTH_INTROSPECTION_URL must be configured for production MCP OAuth",
+        ),
+        (
+            "MCP_OAUTH_CLIENT_ID",
+            "MCP_OAUTH_CLIENT_ID must be configured for production MCP OAuth",
+        ),
+        (
+            "MCP_OAUTH_CLIENT_SECRET",
+            "MCP_OAUTH_CLIENT_SECRET must be configured for production MCP OAuth",
+        ),
+        (
+            "MCP_EGRESS_ALLOWLIST",
+            "MCP_EGRESS_ALLOWLIST must contain approved hosts in production",
+        ),
+        *(
+            (
+                f"MCP_OAUTH_RESOURCE_URL_{domain}",
+                f"MCP_OAUTH_RESOURCE_URL_{domain} must be configured for the "
+                "production MCP cluster",
+            )
+            for domain in ("KNOWLEDGE", "DATA", "RESULTS")
+        ),
+    )
+    for name, expected_error in required_rules:
+        for state, value in (("missing", None), ("empty", "")):
+            candidate = set_setting(valid_env, name, value)
+            require_rejection(candidate, expected_error, f"{name} {state}")
+
+    # 对 8b8903d 明确校验格式或边界的项目，额外验证错误配置也会拒绝。
+    invalid_rules = (
+        (
+            "MCP_PROTOCOL_AUTH_MODE",
+            "api_key",
+            "MCP_PROTOCOL_AUTH_MODE must be oauth in production",
+        ),
+        (
+            "TOOL_APPROVAL_MODE",
+            "auto",
+            "TOOL_APPROVAL_MODE must be required in production",
+        ),
+        (
+            "COMPOSE_PROFILES",
+            "mcp-service",
+            "COMPOSE_PROFILES must include mcp-domains for the production MCP cluster",
+        ),
+        (
+            "MCP_OAUTH_ISSUER_URL",
+            "http://platform.example.test",
+            "MCP_OAUTH_ISSUER_URL must be a valid HTTPS URL without "
+            "query or credentials",
+        ),
+        (
+            "MCP_OAUTH_INTROSPECTION_URL",
+            "http://platform.example.test/introspect",
+            "MCP_OAUTH_INTROSPECTION_URL must be a valid HTTPS URL without "
+            "query or credentials",
+        ),
+        (
+            "MCP_EGRESS_ALLOWLIST",
+            "*.example.test",
+            "MCP_EGRESS_ALLOWLIST must use exact hosts in production",
+        ),
+        *(
+            (
+                f"MCP_OAUTH_RESOURCE_URL_{domain}",
+                f"http://mcp.example.test/mcp/domains/{domain.lower()}",
+                f"MCP_OAUTH_RESOURCE_URL_{domain} must be a valid HTTPS URL "
+                "without query or credentials",
+            )
+            for domain in ("KNOWLEDGE", "DATA", "RESULTS")
+        ),
+    )
+    for name, value, expected_error in invalid_rules:
+        candidate = set_setting(valid_env, name, value)
+        require_rejection(candidate, expected_error, f"{name} invalid")
 
 
 def test_release_gate_migration_uses_compose_production_environment(monkeypatch):

@@ -80,6 +80,7 @@ export default function CustomerServicePage() {
   const [customerCtx, setCustomerCtx] = useState<CustomerContext | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [handoffState, setHandoffState] = useState<string>('none')
+  const [handoffStatusKnown, setHandoffStatusKnown] = useState(true)
   const [handoffMeta, setHandoffMeta] = useState<{
     total_deadline_at: string | null
     queue_position: number
@@ -266,6 +267,7 @@ export default function CustomerServicePage() {
         fetchMyMessages(convId, 0, 1)
           .then((res) => {
             const nextState = res.handoff_state ?? 'none'
+            setHandoffStatusKnown(true)
             if (nextState !== 'none') {
               setHandoffState(nextState)
               if (res.handoff_meta) {
@@ -326,6 +328,7 @@ export default function CustomerServicePage() {
         void requestHandoff(draftRef.current.id)
           .then((res) => {
             setHandoffState(res.handoff_state ?? 'requested')
+            setHandoffStatusKnown(true)
           })
           .catch(() => {})
       }
@@ -368,6 +371,7 @@ export default function CustomerServicePage() {
       pollSeenRef.current = new Set(found.messages.map((m) => m.id))
       setDraft({ ...found, messages: found.messages.map((m) => ({ ...m })) })
       setHandoffState('none')
+      setHandoffStatusKnown(false)
       setHandoffMeta(null)
       // D3（2026-11-22 实机验证）：handoff 状态此前只在「转人工响应」和
       // 「4 态轮询」两个来源里，刷新/切换会话后丢成 'none'，排队/已接入/
@@ -377,6 +381,7 @@ export default function CustomerServicePage() {
         .then((res) => {
           if (draftRef.current.id !== id) return
           setHandoffState(res.handoff_state ?? 'none')
+          setHandoffStatusKnown(true)
           if (res.handoff_meta) {
             setHandoffMeta({
               total_deadline_at: res.handoff_meta.total_deadline_at,
@@ -396,6 +401,7 @@ export default function CustomerServicePage() {
     setRevealing(false)
     setDraft(newConversationDraft())
     setHandoffState('none')
+    setHandoffStatusKnown(true)
     setHandoffMeta(null)
   }, [])
 
@@ -405,6 +411,7 @@ export default function CustomerServicePage() {
     try {
       const res = await requestHandoff(id)
       setHandoffState(res.handoff_state ?? 'requested')
+      setHandoffStatusKnown(true)
     } catch {
       /* 转人工失败不打断对话 */
     }
@@ -414,6 +421,28 @@ export default function CustomerServicePage() {
   useEffect(() => {
     const conversationId = draft.id
     if (conversationId === 'new') return
+    if (!handoffStatusKnown) {
+      let cancelled = false
+      const recoverStatus = async () => {
+        try {
+          const res = await fetchMyMessages(conversationId, 0, 1)
+          if (cancelled) return
+          setHandoffState(res.handoff_state ?? 'none')
+          setHandoffMeta(res.handoff_meta ? {
+            total_deadline_at: res.handoff_meta.total_deadline_at,
+            queue_position: res.handoff_meta.queue_position,
+          } : null)
+          setHandoffStatusKnown(true)
+        } catch {
+          /* 连接恢复前保持未知状态，下一轮继续查询，不伪造人工状态。 */
+        }
+      }
+      const timer = setInterval(() => void recoverStatus(), 3000)
+      return () => {
+        cancelled = true
+        clearInterval(timer)
+      }
+    }
     if (!['handoff_requested', 'waiting_human', 'agent_offered', 'human_active'].includes(handoffState)) {
       return
     }
@@ -462,9 +491,11 @@ export default function CustomerServicePage() {
           if (cancelled) return
           setHandoffMeta(null)
           setHandoffState('closed')
+          setHandoffStatusKnown(true)
           return
         }
         setHandoffState(res.handoff_state ?? 'none')
+        setHandoffStatusKnown(true)
       } catch {
         /* 轮询失败静默，下一轮重试 */
       }
@@ -477,7 +508,7 @@ export default function CustomerServicePage() {
       clearInterval(timer)
       clearInterval(clock)
     }
-  }, [draft.id, handoffState, patchDraft])
+  }, [draft.id, handoffState, handoffStatusKnown, patchDraft])
 
   // M2：发订单给客服——结构化文本 + 服务端订单引用（order_no 校验归属后
   // 注入会话订单槽；AI 态经 streamChat 透传，人工态经 postMyMessage 附件），

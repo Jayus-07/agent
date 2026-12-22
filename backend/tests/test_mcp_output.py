@@ -104,6 +104,37 @@ def test_result_server_default_page_size_keeps_reference_offsets_stable(monkeypa
     assert [row["id"] for row in rows] == list(range(len(payload)))
 
 
+def test_result_server_pages_25_items_as_10_10_5_without_duplicates(monkeypatch):
+    payload = [{"id": index, "name": f"synthetic-{index}"} for index in range(25)]
+    monkeypatch.setattr(
+        result_refs,
+        "resolve_ref",
+        lambda *_args, **_kwargs: payload,
+    )
+    server = MCPResultServer()
+    pages = []
+
+    with scoped_tool_identity(user_id="user-a", tenant_id="tenant-a"):
+        for page_number in range(1, 4):
+            page = server.call_tool(
+                "get_result_page",
+                {
+                    "result_ref": "taskref_synthetic-25",
+                    "page": page_number,
+                    "page_size": 10,
+                },
+            )
+            pages.append(page)
+
+    assert [len(page["items"]) for page in pages] == [10, 10, 5]
+    assert [page["page"] for page in pages] == [1, 2, 3]
+    assert all(page["total"] == 25 for page in pages)
+    assert [page["has_more"] for page in pages] == [True, True, False]
+    ids = [item["id"] for page in pages for item in page["items"]]
+    assert ids == list(range(25))
+    assert len(ids) == len(set(ids))
+
+
 def test_storage_failure_returns_bounded_page_and_repair_hint(monkeypatch):
     payload = [{"id": index} for index in range(60)]
 

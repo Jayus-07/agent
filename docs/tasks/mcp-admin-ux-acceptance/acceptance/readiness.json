@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "source_sha256": "7b8861cb3aed40002b8c829577b6896e1a488da09ab644a6a549275d9715f430",
+  "approved_idp_hosts": [
+    "idp.example.invalid"
+  ],
+  "prestart": {
+    "evidence": {
+      "approved_idp_and_client": false,
+      "platform_admin_test_identity": false,
+      "mcp_positive_test_identity": false,
+      "mcp_missing_scope_identity": false,
+      "mcp_other_tenant_identity": false,
+      "idp_egress_allowlist_reviewed": false
+    },
+    "egress_probe": {
+      "passed": false,
+      "source_sha256": "",
+      "result_sha256": ""
+    }
+  },
+  "acceptance": {
+    "complete": false,
+    "source_sha256": "",
+    "evidence": {
+      "model_vendor_egress_blocked": false,
+      "trace_persisted_and_read_back": false,
+      "admin_trace_same_id": false
+    }
+  },
+  "local_idp": {
+    "enabled": true,
+    "source_sha256": "7b8861cb3aed40002b8c829577b6896e1a488da09ab644a6a549275d9715f430",
+    "issuer_url": "https://127.0.0.1:18543/realms/mcp-acceptance",
+    "tenant_id": "mcp-acceptance-tenant",
+    "runtime_acceptance": {
+      "complete": false,
+      "source_sha256": "",
+      "evidence": {
+        "authorization_code_pkce_completed": false,
+        "mcp_oauth_introspection_validated": false,
+        "gateway_mcp_read_completed": false,
+        "trace_persisted_and_read_back": false,
+        "admin_trace_same_id": false
+      }
+    }
+  }
+}

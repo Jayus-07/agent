@@ -266,6 +266,10 @@ async def test_accept_replay_after_already_accepted_is_rejected(
             now=NOW,
         )
 
+    assert scenario.handoff.handoff_state == "human_active"
+    assert scenario.outbox_events() == []
+    assert scenario.session.records == []
+
 
 async def test_accept_fails_when_assignment_was_already_reaped(
     scenario: Scenario, monkeypatch

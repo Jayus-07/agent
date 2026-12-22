@@ -52,6 +52,10 @@ CS_REFUNDABLE_STATUSES = os.getenv("CS_REFUNDABLE_STATUSES", "paid,shipped,compl
 CS_HANDOFF_TIMEOUT_SECONDS = int(os.getenv("CS_HANDOFF_TIMEOUT_SECONDS", "30"))
 CS_HANDOFF_LOW_CONF_THRESHOLD = float(os.getenv("CS_HANDOFF_LOW_CONF_THRESHOLD", "0.4"))
 CS_HANDOFF_CONSECUTIVE_FAIL_LIMIT = int(os.getenv("CS_HANDOFF_CONSECUTIVE_FAIL_LIMIT", "3"))
+# 超时工单摘要生成开关；关闭时保留原文降级和持久任务，不调用模型。
+CS_TIMEOUT_TICKET_SUMMARY_ENABLED = os.getenv(
+    "CS_TIMEOUT_TICKET_SUMMARY_ENABLED", "true",
+).strip().lower() in ("1", "true", "yes")
 
 # =============================================
 # 风险等级定义

@@ -179,7 +179,8 @@ export function ReviewPolicyForm({ tool, onDone }: { tool: McpTool; onDone: () =
             const active = grants.some((g) => g.product_key === product)
             const busy = busyProduct === product
             return (
-              <AssetActionButton key={product} disabled={busy}
+              <AssetActionButton key={product}
+                disabled={busy || (!active && tool.status !== 'approved')}
                 onClick={() => void toggleGrant(product)}>
                 {busy ? <Loader2 size={13} className="animate-spin" /> : <CheckCircle2 size={13} />}
                 {product === 'agent' ? '主助手' : '客服'}{active ? '（已授权）' : ''}
@@ -187,6 +188,11 @@ export function ReviewPolicyForm({ tool, onDone }: { tool: McpTool; onDone: () =
             )
           })}
         </div>
+        {tool.status !== 'approved' && (
+          <p className="mt-2 text-[11px] text-text-muted">
+            工具审核并生效后才能新增授权；已有授权仍可在此撤销。
+          </p>
+        )}
       </div>
     </div>
   )

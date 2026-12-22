@@ -19,33 +19,43 @@ import { useEffect, useState, type ReactNode } from "react";
 import { usePathname } from "next/navigation";
 import { getAccessToken, tryRefreshOnce } from "@/lib/auth";
 
+interface AuthGrant {
+  pathname: string;
+  accessToken: string;
+}
+
 export default function AuthGate({ children }: { children: ReactNode }) {
   const pathname = usePathname() || "/";
-  // 公开页：登录、注册、统一门户主页（/）、SSO 回调页均无需登录即可访问。
+  // 公开页：登录、注册、统一门户主页（/）、SSO 回调页和单段分享页无需登录。
   // 回调页要用 code 换 token，此时必然还没有 token；若被守卫拦截会在
   // completeSsoLogin 之前被弹回门户，扫码登录闭环直接断裂。
+  // 分享页只放开页面壳；分享内容仍必须由后端校验 X-Travel-Share-Token。
+  const isTravelSharePage = /^\/travel\/share\/[^/]+\/?$/.test(pathname);
   const isPublic =
     pathname === "/login" ||
     pathname === "/register" ||
     pathname === "/login/sso/callback" ||
-    pathname === "/";
-  const [state, setState] = useState<"checking" | "ok">("checking");
+    pathname === "/" ||
+    isTravelSharePage;
+  const currentToken = isPublic ? null : getAccessToken();
+  const [grant, setGrant] = useState<AuthGrant | null>(null);
 
   useEffect(() => {
     if (isPublic) {
-      setState("ok");
+      setGrant(null);
       return;
     }
-    if (getAccessToken()) {
-      setState("ok");
+    if (currentToken) {
+      setGrant({ pathname, accessToken: currentToken });
       return;
     }
+    setGrant(null);
     let cancelled = false;
-    setState("checking");
     tryRefreshOnce().then((ok) => {
       if (cancelled) return;
-      if (ok) {
-        setState("ok");
+      const refreshedToken = getAccessToken();
+      if (ok && refreshedToken) {
+        setGrant({ pathname, accessToken: refreshedToken });
       } else {
         // 未登录兜底：弹回统一门户，由用户选择助手入口进入带目标页的登录/注册流程。
         window.location.assign("/");
@@ -54,9 +64,13 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [pathname, isPublic]);
+  }, [pathname, isPublic, currentToken]);
 
+  // 授权结果绑定当前路径与会话令牌；旧路径上的 ok 状态不能放行新页面。
+  const hasCurrentGrant = isPublic || (
+    grant?.pathname === pathname && grant.accessToken === currentToken
+  );
   if (isPublic) return <>{children}</>;
-  if (state !== "ok") return null;
+  if (!hasCurrentGrant) return null;
   return <>{children}</>;
 }

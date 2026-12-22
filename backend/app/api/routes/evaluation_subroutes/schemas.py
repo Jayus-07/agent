@@ -280,6 +280,32 @@ class EvidenceSearchCreate(StrictModel):
         return self
 
 
+class LaunchCreate(StrictModel):
+    """一页发起：对象 + 已发布题集版本 + 方式；方案由后端安全绑定默认值。"""
+    module: str = Field(min_length=1, max_length=64)
+    dataset_version_id: uuid.UUID
+    evaluation_mode: str = Field(
+        default="offline",
+        pattern=r"^(offline|semantic|ragas|self\+ragas)$",
+    )
+    kb_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{1,63}$")
+    request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
+    subject_user_id: int | None = Field(default=None, gt=0)
+    note: str = Field(default="", max_length=200)
+    prompt_versions: dict[str, int | str | None] = Field(default_factory=dict, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_prompt_versions(self) -> "LaunchCreate":
+        for key, version in self.prompt_versions.items():
+            if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", key):
+                raise ValueError("Prompt 标识格式无效")
+            if isinstance(version, str) and (not version.strip() or len(version) > 128):
+                raise ValueError("Prompt 版本必须是非空短标识")
+            if isinstance(version, int) and version < 1:
+                raise ValueError("Prompt 版本号必须大于零")
+        return self
+
+
 class EvalRunCreate(StrictModel):
     suite_version_id: uuid.UUID
     evaluation_target_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,63}$")
@@ -293,6 +319,7 @@ class EvalRunCreate(StrictModel):
     kb_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{1,63}$")
     request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
     subject_user_id: int | None = Field(default=None, gt=0)
+    note: str = Field(default="", max_length=200)
     prompt_versions: dict[str, int | str | None] = Field(default_factory=dict, max_length=32)
 
     @model_validator(mode="after")

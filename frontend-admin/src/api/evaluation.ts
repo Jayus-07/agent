@@ -301,6 +301,20 @@ export interface EvaluationV2EvaluatorVersion {
   published_by?: string;
 }
 
+/** 一页发起：按评测对象列出的兼容已发布题集版本。 */
+export interface EvaluationLaunchDatasetVersion {
+  dataset_id: string;
+  dataset_key: string;
+  name: string;
+  domain: string;
+  dataset_version_id: string;
+  version: string;
+  published_at?: string | null;
+  case_count: number;
+  /** true = 已有兼容的已发布方案可复用；false/缺省 = 提交时系统将绑定默认方案（新增方案资产）。 */
+  has_compatible_suite?: boolean;
+}
+
 export interface EvaluationTarget {
   id: string;
   type: 'capability' | 'workflow' | 'provider';
@@ -819,7 +833,16 @@ export const evaluationService = {
     return request(`${BASE}/v2/datasets/evidence-search`, { method: 'POST', body: payload });
   },
 
+  listLaunchDatasetVersions(module: string): Promise<EvaluationLaunchDatasetVersion[]> {
+    return request<{ items: EvaluationLaunchDatasetVersion[] }>(`${BASE}/v2/launch-options?module=${encodeURIComponent(module)}`).then(result => result.items);
+  },
+
+  createV2Launch(payload: { module: string; dataset_version_id: string; evaluation_mode?: string; kb_id?: string; request_id: string; subject_user_id?: number; note?: string; prompt_versions?: Record<string, number | string | null> }): Promise<{ run: EvaluationV2Run; task: Record<string, unknown>; reused: boolean }> {
+    return request(`${BASE}/v2/launch`, { method: 'POST', body: payload });
+  },
+
   createV2Run(payload: { suite_version_id: string; evaluation_target_id?: string; dataset_version_id?: string; source?: string; evaluation_mode?: EvaluationV2Mode; sql_target_id?: string; kb_id?: string; request_id: string; subject_user_id?: number; prompt_versions?: Record<string, number | string | null> }): Promise<{ run: EvaluationV2Run; task: Record<string, unknown>; reused: boolean }> {
+    return request(`${BASE}/v2/runs`, { method: 'POST', body: payload });
     return request(`${BASE}/v2/runs`, { method: 'POST', body: payload });
   },
 

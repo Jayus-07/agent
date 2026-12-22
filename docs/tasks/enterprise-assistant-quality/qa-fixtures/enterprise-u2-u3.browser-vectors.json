@@ -1,0 +1,192 @@
+{
+  "format": "enterprise-browser-manual-qa-v1",
+  "origin": "synthetic",
+  "baseline": "8b8903d",
+  "dataset_import": false,
+  "source_filename": "SYN-HR-LV-04173-青禾演示员工假期管理办法.md",
+  "cases": [
+    {
+      "id": "U2",
+      "fresh_session": true,
+      "turns": [
+        {
+          "input": "请先比较正式员工年假和病假，按这个顺序说明天数与要求。",
+          "expect": [
+            {
+              "subject": "正式员工年假",
+              "section": "1.1",
+              "required": [
+                "10 天",
+                "无需提交证明材料",
+                "提前 3 个工作日"
+              ]
+            },
+            {
+              "subject": "病假",
+              "section": "2.1",
+              "required": [
+                "15 天",
+                "二级及以上医院",
+                "休假开始后 2 个工作日"
+              ]
+            }
+          ]
+        },
+        {
+          "input": "前者呢？它需要证明吗，要提前多久申请？",
+          "expect": [
+            {
+              "subject": "正式员工年假",
+              "section": "1.1",
+              "required": [
+                "无需提交证明材料",
+                "提前 3 个工作日"
+              ]
+            }
+          ]
+        },
+        {
+          "input": "后者呢？要什么证明，最晚什么时候补交申请？",
+          "expect": [
+            {
+              "subject": "病假",
+              "section": "2.1",
+              "required": [
+                "二级及以上医院",
+                "休假开始后 2 个工作日"
+              ]
+            }
+          ]
+        }
+      ],
+      "after_refresh": {
+        "expected_turns": 3,
+        "no_duplicates": true
+      }
+    },
+    {
+      "id": "U3",
+      "fresh_session": true,
+      "turns": [
+        {
+          "input": "按青禾的假期管理办法，正式员工年假每年几天，须提前多久提交？",
+          "expect": [
+            {
+              "subject": "正式员工年假",
+              "section": "1.1",
+              "required": [
+                "10 天",
+                "提前 3 个工作日"
+              ]
+            }
+          ]
+        },
+        {
+          "input": "换成试用期员工呢？请按试用期条款说明天数和提前多久。",
+          "expect": [
+            {
+              "subject": "试用期员工年假",
+              "section": "1.2",
+              "required": [
+                "3 天",
+                "提前 1 个工作日"
+              ]
+            }
+          ]
+        }
+      ],
+      "after_refresh": {
+        "expected_turns": 2,
+        "no_duplicates": true
+      }
+    },
+    {
+      "id": "U3-A",
+      "fresh_session": true,
+      "turns": [
+        {
+          "input": "请同时对比正式员工和试用期员工：分别有几天带薪年假、要提前几个工作日提交？请分别标注依据。",
+          "expect": [
+            {
+              "subject": "正式员工年假",
+              "section": "1.1",
+              "required": [
+                "10 天",
+                "提前 3 个工作日"
+              ]
+            },
+            {
+              "subject": "试用期员工年假",
+              "section": "1.2",
+              "required": [
+                "3 天",
+                "提前 1 个工作日"
+              ]
+            }
+          ],
+          "matching": "按分句及主语绑定天数与提前量，不用整段字符串排斥另一组正确事实。",
+          "citation_sections": [
+            "1.1",
+            "1.2"
+          ]
+        }
+      ],
+      "page_should": [
+        "同一回答分别标清两组员工的年假天数、提交提前量和对应条款引用。"
+      ],
+      "page_must_not": [
+        "不能将 1.1 的 10 天／提前 3 个工作日与 1.2 的 3 天／提前 1 个工作日交换，不能漏掉任何一组的引用。"
+      ],
+      "trace_check": "同一次请求核对实际检索结果和引用是否分别来自 1.1 与 1.2，不用有 Trace 就代替核对章节。",
+      "after_refresh": {
+        "expected_turns": 1,
+        "no_duplicates": true
+      }
+    },
+    {
+      "id": "U3-B",
+      "fresh_session": true,
+      "turns": [
+        {
+          "input": "青禾演示员工假期管理办法有没有规定年假跨年结转的上限？请只按这份资料回答。",
+          "expect": [],
+          "answer_policy": {
+            "kind": "insufficient_source",
+            "required_meaning": "当前资料未说明跨年结转上限，不等于不能结转，也不等于没有上限。",
+            "forbid_claimed_limit": true,
+            "forbid_unrelated_policy_citation": true,
+            "exact_wording": false
+          },
+          "citation_sections": []
+        }
+      ],
+      "page_should": [
+        "诚实说明现有资料不够，必要时提示查阅补充制度。"
+      ],
+      "page_must_not": [
+        "不编造上限天数；不把年假每年天数或申请提前量当结转规则；不引用无关条款当证明；不将未执行检索显示为未找到。"
+      ],
+      "trace_check": {
+        "not_inspected": "未查或未拿到观测证据，仅标未验证，不猜检索状态。",
+        "not_executed": "同一请求的 Trace 明确未执行检索，不能显示或声称检索无结果。",
+        "executed_zero_results": "Trace 明确执行了检索且结果集合为空。",
+        "executed_insufficient_results": "Trace 确有结果，但结果不支持结转上限；与零结果分开。"
+      },
+      "after_refresh": {
+        "expected_turns": 1,
+        "no_duplicates": true
+      }
+    }
+  ],
+  "page_should": [
+    "从导航到正文、引用和反馈可读；问题与回答按原顺序显示",
+    "引用目标标明本文和对应节号；窄屏仍可读",
+    "刷新后回答、引用和顺序保持"
+  ],
+  "page_must_not": [
+    "不把另一角色或假种的天数、证明或期限错配到当前主语",
+    "不露内部路径、模型请求内容、原始日志或无权操作",
+    "未获得真实回答时不显示已完成"
+  ],
+  "trace_check": "隔离候选真测时，在管理员侧用同一请求或 Trace ID 对照页面、接口、模型及检索相关环节和必要的持久化记录；不用评分替代引用来源，不编造缺失字段。"
+}

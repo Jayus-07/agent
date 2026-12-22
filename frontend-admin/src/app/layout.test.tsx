@@ -15,4 +15,10 @@ describe("RootLayout QueryClient 边界", () => {
     expect(sidebarStart).toBeGreaterThan(providerStart);
     expect(sidebarStart).toBeLessThan(providerEnd);
   });
+
+  it("侧栏随窄屏断点自动收起并在宽度变化时同步", () => {
+    const source = readFileSync(resolve(process.cwd(), "src/app/layout.tsx"), "utf8");
+    expect(source).toContain("window.matchMedia('(max-width: 767px)')");
+    expect(source).toContain("mediaQuery.addEventListener('change', updateSidebar)");
+  });
 });
