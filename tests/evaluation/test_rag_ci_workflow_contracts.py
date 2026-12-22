@@ -788,7 +788,7 @@ def test_published_8b8903d_oauth_preflight_contract_with_synthetic_config(tmp_pa
     validator = ROOT / ".github/scripts/validate_production_env.py"
     env_file = tmp_path / "synthetic-preflight.conf"
     valid_key = base64.urlsafe_b64encode(b"x" * 32).decode("ascii")
-    synthetic_secret = "SYNTHETIC_SECRET_SENTINEL_DO_NOT_LOG_8B8903D"
+    synthetic_secret = "TEST_SECRET_SENTINEL_DO_NOT_LOG_8B8903D"
     valid_env = _valid_production_env_text(valid_key).replace(
         "MCP_OAUTH_CLIENT_SECRET=example-ci-introspection-service-secret",
         f"MCP_OAUTH_CLIENT_SECRET={synthetic_secret}",
