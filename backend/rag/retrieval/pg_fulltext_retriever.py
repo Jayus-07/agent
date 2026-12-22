@@ -23,7 +23,7 @@ from backend.config.rag import BM25_CANDIDATE_K
 from backend.shared.logger import logger
 
 _CLEAN_TERM_RE = re.compile(r"[\s\',:\(\)\|\&!<>\*，。？！、；：“”‘’（）【】《》]+", re.UNICODE)
-_EXACT_CODE_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]{1,8}(?:-[A-Za-z0-9]+)+|20\d{2}Q[1-4])(?![A-Za-z0-9])", re.IGNORECASE)
+_EXACT_CODE_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{1,8}(?:-[A-Za-z0-9]+)+(?![A-Za-z0-9])", re.IGNORECASE)
 _QUERY_NOISE_TOKENS = frozenset({
     "的", "了", "是", "在", "和", "与", "或", "吗", "呢", "啊", "吧",
     "多少", "什么", "哪个", "哪里", "几", "怎么", "如何", "谁", "哪", "有",

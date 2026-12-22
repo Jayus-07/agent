@@ -12,11 +12,13 @@ from backend.evaluation.dataset.validator import validate_dataset
 from backend.evaluation.models import TestCase
 from backend.evaluation.runners._common import extract_query_entities
 from backend.evaluation.runners.rag import build_eval_scope
+from backend.rag.reranker import RerankCompressor
 from backend.rag.retrieval.hybrid import filter_redundant_parent_hits, scope_by_named_files
 from backend.rag.retrieval.pg_fulltext_retriever import (
     _tokenize_for_pg_tsquery,
     extract_exact_codes,
 )
+from backend.rag.versioning import infer_version_requirement_from_query
 
 
 def test_enterprise_golden_manifest_and_hash():
@@ -95,22 +97,58 @@ def test_filter_redundant_parent_hits_preserves_parent_only_docs():
 
 def test_exact_code_extraction_and_tsquery_tokens():
     """复合编号提取与 tsquery 分词必须保留完整编号并剔除标点虚词。"""
-    q = "资产编号 ZC-2021-118 与 2026Q2 统计是谁？"
-    assert extract_exact_codes(q) == ["ZC-2021-118", "2026Q2"]
+    q = "资产编号 ZC-2021-118 与 SL-0031 统计是谁？"
+    assert extract_exact_codes(q) == ["ZC-2021-118", "SL-0031"]
     tokens = _tokenize_for_pg_tsquery(q)
     assert "ZC-2021-118" in tokens
-    assert "2026Q2" in tokens
+    assert "SL-0031" in tokens
     assert "的" not in tokens
     assert "？" not in tokens
 
 
-def test_explicit_version_scope_and_year_entities():
-    """显式单版本问句收口且跨版本比较保持全量；年份实体必须保留。"""
-    v1 = Document(page_content="v1", metadata={"source_file": "sop_fault_v1.md"})
-    v3 = Document(page_content="v3", metadata={"source_file": "sop_fault_v3.pdf"})
+def test_explicit_version_scope_and_as_of_inference():
+    """显式单版本/历史时间点收口且跨版本比较保持全量；年份实体必须保留。"""
+    v1 = Document(
+        page_content="差旅管理办法（V1）\n生效日期：2024-04-01",
+        metadata={"doc_id": "d1", "source_file": "policy_travel_v1.md"},
+    )
+    v2 = Document(
+        page_content="差旅管理办法（V2）\n生效日期：2025-07-01",
+        metadata={"doc_id": "d2", "source_file": "policy_travel_v2.docx"},
+    )
+    v3 = Document(
+        page_content="差旅管理办法（V3）\n生效日期：2026-09-01",
+        metadata={"doc_id": "d3", "source_file": "policy_travel_v3.pdf"},
+    )
 
     assert scope_by_named_files([v1, v3], "V1 版故障 SOP 怎么处理？") == [v1]
     assert scope_by_named_files([v1, v3], "对比 V1 版和 V3 版的差异") == [v1, v3]
+    assert infer_version_requirement_from_query("按 2025 年 8 月执行的差旅制度标准是多少？") == {
+        "type": "as_of",
+        "date": "2025-08-01",
+    }
+    assert scope_by_named_files([v1, v2, v3], "按 2025 年 8 月执行的差旅制度标准是多少？") == [v1, v2]
+    assert scope_by_named_files([v1, v2, v3], "2024 年 6 月出差时住宿标准是多少？") == [v1]
 
     entities = extract_query_entities("公司 2024 年营业收入是多少？")
     assert "2024" in entities
+
+
+def test_reranker_exact_code_ranking_and_empty_lexical_rescue():
+    """精确编号兜底需按辅助词重合排序；全淘汰空召回时高关键词切片保守保留。"""
+    comp = RerankCompressor()
+    comp.top_k = 3
+    comp.threshold = 0.3
+
+    hr_table = Document(page_content="XC-HT-2025 人力成本合计 486 万", metadata={"chunk_id": "hr_1", "granularity": "leaf"})
+    sec_report = Document(page_content="XC-HT-2025 安全事件合同约定 23 分钟", metadata={"chunk_id": "sec_1", "granularity": "leaf"})
+    rescued = comp._rescue_exact_code_docs([hr_table, sec_report], [], "XC-HT-2025 安全事件合同时长是多少？")
+    assert rescued[0].metadata["chunk_id"] == "sec_1"
+
+    empty_docs = [
+        Document(page_content="无关内容", metadata={"chunk_id": "noise"}),
+        Document(page_content="下周停机维护窗口为周五晚，影响报表导出功能。", metadata={"chunk_id": "notes_1", "granularity": "parent"}),
+    ]
+    lex_rescued = comp._rescue_high_lexical_on_empty(empty_docs, [], "运维周会定的下周停机维护窗口是什么时间？影响哪些功能？")
+    assert [d.metadata["chunk_id"] for d in lex_rescued] == ["notes_1"]
+    assert comp._rescue_high_lexical_on_empty(empty_docs, [], "公司的 CTO 是谁？") == []
