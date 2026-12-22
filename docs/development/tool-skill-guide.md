@@ -70,6 +70,14 @@
   security_events 审计）；前端 `/mcp` 页面（连接 → 发现 → 审核 → 授权 →
   只读测试调用）。写操作工具不能通过测试调用裸测，必须走真实业务链的
   确认/审批/幂等机制。
+- `/api/admin/mcp/tools/{id}/test-invoke` 只接受只读工具，继续复用
+  GovernanceRuntime；通过执行前检查后会创建平台 Trace。工具结果（包括业务失败、
+  治理拒绝和部分降级）以 `tool_status` 与 `trace_id` 一起返回；意外执行异常保留
+  HTTP 500，并在安全错误详情中返回 `trace_id`。执行阶段事件只记录尝试序号、
+  状态、错误码和退避等白名单字段；测试请求参数及原始异常文本不写入此 Trace。
+  Trace 的重试、备用路径和降级原因与最终结果关联在同一 Trace 下。管理端失败
+  反馈按错误码给出下一步，并跳转现有 Trace 详情；原始返回默认折叠。Trace
+  仍按现有 Trace 资源授权和脱敏规则访问。
 - 远程用户调用可配置 `oauth_on_behalf_of`：短期 Agent Platform access token 需经签名、用户和租户比对后，按请求 Trace 暂存；连接必须登记明确的最小 `scope`，执行时按 [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693.html) Token Exchange 向审核配置且信任平台签发方的上游授权服务换取指定 `audience` / `scope` 的短期上游 token。响应必须声明 `issued_token_type=access_token`、Bearer 和不超过 1 小时的期限；Bearer token 按 [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html) 格式校验；若返回实际 scope，只接受其不宽于申请值。没有可信用户 token、客户端密钥或有效交换响应时 fail-closed。客户端密钥仍加密存于凭据分表，令牌不进入图状态、Prompt、日志或 Trace。Agent 长任务跨 Worker 执行时，平台令牌会额外保存在独立密文表中，仅绑定任务、用户和租户，最长保留到原 JWT 到期（最多 30 分钟）；凭证写入和刷新先锁定任务行，与状态迁移串行化；Worker 读取和每次 OBO 调用前均校验 JWT 与 Redis 会话。终态触发器立即清除密文，未终态但过期的密文由 maintenance 每 5 分钟清理；不保存 refresh token。到期或登出后拒绝委托；任务所有者恢复暂停/等待任务时可用新的有效登录令牌更新凭证，若状态发生竞争返回 409 并提示刷新后重试。不能执行 OBO 的上游继续使用权限受限的静态服务凭据，并在目录中标明服务主体。
 - OBO 连接的 token endpoint 与业务 MCP endpoint 都受出站白名单、DNS/IP SSRF 校验；生产/预发白名单使用精确 Host，开发/测试可用后缀通配；后台健康巡检不使用共享身份探测 OBO 连接。管理端“测试/发现”由当前管理员用户令牌执行委托。
 - staging/production 中，任何携带静态 Bearer 或 OBO 令牌的 MCP/HTTP API 上游连接都必须使用 HTTPS；连接创建、更新、测试/发现和运行时出站均会校验。旧配置也会在运行时 fail-closed。开发/测试环境允许本地 HTTP 联调，但不能把该配置带入部署环境。

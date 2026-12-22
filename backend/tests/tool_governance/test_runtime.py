@@ -316,6 +316,76 @@ def test_operation_fingerprint_changes_when_tool_contract_version_changes() -> N
     assert v1 != v2
 
 
+@pytest.mark.asyncio
+async def test_execute_can_omit_arguments_from_trace_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """管理端只读测试允许复用治理链而不把请求参数写入 Trace。"""
+    from backend.core.tool_governance import guard
+    from backend.core.tool_governance.models import (
+        ApprovalPolicy,
+        Operation,
+        RiskLevel,
+        ToolSpec,
+    )
+    from backend.core.tool_runtime.models import ToolResult, ToolStatus
+    from backend.core.tool_runtime import executor
+
+    capability = "mcp.trace_test"
+    spec = ToolSpec(
+        capability=capability,
+        version=2,
+        domains=(),
+        description="合成 Trace 测试工具",
+        params_schema={
+            "type": "object",
+            "properties": {"question_id": {"type": "string"}},
+            "additionalProperties": False,
+        },
+        output_schema={},
+        operation=Operation.READ,
+        risk_level=RiskLevel.R1,
+        confirmation_policy=ApprovalPolicy.NONE,
+    )
+    runtime = GovernanceRuntime()
+    decision = guard.GovernanceDecision(
+        allowed=True,
+        code="",
+        reason="governance_pass",
+        lifecycle=guard.ToolLifecycle.READY,
+        capability=capability,
+        arguments={"question_id": "synthetic-private-value"},
+        fingerprint="synthetic-fingerprint",
+    )
+    executor_kwargs = {}
+
+    async def fake_run(**kwargs):
+        executor_kwargs.update(kwargs)
+        return ToolResult(
+            status=ToolStatus.SUCCESS,
+            tool_name=capability,
+            data={"ok": True},
+        )
+
+    monkeypatch.setattr(runtime, "evaluate", lambda _request: decision)
+    monkeypatch.setattr(guard, "get_tool_spec", lambda _name: spec)
+    monkeypatch.setattr(executor.safe_tool_executor, "run", fake_run)
+
+    result = await runtime.execute(
+        ToolCallRequest(
+            capability=capability,
+            arguments={"question_id": "synthetic-private-value"},
+            user_id="synthetic-admin",
+            tenant_id="synthetic-tenant",
+        ),
+        lambda: {"ok": True},
+        trace_params={},
+    )
+
+    assert result.status is ToolStatus.SUCCESS
+    assert executor_kwargs["trace_params"] == {}
+
+
 def test_dynamic_operation_risk_requires_confirmation_only_for_write_action(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

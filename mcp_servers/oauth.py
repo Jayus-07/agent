@@ -10,6 +10,7 @@ import re
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -56,6 +57,7 @@ class MCPOAuthConfig:
     permissions_claim: str = "permissions"
     department_claim: str = "dept"
     max_token_ttl_seconds: int = 3600
+    ca_bundle: str | None = None
 
 
 class MCPAuthorizationUnavailableError(RuntimeError):
@@ -211,6 +213,15 @@ def load_oauth_config(environment: str) -> MCPOAuthConfig:
         raise RuntimeError("MCP_OAUTH_MAX_TOKEN_TTL_SECONDS 必须是正整数") from exc
     if not 60 <= max_ttl <= 86400:
         raise RuntimeError("MCP_OAUTH_MAX_TOKEN_TTL_SECONDS 必须在 60 到 86400 之间")
+    ca_bundle_raw = os.getenv("MCP_OAUTH_CA_BUNDLE", "").strip()
+    ca_bundle = None
+    if ca_bundle_raw:
+        ca_path = Path(ca_bundle_raw)
+        if not ca_path.is_absolute() or not ca_path.is_file():
+            raise RuntimeError(
+                "MCP_OAUTH_CA_BUNDLE 必须指向存在的绝对 CA 文件"
+            )
+        ca_bundle = str(ca_path)
     return MCPOAuthConfig(
         issuer_url=issuer,
         resource_url=resource,
@@ -229,6 +240,7 @@ def load_oauth_config(environment: str) -> MCPOAuthConfig:
         ).strip() or "permissions",
         department_claim=os.getenv("MCP_OAUTH_DEPARTMENT_CLAIM", "dept").strip() or "dept",
         max_token_ttl_seconds=max_ttl,
+        ca_bundle=ca_bundle,
     )
 
 
@@ -272,6 +284,7 @@ class OAuthIntrospectionVerifier(TokenVerifier):
             timeout=httpx.Timeout(5.0, connect=2.0),
             follow_redirects=False,
             trust_env=False,
+            verify=config.ca_bundle or True,
             transport=transport,
         )
 

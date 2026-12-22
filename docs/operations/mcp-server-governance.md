@@ -42,6 +42,7 @@
 ## 身份与限流
 
 - 生产/预发由 Agent Platform 本地 OAuth 授权服务签发令牌，复用现有账号登录会话，不依赖项目外的统一登录系统。登录成功后浏览器必须整页返回 OAuth 授权端点，继续完成用户同意和授权码交换。授权端点及登录页跳转 URL 中的查询参数（含 `state` 与 PKCE 校验串）在应用日志和 APISIX 网关日志中脱敏；登录目标固定为本项目 `/login`。introspection 响应必须包含与配置 issuer 完全匹配的 `iss`；缺失或不匹配都拒绝。继续检查 audience、短期有效期、scope、用户和租户 claim；用户租户变化、强制改密或原会话失效后，旧令牌立即失效。身份由服务端绑定，不能取自工具参数或自报请求头。
+- MCP OAuth introspection 默认使用系统 TLS 信任。隔离测试可通过 `MCP_OAUTH_CA_BUNDLE` 指定 MCP 容器内可读的绝对 CA 文件；未设置时默认不变。指定后 TLS 只信任该 CA bundle，HTTPX 仍禁用环境代理与重定向，因此文件必须能验证目标 IdP 的完整证书链。不要把测试 CA 安装到主机全局信任或用于正式 IdP。
 - 域服务分别通过 `MCP_OAUTH_REQUIRED_SCOPES_KNOWLEDGE`、`_DATA`、`_RESULTS` 配置 scope，默认是 `mcp:knowledge`、`mcp:data`、`mcp:results`；分域令牌若同时含本域与全域 `mcp:tools`，或带另一个 MCP 域的基础 scope/子 scope，运行时都会拒绝；生产预检也会拦截对应配置错误。兼容 `all` 入口使用通用 `MCP_OAUTH_REQUIRED_SCOPES`，必须显式包含 `mcp:tools`；缺失时启动失败，不能配置成更窄 scope 后仍暴露全量工具。该入口仅用于本地或受控回退，生产必须接入分域入口。缺少域 scope 时使用该域默认值或启动失败。
 - 动态 MCP 的 OBO 连接仅在上游授权服务信任平台签发方并支持 Token Exchange 时启用；必须显式配置最小 scope，RFC 8693 交换响应要声明 access-token 类型与 Bearer，期限不超过 1 小时。上游若返回实际 scope，平台只接受不宽于申请值的结果；配置或响应不合规时拒绝出站调用。否则使用已审核的受限服务凭据，并标明服务身份。
 - Agent 长任务跨 Worker 时，平台 access token 单独密文存入 `task_delegated_credentials`，只允许状态为 PENDING 的 `agent_chat_long` 任务写入，并绑定 task/user/tenant；错误用户、租户或任务类型的写入会被拒绝。写入或刷新前先锁定任务行，与状态迁移串行化，避免终态触发器先执行而遗漏尚未提交的凭证。凭证保留到原 JWT 的 `exp`（最长 30 分钟），不写入任务输入或图检查点。Worker 读取和每次 OBO 出站前检查签名、用户、租户、有效期及 Redis 会话闸；Redis 不可用、令牌过期或会话已撤销时不委托。SUCCESS/FAILED/CANCELLED 三种终态都由数据库触发器即时清理密文；`tasks.delegated_credential_cleanup` 每 5 分钟在 maintenance 队列清除仍未到终态的过期密文。不保存 refresh token。暂停/等待任务过期后，任务所有者可带新登录令牌恢复并更新凭证；若任务状态在更新凭证时发生竞争，接口返回 409，客户端刷新状态后再操作；终态任务需要新建。
@@ -77,7 +78,7 @@
 ## 审计与排查
 
 - 每次工具调用会记录 actor、tenant、OAuth client、业务域、tool、Schema 指纹、operation、risk、审批策略、确认/幂等标识指纹、状态、错误码、输出条数/字节、调用深度、耗时和 trace ID。不会记录令牌、工具参数或结果正文。
-- 标准 Streamable HTTP MCP 响应返回 `X-Trace-ID`，工具错误结构也带同一 trace ID，可关联 Gateway、MCP 与下游日志。旧 `/api/mcp/call` 若请求没有活动 Trace，只会生成 MCP 错误响应与错误日志共用的关联 ID，不能据此宣称 ID 已贯穿下游。`tools/list` / `initialize` 的 HTTP 访问另有轻量审计事件。
+- 标准 Streamable HTTP MCP `tools/call` 会用平台 TraceCollector 创建 Trace，并以同一 `X-Trace-ID` 关联工具审计日志。Trace 只保存注册工具名（未注册名称统一记为 `unregistered`）、状态、稳定错误码和已验证的 OAuth 用户/租户标签；不保存调用参数、返回正文或令牌。记录经现有 TraceWriter 异步写入，并遵循全局成功 Trace 采样策略；执行失败 Trace 按现有策略保留。`tools/list` / `initialize` 只记轻量访问审计，不创建工具执行 Trace。旧 `/api/mcp/call` 若请求没有活动 Trace，只会生成错误响应与错误日志共用的关联 ID，不能据此宣称 ID 已贯穿下游。
 - 大结果因缺少可信身份、无法创建结果引用或引用存储故障而降级返回预览时，嵌套 `error.trace_id` 复用该 Streamable HTTP 请求的 `X-Trace-ID`，并与对应降级日志、工具审计日志一致；无 HTTP 请求 Trace 的内部调用使用安全关联号。分页输入或单条内容超限则作为 MCP 工具错误返回，并由协议边界补齐 trace ID。
 - `rate_limited` 表示租户窗口到上限；等待建议来自最早计数项过期时间。`service_unavailable` 且限流错误表示共享 Redis 不可用，应检查 MCP 到 Redis 的网络、健康状态和凭据。
 - `invalid_arguments` 对应 MCP Schema 约束；先按错误给出的参数位置修复，不要在工单或日志中复制敏感输入。

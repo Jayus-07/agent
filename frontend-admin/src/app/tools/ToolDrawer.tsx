@@ -17,7 +17,9 @@ import { disableMcpTool, getMcpToolDetail, type McpTool } from '@/api/mcp'
 import { errMessage } from '@/api/client'
 import { DynamicSourceBadge } from './badges'
 import { domainLabel, MCP_STATUS_META } from './meta'
-import { DebugInvokeForm, invokeSchemaProperties } from './DebugInvokeForm'
+import {
+  DebugInvokeForm, formatSchemaEnum, invokeSchemaProperties,
+} from './DebugInvokeForm'
 import { ReviewPolicyForm } from './ReviewPolicyForm'
 import { SemanticContractSection } from './SemanticContractSection'
 import { ToolHistorySection } from './ToolHistorySection'
@@ -205,6 +207,8 @@ export function ToolDrawer({ toolId, onClose, onMutated }: {
                       <tr className="text-left text-[11px] text-text-muted">
                         <th className="py-1 pr-3 font-normal">参数</th>
                         <th className="py-1 pr-3 font-normal">类型</th>
+                        <th className="py-1 pr-3 font-normal">必填</th>
+                        <th className="py-1 pr-3 font-normal">允许值</th>
                         <th className="py-1 font-normal">说明（上游声明，不可信）</th>
                       </tr>
                     </thead>
@@ -213,6 +217,10 @@ export function ToolDrawer({ toolId, onClose, onMutated }: {
                         <tr key={pname} className="border-t border-border-subtle">
                           <td className="py-1 pr-3 font-mono">{pname}</td>
                           <td className="py-1 pr-3">{pdef?.type ?? '-'}</td>
+                          <td className="py-1 pr-3">{pdef?.required ? '必填' : '可选'}</td>
+                          <td className="max-w-40 break-all py-1 pr-3">
+                            {formatSchemaEnum(pdef?.enum) || '—'}
+                          </td>
                           <td className="py-1 text-text-muted">{pdef?.description ?? ''}</td>
                         </tr>
                       ))}
