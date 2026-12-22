@@ -461,6 +461,7 @@ def test_production_release_workflows_auto_deploy_verified_main_digests():
         "rag-index-worker",
         "maintenance-worker",
         "report-worker",
+        "evaluation-worker",
         "beat",
         "cs-dispatcher",
         "db-migrate",
