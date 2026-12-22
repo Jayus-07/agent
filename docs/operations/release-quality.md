@@ -26,6 +26,24 @@
 
 CI 只算本次真正执行的工作流结果；条件 SKIP 不能叫“全链路通过”。原有仓库 workflow 如缺 Python/TypeScript 定向检查，应单独排期加入而非文档中假称已有。依赖缓存与浏览器隔离遵循 [commands](commands.md)；不为一次文档更改重新下载 Chrome/Docker 镜像。
 
+### 本机 Docker 验收版本闸门（不启动服务）
+
+在共享 Compose 验收时段内，先从仓库根把目标版本与已运行容器对账。下例为 PowerShell；`HEAD` 必须是该轮要验的候选提交，不能用当前容器版本反填通过。
+
+```powershell
+$expected = git rev-parse HEAD
+python scripts/local_acceptance_preflight.py --project agent --revision $expected
+# 兼容拓扑；若 MCP 有独立版本，可追加 --expect mcp-service=<SHA>。
+python scripts/local_acceptance_preflight.py --project agent --revision $expected --mcp compat
+# 分域拓扑用 --mcp domains；会检查 mcp-knowledge、mcp-data、mcp-results 三项。
+```
+
+- 默认检查 `app`、`frontend`、`frontend-admin`。如本次验收涉及其他服务，使用 `--expect 服务=SHA` 将其加入，例如 `rag-service`；同一参数也能覆盖某个服务的默认预期版本。建议传完整 SHA；兼容旧镜像至少 7 位的 revision 标记。
+- 仅访问本机 Unix Socket 或 Windows 命名管道的 Docker，按 Compose 标签定位服务；只读取运行状态、健康、选定 OCI 标签和运行镜像 ID，不读取容器环境变量、凭据、日志、卷或数据库。失败退出码为 1（参数错误 2）。即使健康，缺标签、混版、镜像不可回退、镜像标脏或运行实例不唯一均不得进入新版验收。
+- JSON 中 `container_image_id` 是运行记录，`rollback_image_id` 仅在本机可以按该不可变 ID 查到镜像时给出。如果版本只来自遗留容器标签，会显式标成 `container-label-only`，不能证明本机还保有旧镜像。如果准备切换，另外保存可重新获取的仓库 digest（或有授权的离线制品）和对应 Compose 配置；镜像可回退不等于数据库可回退。
+- 要构建候选时，从已提交的目标工作树复用现有发布工作流中的构建入口和 OCI revision 约定，按受影响服务单独构建及打唯一 SHA 标签，不覆盖现用标签，不为此重建整栈。未提交页面修复不能以干净 `HEAD` 的 SHA 冒充正式制品。保留旧镜像与配置，验证候选/回退镜像身份后，再按授权的单槽切换流程操作并重跑此闸门。
+- 报告是取证时点的快照；它不运行浏览器、Provider、RAG、SQL、迁移或 Trace 对账，不能替代产品 E2E 或正式部署门禁。
+
 ## 3. 合并与发布
 
 1. 对照 `main` 最新 SHA、工作树状态和本 PR 变更范围；风险项按 T0–T3 补全。
