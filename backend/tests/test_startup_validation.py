@@ -320,6 +320,73 @@ class TestCheckpointerProductionFatal:
 class TestReadonlyPassword:
     """只读账号只使用显式配置；漏配时开发环境告警、生产环境阻断。"""
 
+    def test_readonly_role_migration_targets_validated_business_database(self):
+        from pathlib import Path
+
+        from scripts import init_db
+
+        migration_path = (
+            Path(__file__).resolve().parents[1]
+            / "sql"
+            / "migrations"
+            / "004_readonly_role.sql"
+        )
+        source_sql = migration_path.read_text(encoding="utf-8")
+
+        assert init_db.target_readonly_role_database(
+            source_sql, "agent_business",
+        ) == source_sql
+
+        isolated_sql = init_db.target_readonly_role_database(
+            source_sql, "CsTimeout_Business_Test",
+        )
+        assert (
+            'GRANT CONNECT ON DATABASE "CsTimeout_Business_Test" '
+            "TO agent_readonly;"
+        ) in isolated_sql
+        assert (
+            "GRANT CONNECT ON DATABASE agent_business TO agent_readonly;"
+            not in isolated_sql
+        )
+
+        with pytest.raises(ValueError, match="BUSINESS_PGDATABASE"):
+            init_db.target_readonly_role_database(
+                source_sql, 'bad_db"; DROP DATABASE agent_business;--',
+            )
+
+    def test_database_initializers_reject_invalid_business_name_before_connect(
+        self, monkeypatch,
+    ):
+        import sys
+
+        from scripts import ensure_dbs, init_db
+
+        invalid_name = 'bad_db"; DROP DATABASE agent_business;--'
+        monkeypatch.setattr(sys, "argv", ["init_db.py"])
+        monkeypatch.setattr(init_db, "load_env_file", lambda *_args: None)
+        monkeypatch.setattr(
+            init_db,
+            "connect",
+            lambda *_args, **_kwargs: pytest.fail(
+                "init_db must reject before connect"
+            ),
+        )
+        monkeypatch.setenv("BUSINESS_PGDATABASE", invalid_name)
+        monkeypatch.setenv("PG_READONLY_USER", "agent_readonly")
+        monkeypatch.setenv("PG_READONLY_PASSWORD", "test-only-placeholder")
+        assert init_db.main() == 2
+
+        monkeypatch.setattr(sys, "argv", ["ensure_dbs.py"])
+        monkeypatch.setattr(ensure_dbs, "_load_env_file", lambda *_args: None)
+        monkeypatch.setattr(
+            ensure_dbs,
+            "_connect",
+            lambda *_args, **_kwargs: pytest.fail(
+                "ensure_dbs must reject before connect"
+            ),
+        )
+        assert ensure_dbs.main() == 2
+
     @staticmethod
     def _readonly_role_state_connection(
         existing,
@@ -992,6 +1059,41 @@ class TestReadonlyPassword:
         assert events[0][2] == "093_revoke_readonly_default_password.sql"
         assert events[0][4:] == (False, "test-only-placeholder", "sql_reader")
 
+    def test_ensure_dbs_targets_configured_database_for_readonly_migration(
+        self, monkeypatch, tmp_path,
+    ):
+        from scripts import ensure_dbs, init_db
+
+        target_db = "CsTimeout_Business_Test"
+        (tmp_path / "004_readonly_role.sql").write_text(
+            "GRANT CONNECT ON DATABASE agent_business TO agent_readonly;",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(ensure_dbs, "MIGRATIONS_DIR", tmp_path)
+        monkeypatch.setenv("BUSINESS_PGDATABASE", target_db)
+        seen = []
+
+        class _Connection:
+            def rollback(self):
+                pytest.fail("valid target database must not roll back")
+
+        def _apply(_conn, filename, sql, **_kwargs):
+            seen.append((filename, sql))
+            return "applied", ""
+
+        monkeypatch.setattr(init_db, "apply_migration", _apply)
+
+        assert ensure_dbs._apply_migration(
+            _Connection(),
+            "004_readonly_role.sql",
+            password="",
+            user="agent_readonly",
+        ) == "applied"
+        assert seen == [(
+            "004_readonly_role.sql",
+            f'GRANT CONNECT ON DATABASE "{target_db}" TO agent_readonly;',
+        )]
+
     def test_ensure_dbs_reuses_shared_readonly_alignment(self, monkeypatch):
         from scripts import ensure_dbs
         from scripts import init_db
@@ -1050,7 +1152,9 @@ class TestReadonlyPassword:
         monkeypatch.setattr(
             init_db,
             "pending_readonly_authorization_migrations",
-            lambda _conn: ("083_readonly_ai_grant_scope.sql",),
+            lambda _conn, *, business_db: events.append(
+                ("pending", business_db),
+            ) or ("083_readonly_ai_grant_scope.sql",),
         )
         monkeypatch.setattr(
             init_db,
@@ -1084,8 +1188,9 @@ class TestReadonlyPassword:
         )
 
         assert result == 1
-        assert events[:3] == [
-            ("tracking",), ("heal", "sql_reader", "agent_business"), ("block", "sql_reader"),
+        assert events[:4] == [
+            ("tracking",), ("heal", "sql_reader", "agent_business"),
+            ("pending", "agent_business"), ("block", "sql_reader"),
         ]
         assert (
             "migration", "093_revoke_readonly_default_password.sql"
@@ -1108,7 +1213,9 @@ class TestReadonlyPassword:
         monkeypatch.setattr(
             init_db,
             "pending_readonly_authorization_migrations",
-            lambda _conn: (),
+            lambda _conn, *, business_db: events.append(
+                ("pending", business_db),
+            ) or (),
         )
         monkeypatch.setattr(
             init_db,
@@ -1140,6 +1247,7 @@ class TestReadonlyPassword:
 
         assert result == 0
         assert events[0] == ("tracking",)
+        assert ("pending", "agent_business") in events
         assert ("password-aligned",) in events
 
     def test_heal_missing_readonly_role_respects_tracking_table_gate(self, monkeypatch):
@@ -1153,6 +1261,7 @@ class TestReadonlyPassword:
         from scripts import init_db
 
         calls = []
+        executed_migrations = []
 
         class _Cursor:
             def __init__(self, role_exists, tracked):
@@ -1160,6 +1269,8 @@ class TestReadonlyPassword:
                 self._tracked = tracked
 
             def execute(self, query, params=None):
+                if isinstance(query, str) and "GRANT CONNECT ON DATABASE" in query:
+                    executed_migrations.append(query)
                 calls.append((query.strip().splitlines()[0][:40], params))
 
             def fetchone(self):
@@ -1199,10 +1310,36 @@ class TestReadonlyPassword:
             init_db, "checksum_of", lambda _text: "x", raising=False,
         )
         conn = _Conn(role_exists=False, tracked=True)
+        target_db = "CsTimeout_Business_Test"
         assert init_db.heal_missing_readonly_role(
-            conn, user="agent_readonly", dbname="agent_business",
+            conn, user="agent_readonly", dbname=target_db,
         ) == "healed"
         assert conn.commits == 1
+        assert len(executed_migrations) == 1
+        assert (
+            f'GRANT CONNECT ON DATABASE "{target_db}" TO agent_readonly;'
+            in executed_migrations[0]
+        )
+
+        default_conn = _Conn(role_exists=False, tracked=True)
+        assert init_db.heal_missing_readonly_role(
+            default_conn, user="agent_readonly", dbname="agent_business",
+        ) == "healed"
+        assert len(executed_migrations) == 2
+        assert (
+            "GRANT CONNECT ON DATABASE agent_business TO agent_readonly;"
+            in executed_migrations[1]
+        )
+
+        invalid_conn = _Conn(role_exists=False, tracked=True)
+        with pytest.raises(ValueError, match="BUSINESS_PGDATABASE"):
+            init_db.heal_missing_readonly_role(
+                invalid_conn,
+                user="agent_readonly",
+                dbname='bad_db"; DROP DATABASE agent_business;--',
+            )
+        assert len(executed_migrations) == 2
+
         assert any(
             "CREATE ROLE" in q or "pg_roles" in q for q, _p in calls
         )
@@ -1227,6 +1364,7 @@ class TestReadonlyPassword:
         from scripts import ensure_dbs
 
         events = []
+        target_db = "CsTimeout_Business_Test"
         monkeypatch.setattr(
             init_db,
             "block_readonly_roles_for_migrations",
@@ -1235,7 +1373,9 @@ class TestReadonlyPassword:
         monkeypatch.setattr(
             init_db,
             "pending_readonly_authorization_migrations",
-            lambda _conn: (),
+            lambda _conn, *, business_db: events.append(
+                ("pending", business_db),
+            ) or (),
         )
         monkeypatch.setattr(
             init_db,
@@ -1260,6 +1400,7 @@ class TestReadonlyPassword:
             "_ensure_readonly_password",
             lambda *_args, **_kwargs: events.append(("password-aligned",)) or "ok",
         )
+        monkeypatch.setenv("BUSINESS_PGDATABASE", target_db)
 
         result = ensure_dbs._apply_business_migrations(
             object(), password="test-only-placeholder", user="sql_reader",
@@ -1268,10 +1409,12 @@ class TestReadonlyPassword:
 
         assert result == 0
         # heal 在跟踪表之后、全部迁移之前执行；待授权迁移为空则不设屏障
-        assert events[:2] == [
-            ("tracking",), ("heal", "sql_reader", "agent_business"),
+        assert events[:3] == [
+            ("tracking",),
+            ("heal", "sql_reader", target_db),
+            ("pending", target_db),
         ]
-        assert events[2] == ("migration", "001_business_warehouse.sql")
+        assert events[3] == ("migration", "001_business_warehouse.sql")
         assert ("password-aligned",) in events
 
     def test_pending_readonly_migrations_respects_applied_and_frozen_checksums(
@@ -1323,6 +1466,67 @@ class TestReadonlyPassword:
         )
         assert init_db.pending_readonly_authorization_migrations(_Connection()) == (
             "093_revoke_readonly_default_password.sql",
+        )
+
+    def test_pending_readonly_migrations_uses_configured_database_checksum(
+        self, monkeypatch, tmp_path,
+    ):
+        from pathlib import Path
+
+        from scripts import init_db
+
+        filenames = init_db._READONLY_AUTHORIZATION_MIGRATIONS
+        migration_dir = (
+            Path(__file__).resolve().parents[1] / "sql" / "migrations"
+        )
+        source_sql = (migration_dir / "004_readonly_role.sql").read_text(
+            encoding="utf-8",
+        )
+        target_db = "CsTimeout_Business_Test"
+        target_sql = init_db.target_readonly_role_database(source_sql, target_db)
+        assert target_sql != source_sql
+
+        records = {}
+        for filename in filenames:
+            text = (
+                source_sql
+                if filename == "004_readonly_role.sql"
+                else f"-- {filename}"
+            )
+            (tmp_path / filename).write_text(text, encoding="utf-8")
+            expected = target_sql if filename == "004_readonly_role.sql" else text
+            records[filename] = (init_db.checksum_of(expected), "applied")
+        monkeypatch.setattr(init_db, "MIGRATIONS_DIR", tmp_path)
+
+        class _Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def execute(self, _query, params):
+                self.filename = params[0]
+
+            def fetchone(self):
+                return records.get(self.filename)
+
+        class _Connection:
+            def cursor(self):
+                return _Cursor()
+
+        conn = _Connection()
+        assert init_db.pending_readonly_authorization_migrations(
+            conn, business_db=target_db,
+        ) == ()
+
+        records["004_readonly_role.sql"] = (
+            init_db.checksum_of(source_sql), "applied",
+        )
+        assert "004_readonly_role.sql" in (
+            init_db.pending_readonly_authorization_migrations(
+                conn, business_db=target_db,
+            )
         )
 
     def test_migration_barrier_disables_roles_before_terminating_sessions(self):
@@ -1426,7 +1630,12 @@ class TestReadonlyPassword:
             "093_revoke_readonly_default_password.sql",
         )
         for name in migration_names:
-            (tmp_path / name).write_text("-- test migration", encoding="utf-8")
+            migration_sql = "-- test migration"
+            if name == "004_readonly_role.sql":
+                migration_sql = (
+                    "GRANT CONNECT ON DATABASE agent_business TO agent_readonly;"
+                )
+            (tmp_path / name).write_text(migration_sql, encoding="utf-8")
         monkeypatch.setattr(
             init_db,
             "discover_migrations",
@@ -1457,8 +1666,11 @@ class TestReadonlyPassword:
             ),
         )
 
-        def _apply(_conn, filename, _sql, **_kwargs):
+        migrated_sql = {}
+
+        def _apply(_conn, filename, sql, **_kwargs):
             events.append(("migration", filename))
+            migrated_sql[filename] = sql
             if filename == "083_readonly_ai_grant_scope.sql":
                 return "error", "synthetic migration failure"
             return "applied", "ok"
@@ -1478,8 +1690,13 @@ class TestReadonlyPassword:
         )
         monkeypatch.setenv("PG_READONLY_USER", "sql_reader")
         monkeypatch.setenv("PG_READONLY_PASSWORD", "test-only-placeholder")
+        monkeypatch.setenv("BUSINESS_PGDATABASE", "CsTimeout_Business_Test")
 
         assert init_db.main() == 1
+        assert migrated_sql["004_readonly_role.sql"] == (
+            'GRANT CONNECT ON DATABASE "CsTimeout_Business_Test" '
+            "TO agent_readonly;"
+        )
         assert events[0] == ("block", "sql_reader")
         assert (
             "migration", "093_revoke_readonly_default_password.sql"

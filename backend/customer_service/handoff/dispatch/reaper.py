@@ -346,6 +346,11 @@ def start_pending_timeout_ticket_summaries() -> None:
     """非阻塞地启动一次续跑；任务仍处理中时合并重复调度。"""
     global _pending_summary_scan_task
 
+    from backend.config.customer_service import CS_TIMEOUT_TICKET_SUMMARY_ENABLED
+
+    if not CS_TIMEOUT_TICKET_SUMMARY_ENABLED:
+        return
+
     if (
         _pending_summary_scan_task is not None
         and not _pending_summary_scan_task.done()
@@ -363,6 +368,11 @@ def start_pending_timeout_ticket_summaries() -> None:
 
 def start_committed_timeout_summaries(session: AsyncSession) -> None:
     """事务提交后立即尝试；持久任务由维护扫描器负责失败续跑。"""
+    from backend.config.customer_service import CS_TIMEOUT_TICKET_SUMMARY_ENABLED
+
+    if not CS_TIMEOUT_TICKET_SUMMARY_ENABLED:
+        return
+
     for job in session.info.pop(_SUMMARY_JOBS, []):
         if len(_summary_tasks) >= _MAX_SUMMARY_TASKS:
             logger.info("[Reaper] 摘要任务达到并发上限，保留工单诉求: %s", job.ticket_id)

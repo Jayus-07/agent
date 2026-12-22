@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { ApiError, request } from '@/api/client'
+import { getMyStatus } from './workspace/api'
 import TransferDialog from './workspace/TransferDialog'
 
 interface ConvSummary {
@@ -46,7 +47,24 @@ export default function ConversationsAdminPage() {
   const [loading, setLoading] = useState(true)
   const [notice, setNotice] = useState('')
   const [reassignOpen, setReassignOpen] = useState(false)
+  const [isSupervisor, setIsSupervisor] = useState(false)
   const handoffId = selected?.handoff_id
+
+  useEffect(() => {
+    let cancelled = false
+    getMyStatus()
+      .then((agent) => {
+        if (!cancelled) {
+          setIsSupervisor(agent.cs_role === 'supervisor' || agent.cs_role === 'admin')
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setIsSupervisor(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const load = useCallback(() => {
     setLoading(true)
@@ -169,36 +187,40 @@ export default function ConversationsAdminPage() {
               <button type="button" className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50" onClick={() => void forceClaim()}>
                 强制接管
               </button>
-              <button
-                type="button"
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-40"
-                disabled={!handoffId}
-                title={handoffId ? undefined : '会话尚未创建人工工单，不能重派'}
-                onClick={() => setReassignOpen(true)}
-              >
-                重派
-              </button>
-              <button
-                type="button"
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-40"
-                disabled={!handoffId}
-                onClick={() => {
-                  if (!handoffId) return
-                  request(`/api/cs/handoffs/${handoffId}/reassign`, {
-                    method: 'POST',
-                    body: JSON.stringify({ reason: 'supervisor 重新派单' }),
-                  })
-                    .then(() => {
-                      notify('已退回待接入队列')
-                      openDetail(selected.conversation_id)
-                    })
-                    .catch((err: unknown) => notify(
-                      err instanceof ApiError && err.status < 500 ? err.message : '退回队列失败',
-                    ))
-                }}
-              >
-                退回队列
-              </button>
+              {isSupervisor && (
+                <>
+                  <button
+                    type="button"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                    disabled={!handoffId}
+                    title={handoffId ? undefined : '会话尚未创建人工工单，不能重派'}
+                    onClick={() => setReassignOpen(true)}
+                  >
+                    重派
+                  </button>
+                  <button
+                    type="button"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                    disabled={!handoffId}
+                    onClick={() => {
+                      if (!handoffId) return
+                      request(`/api/cs/handoffs/${handoffId}/reassign`, {
+                        method: 'POST',
+                        body: JSON.stringify({ reason: 'supervisor 重新派单' }),
+                      })
+                        .then(() => {
+                          notify('已退回待接入队列')
+                          openDetail(selected.conversation_id)
+                        })
+                        .catch((err: unknown) => notify(
+                          err instanceof ApiError && err.status < 500 ? err.message : '退回队列失败',
+                        ))
+                    }}
+                  >
+                    退回队列
+                  </button>
+                </>
+              )}
               <button type="button" className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50" onClick={() => void closeConv()}>
                 关闭会话
               </button>

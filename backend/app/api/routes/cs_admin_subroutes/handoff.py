@@ -8,8 +8,20 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from backend.app.api.routes.cs_admin_subroutes.base import facade, logger
 from backend.app.api.routes.cs_admin_subroutes.schemas import *
+from backend.customer_service.trace import trace_customer_service_action
 
 router = APIRouter()
+
+
+def _agent_reply_client_key_scope(
+    conversation_id: str, agent_id: str, client_key: str,
+) -> str:
+    """把客户端操作键按会话和坐席隔离，并避免原键进入持久账本。"""
+    import hashlib
+
+    material = "\0".join((conversation_id, agent_id, client_key))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
 
 @router.get("/handoff/queue", response_model=HandoffQueueResponse)
 async def get_handoff_queue(
@@ -257,9 +269,19 @@ async def claim_conversation(conversation_id: str, body: ClaimRequest, request: 
 
     try:
         from backend.customer_service._db_loop import run_sync
-        return await facade._async_claim(
-            conversation_id, agent_id, tenant_id, run_sync
-        )
+        with trace_customer_service_action(
+            "agent_claim",
+            session_id=conversation_id,
+            rejected_exceptions=(BusinessRuleError,),
+        ) as action_trace:
+            result = await facade._async_claim(
+                conversation_id, agent_id, tenant_id, run_sync
+            )
+            action_trace.set_output(
+                handoff_state=result.get("handoff_state"),
+                already_claimed=result.get("already_claimed", False),
+            )
+            return result
     except HTTPException:
         raise
     except BusinessRuleError as e:
@@ -284,9 +306,119 @@ async def post_agent_message(conversation_id: str, body: AgentMessageRequest, re
 
     try:
         from backend.customer_service._db_loop import run_sync
-        return await facade._async_agent_message(
-            conversation_id, agent_id, tenant_id, body.content.strip(), run_sync
+        from backend.shared.idempotency import (
+            IdempotencyConflict,
+            IdempotencyUnavailable,
+            SideEffectOutcomeUnknown,
+            run_idempotent_operation_for_identity,
         )
+        from starlette.concurrency import run_in_threadpool
+
+        with trace_customer_service_action(
+            "agent_reply",
+            session_id=conversation_id,
+            rejected_exceptions=(IdempotencyConflict,),
+        ) as action_trace:
+            headers = getattr(request, "headers", {})
+            has_client_key = headers.get("Idempotency-Key") is not None
+            client_key = ""
+            if has_client_key:
+                from backend.app.api.deps import require_idempotency_key
+
+                client_key = require_idempotency_key(request)
+
+            content = body.content.strip()
+            if client_key and tenant_id:
+                from backend.app.api.identity import resolve_identity
+
+                identity = resolve_identity(request)
+                if (
+                    not identity.authenticated
+                    or not identity.user_id
+                    or identity.tenant_id != tenant_id
+                ):
+                    raise HTTPException(403, detail="坐席租户身份不匹配")
+
+                def _persist_reply_once() -> dict:
+                    """在现有客服事务中落消息和 outbox，再缓存可重放结果。"""
+                    import concurrent.futures
+
+                    try:
+                        response = run_sync(
+                            facade._async_agent_message(
+                                conversation_id,
+                                agent_id,
+                                tenant_id,
+                                content,
+                                run_sync,
+                                trace_id=action_trace.trace_id,
+                            ),
+                            cancel_on_timeout=True,
+                        )
+                    except concurrent.futures.TimeoutError as exc:
+                        raise SideEffectOutcomeUnknown(
+                            "坐席回复落库桥超时，副作用终态未知"
+                        ) from exc
+                    # 正文由本次已校验请求重建，不写入幂等账本结果。
+                    return {
+                        "message_id": response.message_id,
+                        "sender_type": response.sender_type,
+                        "created_at": response.created_at,
+                    }
+
+                result = await run_in_threadpool(
+                    run_idempotent_operation_for_identity,
+                    "cs_agent_message_send",
+                    {
+                        "conversation_id": conversation_id,
+                        "agent_id": agent_id,
+                        "content": content,
+                    },
+                    _persist_reply_once,
+                    tenant_id=identity.tenant_id,
+                    actor_id=identity.user_id,
+                    client_key=_agent_reply_client_key_scope(
+                        conversation_id, agent_id, client_key,
+                    ),
+                )
+                reused = (
+                    action_trace.record.tags.get("idempotency.reused") == "true"
+                )
+                action_trace.set_output(
+                    message_id=result["message_id"],
+                    reused=reused,
+                )
+                return AgentMessageResponse(
+                    message_id=result["message_id"],
+                    sender_type=result["sender_type"],
+                    content=content,
+                    created_at=result["created_at"],
+                )
+
+            # 未升级的旧客户端和无租户服务通道保持原请求语义。
+            response = await facade._async_agent_message(
+                conversation_id,
+                agent_id,
+                tenant_id,
+                content,
+                run_sync,
+                trace_id=action_trace.trace_id,
+            )
+            action_trace.set_output(message_id=response.message_id, reused=False)
+            return response
+    except IdempotencyConflict as exc:
+        raise HTTPException(
+            409,
+            detail={
+                "code": "IDEMPOTENCY_CONFLICT",
+                "message": "该回复操作标识已被使用或仍在处理中，请稍后重试",
+            },
+        ) from exc
+    except IdempotencyUnavailable as exc:
+        raise HTTPException(
+            503,
+            detail="幂等控制面暂不可用，已拒绝发送回复",
+        ) from exc
     except HTTPException:
         raise
     except Exception as e:
@@ -552,7 +684,12 @@ async def _async_claim(
 
 
 async def _async_agent_message(
-    conversation_id: str, agent_id: str, tenant_id: str | None, content: str, run_sync,
+    conversation_id: str,
+    agent_id: str,
+    tenant_id: str | None,
+    content: str,
+    run_sync,
+    trace_id: str | None = None,
 ):
     from datetime import datetime, timezone
 
@@ -598,7 +735,10 @@ async def _async_agent_message(
 
         mgr = MessageManager(db)
         msg = await mgr.save_human_agent_message(
-            conversation_id, content, sender_id=agent_id
+            conversation_id,
+            content,
+            sender_id=agent_id,
+            trace_id=trace_id,
         )
 
         # 提交前捕获字段（session expire_on_commit=False，此处为防御式快照）

@@ -4,7 +4,7 @@
 // 受理/转派语义简化为状态流转：processing → pending_user/resolved/closed；
 // 走 /cs/tickets/admin/*（supervisor 闸，agent 视角 403 显式提示）。
 import { useCallback, useEffect, useState } from 'react'
-import { request } from '@/api/client'
+import { ApiError, request } from '@/api/client'
 
 interface Ticket {
   ticket_id: string
@@ -43,22 +43,35 @@ export default function TicketsAdminPage() {
   const [selected, setSelected] = useState<Ticket | null>(null)
   const [resolution, setResolution] = useState('')
   const [loading, setLoading] = useState(true)
+  const [initialLoadComplete, setInitialLoadComplete] = useState(false)
   const [forbidden, setForbidden] = useState(false)
+  const [loadError, setLoadError] = useState(false)
+  const [transitioning, setTransitioning] = useState(false)
   const [notice, setNotice] = useState('')
 
-  const load = useCallback(() => {
+  const load = useCallback(async () => {
     setLoading(true)
     setForbidden(false)
+    setLoadError(false)
     const params = new URLSearchParams({ limit: '100' })
     if (status) params.set('status', status)
     if (type) params.set('type', type)
-    request<{ items: Ticket[] }>(`/api/cs/tickets/admin/list?${params}`)
-      .then((data) => setItems(data.items ?? []))
-      .catch(() => {
-        setItems([])
-        setForbidden(true)
-      })
-      .finally(() => setLoading(false))
+    try {
+      const data = await request<{ items: Ticket[] }>(`/api/cs/tickets/admin/list?${params}`)
+      const nextItems = data.items ?? []
+      setItems(nextItems)
+      setSelected((current) =>
+        current ? nextItems.find((ticket) => ticket.ticket_id === current.ticket_id) ?? null : null,
+      )
+    } catch (error) {
+      setItems([])
+      setSelected(null)
+      if (error instanceof ApiError && error.status === 403) setForbidden(true)
+      else setLoadError(true)
+    } finally {
+      setLoading(false)
+      setInitialLoadComplete(true)
+    }
   }, [status, type])
 
   useEffect(() => {
@@ -71,6 +84,8 @@ export default function TicketsAdminPage() {
   }
 
   const transition = async (ticket: Ticket, next: string) => {
+    if (transitioning) return
+    setTransitioning(true)
     try {
       const updated = await request<Ticket>(`/api/cs/tickets/admin/${ticket.ticket_id}`, {
         method: 'PATCH',
@@ -80,9 +95,64 @@ export default function TicketsAdminPage() {
       setResolution('')
       setItems((prev) => prev.map((t) => (t.ticket_id === ticket.ticket_id ? updated : t)))
       if (selected?.ticket_id === ticket.ticket_id) setSelected(updated)
-    } catch {
-      notify('流转失败：状态机不允许或无权限')
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 403) {
+        setItems([])
+        setSelected(null)
+        setForbidden(true)
+        return
+      }
+      notify(
+        error instanceof ApiError && error.status === 409
+          ? '工单状态已变化，正在刷新最新状态'
+          : '流转未完成，正在刷新最新状态',
+      )
+      await load()
+    } finally {
+      setTransitioning(false)
     }
+  }
+
+  if (!initialLoadComplete && loading) {
+    return <div className="p-6 text-sm text-slate-500" role="status">正在确认工单权限…</div>
+  }
+
+  if (forbidden) {
+    return (
+      <div className="flex h-full items-center justify-center bg-slate-50 p-6">
+        <section className="max-w-md rounded-xl border border-slate-200 bg-white p-6 text-center shadow-sm" role="alert">
+          <h2 className="text-base font-semibold text-slate-900">无权管理工单</h2>
+          <p className="mt-2 text-sm leading-6 text-slate-600">
+            当前账号没有工单管理权限或访问范围，筛选和处理操作已隐藏。可从左侧进入工作台或会话管理；如需工单权限，请联系管理员核对账号角色。
+          </p>
+          <button
+            type="button"
+            className="mt-4 rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
+            onClick={() => void load()}
+          >
+            重新检查权限
+          </button>
+        </section>
+      </div>
+    )
+  }
+
+  if (loadError && !loading) {
+    return (
+      <div className="flex h-full items-center justify-center bg-slate-50 p-6">
+        <section className="max-w-md rounded-xl border border-slate-200 bg-white p-6 text-center" role="alert">
+          <h2 className="text-base font-semibold text-slate-900">工单暂时加载失败</h2>
+          <p className="mt-2 text-sm leading-6 text-slate-600">请检查连接后重试。此错误不代表账号权限已改变。</p>
+          <button
+            type="button"
+            className="mt-4 rounded-lg bg-slate-900 px-3 py-1.5 text-xs text-white hover:bg-slate-700"
+            onClick={() => void load()}
+          >
+            重试
+          </button>
+        </section>
+      </div>
+    )
   }
 
   return (
@@ -101,9 +171,6 @@ export default function TicketsAdminPage() {
           <option value="complaint">投诉</option>
           <option value="refund">退款</option>
         </select>
-        {forbidden && (
-          <span className="text-[11px] text-slate-400">工单管理需要 supervisor 权限（当前账号不可见）</span>
-        )}
       </div>
       <div className="flex min-h-0 flex-1">
         <div className="min-h-0 w-1/2 overflow-auto bg-white">
@@ -160,21 +227,21 @@ export default function TicketsAdminPage() {
                   />
                   <div className="mt-2 flex flex-wrap gap-2">
                     {selected.status === 'open' && (
-                      <button type="button" className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] text-white hover:opacity-90" onClick={() => void transition(selected, 'processing')}>
+                      <button type="button" disabled={transitioning} className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] text-white hover:opacity-90 disabled:cursor-wait disabled:opacity-50" onClick={() => void transition(selected, 'processing')}>
                         受理
                       </button>
                     )}
                     {selected.status === 'processing' && (
-                      <button type="button" className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] text-slate-600 hover:bg-slate-50" onClick={() => void transition(selected, 'pending_user')}>
+                      <button type="button" disabled={transitioning} className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] text-slate-600 hover:bg-slate-50 disabled:cursor-wait disabled:opacity-50" onClick={() => void transition(selected, 'pending_user')}>
                         等待用户响应
                       </button>
                     )}
                     {['processing', 'pending_user'].includes(selected.status) && (
-                      <button type="button" className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] text-white hover:opacity-90" onClick={() => void transition(selected, 'resolved')}>
+                      <button type="button" disabled={transitioning} className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] text-white hover:opacity-90 disabled:cursor-wait disabled:opacity-50" onClick={() => void transition(selected, 'resolved')}>
                         标记解决
                       </button>
                     )}
-                    <button type="button" className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] text-slate-600 hover:bg-slate-50" onClick={() => void transition(selected, 'closed')}>
+                    <button type="button" disabled={transitioning} className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] text-slate-600 hover:bg-slate-50 disabled:cursor-wait disabled:opacity-50" onClick={() => void transition(selected, 'closed')}>
                       关闭
                     </button>
                   </div>

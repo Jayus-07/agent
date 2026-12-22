@@ -16,8 +16,27 @@ from backend.customer_service.dispatch.service import (
     HandoffResult,
 )
 from backend.memory.database import MemoryDatabaseUnavailable
+from backend.observability.tracer import trace_collector
 
 PATH = "/cs/conversations/conv-1/handoff"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_action_traces(monkeypatch):
+    finished = []
+    trace_collector.clear_for_test()
+
+    def _finish(record, *_args, **_kwargs):
+        finished.append(record)
+        trace_collector.bind(None)
+
+    monkeypatch.setattr(
+        trace_collector,
+        "finish",
+        _finish,
+    )
+    yield finished
+    trace_collector.clear_for_test()
 
 
 @pytest.fixture
@@ -141,6 +160,7 @@ def test_service_ownership_errors_are_mapped(
     client,
     app,
     monkeypatch,
+    _isolate_action_traces,
     error,
     status_code,
 ):
@@ -154,9 +174,13 @@ def test_service_ownership_errors_are_mapped(
     response = client.post(PATH, headers={"Idempotency-Key": "request-1"})
 
     assert response.status_code == status_code
+    assert len(_isolate_action_traces) == 1
+    assert _isolate_action_traces[0].spans[-1].status == "rejected"
 
 
-def test_database_failure_returns_503(client, app, monkeypatch):
+def test_database_failure_returns_503(
+    client, app, monkeypatch, _isolate_action_traces,
+):
     _install_identity(app, _identity())
 
     async def fake_service(**_kwargs):
@@ -167,6 +191,8 @@ def test_database_failure_returns_503(client, app, monkeypatch):
     response = client.post(PATH, headers={"Idempotency-Key": "request-1"})
 
     assert response.status_code == 503
+    assert len(_isolate_action_traces) == 1
+    assert _isolate_action_traces[0].spans[-1].status == "error"
 
 
 def test_database_failure_during_session_dependency_returns_503(monkeypatch):
@@ -202,6 +228,7 @@ def test_success_response_contains_handoff_contract(
     client,
     app,
     monkeypatch,
+    _isolate_action_traces,
     reused,
 ):
     _install_identity(app, _identity())
@@ -221,6 +248,19 @@ def test_success_response_contains_handoff_contract(
         "total_deadline_at": "2026-09-20T12:00:00+00:00",
         "reused": reused,
     }
+    assert len(_isolate_action_traces) == 1
+    trace = _isolate_action_traces[0]
+    assert trace.session_id == "conv-1"
+    assert any(
+        span.metrics.get("action") == "handoff_request"
+        and span.output == {
+            "outcome": "success",
+            "handoff_id": "HANDOFF-1",
+            "handoff_state": "waiting_human",
+            "reused": reused,
+        }
+        for span in trace.spans
+    )
 
 
 def test_main_router_registers_user_handoff_route():

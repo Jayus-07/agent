@@ -328,11 +328,19 @@ class TestGetConversationTraces:
         fake_store = {
             "trace-1": {"id": "trace-1", "question": "q1", "duration_ms": 100},
             "trace-2": {"id": "trace-2", "question": "q2", "duration_ms": 200},
+            "trace-action": {
+                "id": "trace-action",
+                "workflow_name": "customer_service_action",
+                "duration_ms": 40,
+            },
         }
 
         class MockStore:
             def get(self, tid):
                 return fake_store.get(tid)
+
+            def list_ids_by_session_id(self, _session_id):
+                return ["trace-action"]
 
         monkeypatch.setattr(
             "backend.observability.trace_store.get_trace_store",
@@ -343,7 +351,7 @@ class TestGetConversationTraces:
         assert resp.status_code == 200
         data = resp.json()
         assert data["conversation_id"] == "conv-001"
-        assert len(data["traces"]) == 2
+        assert len(data["traces"]) == 3
 
     def test_missing_trace_skipped(self, client, monkeypatch):
         """If trace_store.get returns None, that trace is skipped."""
@@ -362,6 +370,9 @@ class TestGetConversationTraces:
                 if tid == "trace-1":
                     return {"id": "trace-1", "question": "q1", "duration_ms": 100}
                 return None
+
+            def list_ids_by_session_id(self, _session_id):
+                return []
 
         monkeypatch.setattr(
             "backend.observability.trace_store.get_trace_store",
