@@ -218,7 +218,14 @@ done
 [ "$code" = "200" ] || { echo "[release][FATAL] app 未恢复健康"; exit 1; }
 
 echo "== 5. Release Gate（13 门冒烟）=="
-if (cd backend && PYTHONPATH=".." python scripts/verify_release_gate.py --password "${RELEASE_PASSWORD:?需设置 RELEASE_PASSWORD（e2e_domain 口令）}"); then
+RELEASE_GATE_ARGS=(
+  --password "${RELEASE_PASSWORD:?需设置 RELEASE_PASSWORD（e2e_domain 口令）}"
+)
+if [ "$MCP_TOPOLOGY" = "domains" ]; then
+  # 旧兼容服务在 Gate 前保留作回退；Gate 仍只检查目标三域。
+  RELEASE_GATE_ARGS+=(--allow-legacy-mcp-during-transition)
+fi
+if (cd backend && PYTHONPATH=".." python scripts/verify_release_gate.py "${RELEASE_GATE_ARGS[@]}"); then
   rc=0
 else
   rc=$?
@@ -240,4 +247,29 @@ for service in "${INACTIVE_MCP_SERVICES[@]}"; do
     }
   fi
 done
+
+if [ "$MCP_TOPOLOGY" = "domains" ]; then
+  echo "== 7. 核对切换后的严格 MCP 拓扑 =="
+  running_services="$(docker compose ps --services --status running)" || {
+    echo "[release][FATAL] 无法核对切换后的 MCP 服务状态"; exit 1;
+  }
+  active_mcp_services="$(printf '%s\n' "$running_services" | python -c '
+import sys
+
+wanted = {"mcp-service", "mcp-knowledge", "mcp-data", "mcp-results"}
+print(" ".join(sorted(wanted.intersection(sys.stdin.read().splitlines()))))
+')" || {
+    echo "[release][FATAL] 无法整理切换后的 MCP 服务清单"; exit 1;
+  }
+  expected_mcp_services="mcp-data mcp-knowledge mcp-results"
+  if [ "$active_mcp_services" != "$expected_mcp_services" ]; then
+    echo "[release][FATAL] 切换后的 MCP 拓扑不符合严格要求：${active_mcp_services:-none}"
+    if docker compose --profile mcp-domains up -d mcp-service; then
+      echo "[release] 已重新启动兼容 MCP，保留回退入口"
+    else
+      echo "[release][FATAL] 无法重新启动兼容 MCP，需要人工恢复入口"
+    fi
+    exit 1
+  fi
+fi
 exit 0

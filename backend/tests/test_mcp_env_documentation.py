@@ -1,4 +1,6 @@
 import importlib.util
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,14 @@ _PRODUCTION_ENV_VALIDATOR = importlib.util.module_from_spec(
     _PRODUCTION_ENV_VALIDATOR_SPEC,
 )
 _PRODUCTION_ENV_VALIDATOR_SPEC.loader.exec_module(_PRODUCTION_ENV_VALIDATOR)
+_OAUTH_SECRET_HELPER_PATH = ROOT / ".github/scripts/ensure_mcp_oauth_secret.py"
+_OAUTH_SECRET_HELPER_SPEC = importlib.util.spec_from_file_location(
+    "ensure_mcp_oauth_secret", _OAUTH_SECRET_HELPER_PATH,
+)
+assert _OAUTH_SECRET_HELPER_SPEC is not None
+assert _OAUTH_SECRET_HELPER_SPEC.loader is not None
+_OAUTH_SECRET_HELPER = importlib.util.module_from_spec(_OAUTH_SECRET_HELPER_SPEC)
+_OAUTH_SECRET_HELPER_SPEC.loader.exec_module(_OAUTH_SECRET_HELPER)
 
 
 def _write_valid_production_env(path: Path, overrides: dict[str, str] | None = None):
@@ -29,10 +39,13 @@ def _write_valid_production_env(path: Path, overrides: dict[str, str] | None = N
         "MCP_PROTOCOL_AUTH_MODE": "oauth",
         "TOOL_APPROVAL_MODE": "required",
         "COMPOSE_PROFILES": "mcp-domains",
-        "MCP_OAUTH_ISSUER_URL": "https://id.example.test",
-        "MCP_OAUTH_INTROSPECTION_URL": "https://id.example.test/introspect",
+        "MCP_OAUTH_ISSUER_URL": "https://platform.example.test",
+        "MCP_OAUTH_INTROSPECTION_URL": (
+            "https://platform.example.test/api/auth/oauth/introspect"
+        ),
         "MCP_OAUTH_CLIENT_ID": "mcp-resource-server",
-        "MCP_OAUTH_CLIENT_SECRET": "test-secret",
+        "MCP_OAUTH_CLIENT_SECRET": "test-resource-server-secret-32chars-minimum",
+        "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS": "900",
         "MCP_EGRESS_ALLOWLIST": "internal-api.example.test",
         "MCP_OAUTH_RESOURCE_URL_KNOWLEDGE": (
             "https://mcp.example.test/mcp/domains/knowledge"
@@ -135,16 +148,19 @@ def test_production_mcp_template_matches_oauth_and_domain_release_requirements()
         "MCP_OAUTH_INTROSPECTION_URL",
         "MCP_OAUTH_CLIENT_ID",
         "MCP_OAUTH_CLIENT_SECRET",
+        "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS",
         "MCP_EGRESS_ALLOWLIST",
     )
     for name in required_names:
         assert f"{name}=" in production_env
 
     assert "MCP_PROTOCOL_AUTH_MODE=oauth" in production_env
+    assert "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS=900" in production_env
     assert "TOOL_APPROVAL_MODE=required" in production_env
     assert "COMPOSE_PROFILES=mcp-domains" in production_env
     assert "MCP_ALLOWED_HOSTS=" in production_env
     assert "生产预检要求下方三个域资源 URL" in production_env
+    assert "Agent Platform 的本地账号登录就是 MCP 授权来源" in production_env
     assert "export COMPOSE_PROFILES=mcp-domains" in deployment_guide
     assert "--profile mcp-domains build app rag-service mcp-knowledge mcp-data mcp-results" in deployment_guide
     domain_start = (
@@ -188,6 +204,61 @@ def test_production_preflight_rejects_broad_domain_oauth_scope(tmp_path, domain)
     )
 
 
+def test_production_preflight_requires_platform_local_oauth_endpoints(tmp_path):
+    env_file = _write_valid_production_env(
+        tmp_path / "env.production",
+        {
+            "MCP_OAUTH_ISSUER_URL": "https://platform.example.test/tenant",
+            "MCP_OAUTH_INTROSPECTION_URL": "https://id.example.test/introspect",
+        },
+    )
+
+    errors = _PRODUCTION_ENV_VALIDATOR.validate_production_env(env_file)
+
+    assert "MCP_OAUTH_ISSUER_URL must be the Agent Platform site root" in errors
+    assert any(
+        error.startswith("MCP_OAUTH_INTROSPECTION_URL must use the local endpoint")
+        for error in errors
+    )
+
+
+def test_production_preflight_keeps_oauth_secret_separate_and_token_short_lived(tmp_path):
+    env_file = _write_valid_production_env(
+        tmp_path / "env.production",
+        {
+            "JWT_SECRET": "same-secret-value-that-is-long-enough-to-trigger-separation",
+            "MCP_OAUTH_CLIENT_SECRET": (
+                "same-secret-value-that-is-long-enough-to-trigger-separation"
+            ),
+            "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS": "7200",
+        },
+    )
+
+    errors = _PRODUCTION_ENV_VALIDATOR.validate_production_env(env_file)
+
+    assert "MCP_OAUTH_CLIENT_SECRET must be separate from JWT_SECRET" in errors
+    assert (
+        "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS must be between 60 and 3600" in errors
+    )
+
+
+def test_production_preflight_rejects_issuer_ttl_above_resource_server_limit(tmp_path):
+    env_file = _write_valid_production_env(
+        tmp_path / "env.production",
+        {
+            "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS": "1800",
+            "MCP_OAUTH_MAX_TOKEN_TTL_SECONDS": "900",
+        },
+    )
+
+    errors = _PRODUCTION_ENV_VALIDATOR.validate_production_env(env_file)
+
+    assert (
+        "MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS must not exceed "
+        "MCP_OAUTH_MAX_TOKEN_TTL_SECONDS"
+    ) in errors
+
+
 def test_production_preflight_accepts_fine_grained_domain_oauth_scopes(tmp_path):
     env_file = _write_valid_production_env(
         tmp_path / "env.production",
@@ -213,3 +284,96 @@ def test_production_preflight_rejects_foreign_domain_oauth_scopes(tmp_path):
         "MCP_OAUTH_REQUIRED_SCOPES_DATA must not contain scopes for other MCP domains"
         in errors
     )
+
+
+def test_first_production_release_generates_oauth_service_secret_once(tmp_path):
+    env_file = tmp_path / "env.production"
+    env_file.write_text(
+        "JWT_SECRET=platform-jwt-secret\nMCP_OAUTH_CLIENT_SECRET=\n",
+        encoding="utf-8",
+    )
+
+    assert _OAUTH_SECRET_HELPER.ensure_mcp_oauth_secret(env_file) is True
+    first_secret = _PRODUCTION_ENV_VALIDATOR.dotenv_values(env_file)[
+        "MCP_OAUTH_CLIENT_SECRET"
+    ]
+    assert len(first_secret) >= 32
+    assert first_secret != "platform-jwt-secret"
+
+    assert _OAUTH_SECRET_HELPER.ensure_mcp_oauth_secret(env_file) is False
+    assert (
+        _PRODUCTION_ENV_VALIDATOR.dotenv_values(env_file)["MCP_OAUTH_CLIENT_SECRET"]
+        == first_secret
+    )
+
+
+def test_oauth_secret_provisioning_rejects_duplicate_secret_settings(tmp_path):
+    env_file = tmp_path / "env.production"
+    env_file.write_text(
+        "MCP_OAUTH_CLIENT_SECRET=\nMCP_OAUTH_CLIENT_SECRET=\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="duplicate MCP OAuth secret keys"):
+        _OAUTH_SECRET_HELPER.ensure_mcp_oauth_secret(env_file)
+
+
+def test_oauth_secret_provisioning_rejects_duplicate_settings_even_when_populated(tmp_path):
+    env_file = tmp_path / "env.production"
+    env_file.write_text(
+        "MCP_OAUTH_CLIENT_SECRET=first-secret-value\n"
+        "MCP_OAUTH_CLIENT_SECRET=second-secret-value\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="duplicate MCP OAuth secret keys"):
+        _OAUTH_SECRET_HELPER.ensure_mcp_oauth_secret(env_file)
+
+
+def test_oauth_secret_helper_never_prints_generated_secret(tmp_path, monkeypatch, capsys):
+    env_file = tmp_path / "env.production"
+    env_file.write_text("JWT_SECRET=platform-jwt-secret\n", encoding="utf-8")
+    monkeypatch.setattr(
+        _OAUTH_SECRET_HELPER.sys,
+        "argv",
+        ["ensure_mcp_oauth_secret.py", str(env_file)],
+    )
+
+    assert _OAUTH_SECRET_HELPER.main() == 0
+
+    secret = _PRODUCTION_ENV_VALIDATOR.dotenv_values(env_file)[
+        "MCP_OAUTH_CLIENT_SECRET"
+    ]
+    output = capsys.readouterr()
+    assert secret not in output.out + output.err
+    assert "service secret created" in output.out
+
+
+def test_oauth_secret_provisioning_rejects_symbolic_links(tmp_path):
+    env_file = tmp_path / "env.production"
+    target = tmp_path / "target.env"
+    target.write_text("MCP_OAUTH_CLIENT_SECRET=existing-secret\n", encoding="utf-8")
+    try:
+        env_file.symlink_to(target)
+    except (NotImplementedError, OSError):
+        pytest.skip("当前系统不允许创建测试符号链接")
+
+    with pytest.raises(ValueError, match="regular file"):
+        _OAUTH_SECRET_HELPER.ensure_mcp_oauth_secret(env_file)
+
+    assert target.read_text(encoding="utf-8") == (
+        "MCP_OAUTH_CLIENT_SECRET=existing-secret\n"
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="只在 POSIX 上检查 Unix 文件权限")
+def test_oauth_secret_provisioning_sets_private_file_permissions(tmp_path):
+    env_file = tmp_path / "env.production"
+    env_file.write_text(
+        "MCP_OAUTH_CLIENT_SECRET=existing-secret-value\n", encoding="utf-8",
+    )
+    env_file.chmod(0o644)
+
+    assert _OAUTH_SECRET_HELPER.ensure_mcp_oauth_secret(env_file) is False
+
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
