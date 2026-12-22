@@ -485,6 +485,26 @@ export function safeRedirectPath(
   return target;
 }
 
+/** MCP OAuth 登录后必须整页跳转，才能跟随授权端返回给客户端的 303。 */
+export function isMcpOAuthAuthorizationRedirect(target: string): boolean {
+  const pathname = target.split(/[?#]/, 1)[0];
+  return pathname === "/api/auth/oauth/authorize";
+}
+
+/** 登录成功后统一选择 SPA 导航或 OAuth 所需的整页跳转。 */
+export function navigateAfterLogin(
+  target: string | null | undefined,
+  replace: (path: string) => void,
+  assign: (path: string) => void,
+): void {
+  const destination = safeRedirectPath(target, "/agent");
+  if (isMcpOAuthAuthorizationRedirect(destination)) {
+    assign(destination);
+    return;
+  }
+  replace(destination);
+}
+
 /** 兼容只记账号的流程，例如首次登录需要先修改临时密码 */
 export function saveUsername(username: string): void {
   if (!isBrowser()) return;

@@ -2,15 +2,17 @@
 
 ## 当前状态
 
-- 状态：进行中
+- 状态：`PAUSED`（代码已提交并推送至 PR #615；实机验收与生产发布未完成，见文末 2026-12-20 接手收尾）
 - 范围收敛：项目现行 ADR-0011 规定平台 MCP 只提供 Streamable HTTP、不开放 stdio；因此未把图片中“若使用 stdio 则日志必须走 stderr”的条件规则扩展成额外客户端桥。该规则已在 ADR-0016 和安全数据处理规范中保留为未来新增 stdio 时的强制要求。
-- 日期：2026-12-03（最新复核）
+- 日期：2026-12-20（接手收尾；上一次实质复核为 2026-12-06）
 - 工作树：`C:\Users\wh\.codex\worktrees\mcp-enterprise-hardening\agent`
-- 分支：`feat/mcp-enterprise-governance-full`
-- 起始基线：`d947438adb6d10062e1645131b64261443457154`；当前任务 HEAD 与 `origin/main` 已同步到 `090baf867097`。
-- 主工作树状态：`D:\Program Files\workplace\agent` 上有 27 项未跟踪内容；本任务未移动、清理或修改这些内容。
-- Docker：最近一次只读复核时共享 `agent` 项目仍为 13 个运行容器，Windows 可用内存约 2.92 GiB；本轮未启动、停止、重建容器。`agent-app-1` 由客服派单工作树管理，未触碰。`agent-mcp-service-1` 先前由本任务工作树源码构建，镜像 `sha256:08f5ef2f09893d41048b29d7d2fbac4312302b2d52b20b8dc59c2ec264e7d877` 曾健康且 `tools/list` 返回 11 个工具；这是当时 MCP 服务的本地证据，不代表当前 app 镜像包含最新 Planner 改动，也不代表发布或生产验收。
-- Worktree 生命周期审计（2026-12-03，续工复核）退出码 0：任务工作树有 121 个已修改文件、47 个未跟踪文件和 165 个忽略项，均保留；主工作树 tracked 修改为 0、原有 27 项未跟踪内容仍保留；其他在用 Worktree 未清理。当前任务未提交、未合并。
+- 分支：`codex/mcp-prod-idp-source-check`
+- 起始基线：`d947438adb6d10062e1645131b64261443457154`；分支已于 2026-12-20 合入远端 `origin/main=8b8903dcc5952ab503a72231f31bb87ccc707802`（合并提交 `3d39aca`，不含收尾记录提交时领先 15、落后 0；合入前 HEAD 为 `34312c79bb8ecf87395917ec26df80969a69a2c3`）。
+- 主工作树状态：`D:\Program Files\workplace\agent` 在 2026-12-20 收尾检查时已无未提交或未跟踪内容（2026-12-06 记为 27 项未跟踪）；本任务未移动、清理或修改这些内容。
+- Docker：共享 `agent` 项目在 2026-12-20 只读核对时为 16 个运行容器（2026-12-06 为 13 个），承载 enterprise-p0 与评测候选的服务；宿主可用内存约 2.08 GiB。本批次未启动隔离或共享容器，也未连接数据库；共享服务仍由其他工作树共同使用，未重建或重启。
+- Worktree 生命周期（以下为 2026-12-06 的审计，工作区现状已被文末 2026-12-20 记录取代）：不刷新远端的 `scripts/worktree_lifecycle.ps1 -Action Audit` 退出 0；目标工作树为 `[DIRTY_OR_IGNORED]`，含 40 个已修改文件、5 个未跟踪文件和 169 个忽略文件。结束时带 `-RefreshRemote` 的审计因 GitHub 连接重置而 `BLOCKED`（HTTP/1.1 重试仍失败），使用的是上次成功刷新到的远端引用。其他工作树和主工作树均未清理或修改。
+- 本任务工作树 branch/HEAD：`codex/mcp-prod-idp-source-check` / `d1d05fd`（2026-12-20 推送）。2026-12-20 起：全部改动已提交并推送到 PR #615，标题与说明已更新为实际内容；未合并 main，未部署。
+- 身份范围：用户明确只以本项目为准。仓库有飞书、企业微信、钉钉可选 SSO 接入代码，但本地和项目生产数据库的既有只读记录中配置/启用数均为 0；这表示项目当前没有可用的公司统一登录入口。MCP OAuth 已改为复用项目本地账号和会话；历史记录里的“真实 IdP”是早期待办，现由本地 OAuth 隔离验收与生产专用账号验收取代。没有检索或要求任何项目外系统/凭据。
 
 ## 代码事实盘点
 
@@ -43,7 +45,7 @@
 - Prepare 的确认预览沿 ToolResult/Skill/直接调用结果传到请求方，展示操作预览、编号和确认步骤；确认 ID 不写入模型工具参数。
 - 新增[Tool 写操作确认协议](../../contracts/tool-confirmation-protocol.md)，并更新 Tool/Skill 开发规范、幂等运维手册和 ADR-0016。审批/确认与 MCP 动态治理测试纳入 `rag_smoke.yml`。
 - 把 MCP Schema/action/幂等定向用例加进 `.github/workflows/rag_smoke.yml` 的免费离线回归清单。
-- 标准 MCP OAuth 资源服务器已校验 issuer/audience/scope/期限/用户/租户 claim，并把身份绑定进现有授权上下文；生产代码要求 OAuth，API Key 仅用于开发。动态连接的 OBO/token exchange 已实现请求作用域令牌绑定、HTTPS/白名单/SSRF 与短过期限制；Agent 长任务另有独立加密凭证表，跨 Worker 时按原 JWT 到期和会话撤销状态限制；真实 IdP 交换仍待环境凭据实测。
+- 标准 MCP OAuth 资源服务器已校验 issuer/audience/scope/期限/用户/租户 claim，并把身份绑定进现有授权上下文；生产代码要求 OAuth，API Key 仅用于开发。动态连接的 OBO/token exchange 已实现请求作用域令牌绑定、HTTPS/白名单/SSRF 与短过期限制；Agent 长任务另有独立加密凭证表，跨 Worker 时按原 JWT 到期和会话撤销状态限制。目标上游的令牌交换仍需按目标系统契约单独验收，不依赖或假设公司统一登录系统。
 - 标准 MCP 输出裁剪/结果引用和结构化可修复错误已覆盖协议边界；结果引用只允许原用户/租户读取。分页、过期、跨用户拒绝等有定向测试。
 - 标准 Server 已按真实能力拆为 `knowledge`（RAG）、`data`（SQL）、`results`（分页）；`MCP_SERVER_DOMAIN` 负责启动期选择，最多 15 工具守卫拒绝超限目录。Compose 提供 `mcp-domains` profile，APISIX 为每域配置工具入口和 OAuth 元数据路径；OAuth resource URL 与域不匹配时服务拒绝启动。
 - APISIX 对 MCP 入口实施 IP 级请求数和并发保护；每个 OAuth `tools/call` 再经认证控制面 Redis 执行跨域共享的租户滑动窗口限流（默认 300 次/60 秒），租户键为哈希值；生产/预发 Redis 不可用时 fail-closed。
@@ -64,7 +66,15 @@
 
 ## 当前阶段与下一步
 
-PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `main`（merge commit `a91b3d6`）；离线基准函数修复、回归测试和任务记录经 PR #613 合并为 `d0bb0d6`。PR #613 的 `scan`、`Evaluation V2 Contract`、`RAG PR Smoke` 和 `actionlint` 检查通过，付费真实 API 评测按规则跳过。当前 `main` 为 `d0bb0d6`，后续验收工作在 `codex/mcp-enterprise-prod-acceptance` 继续；生产与真实 Provider 验收未完成。
+用户确认身份范围只有项目 `D:\Program Files\workplace\agent`，不查找项目外的登录系统。仓库提供飞书、企业微信、钉钉三种可选 SSO 接入；本地数据库和项目生产数据库的既有只读记录均为 0 配置、0 启用，因此项目当前没有已接通的公司统一登录入口。MCP OAuth 复用平台账号和 HttpOnly 登录会话；若项目以后启用现有 SSO，也会绑定到同一平台用户、租户和会话。`JWT_SECRET` 仍只签平台自己的登录令牌，MCP 内部 introspection 服务密钥单独生成和保管。
+
+本任务分支 `codex/mcp-prod-idp-source-check` 的 HEAD 为 `94e4b76`，与当前 main (`a1cf6cd`) 共同祖先为 `55afeda`，领先 4、落后 3 个提交；使用 HTTP/1.1 已成功刷新远端，Git 合并树预检无冲突，但尚未合并或变基。现有 PR #615 仍打开，标题和说明只覆盖旧的 IdP 配置盘点；不另开重复 PR。改动尚未提交，也未部署。本地 Git 状态和 PR 状态已分别核实，任务改动和主目录原有内容均保留。
+
+GitHub 生产工作流 #47491173153 已于 2026-12-05 结束为 `cancelled`，目标为 main `a004fe2`；本任务改动不在该镜像中。本任务没有批准、取消或修改该工作流，也没有修改生产环境。
+
+本机最新复验：OAuth/APISIX/日志/发布门禁/CI 合同等 10 个相关测试文件 `152 passed`；前端登录专项 `frontend/src/lib/authCredentials.test.ts` 为 `18 passed`，TypeScript `--noEmit` 和 Next.js 生产构建通过。新增 `.github/workflows/frontend-main.yml`，主站前端改动会自动运行上述检查。另有两个隔离 PostgreSQL 集成测试通过，覆盖真实授权码流程和并发刷新/撤销。Python 语法、聚焦 Ruff 和 `git diff --check` 通过。隔离数据库确认迁移 160 已应用、4 张 OAuth 表和 10 个索引存在。非数据库后端测试把 PostgreSQL/Redis 指向不可用的本机端口；pytest 通用启动/收尾守卫因此记录数据库连接提示，但退出码为 0。前端依赖按锁文件安装到当前工作树，lockfile 未改。临时数据库与 Redis 已清理；共享开发栈仍为 13 个容器，没有用其数据库或生产环境做本次测试。
+
+本轮补强生产 OAuth 内部密钥准备：已配置的密钥保持不变，但每次受保护发布都会把 `.env.production` 权限收紧为 `0600`；首次生成仍在同目录原子替换，符号链接文件拒绝处理。现有离线 CI 已包含密钥 helper 测试。本机 `backend/tests/test_mcp_env_documentation.py` 最新结果为 `15 passed, 2 skipped`，Ruff 通过；两个跳过项分别是 Windows 无法创建测试符号链接和 POSIX 文件权限断言。Linux CI 仍需执行这两个平台边界。测试收尾守卫按显式 `PGHOST=127.0.0.1, PGPORT=1` 连接失败，无共享数据库访问；未改动生产文件。
 
 - Router 实际路由评测为 29/29 条工具路由 Top-3 命中；另有 18/47 正向样本走澄清或固定流程，不能据此推断线上端到端成功率。真实 Provider Selector 准确率和工具执行成功率仍未实测。
 - 2026-12-04 本地 MCP 上下文离线基准曾因引用已改名的 Planner 函数失败；修正调用并新增回归测试后，`py_compile`、`ruff check` 和定向测试 4 项通过，基准完整运行。当前授权目录 16 个工具，未超过 20 项搜索阈值，Schema 估算节省 0%；合成 24/32/100 项目录估算节省 85.67%/86.98%/88.42%。合成 1000 行结果首屏 20 项，初始响应估算节省 97.89%，50 页可完整还原 1000 项。报告计数器为 calibrated estimated；基准未调用 Router 或 Provider，不能替代线上真实用量验收。报告保存在 `D:\tmp\mcp_context_eval_20261204_after-fix.json`。
@@ -73,7 +83,7 @@ PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `mai
 - 本机真实 Provider 评测未运行，因为它会发起真实模型请求，并把用量写入共享 PostgreSQL `localhost:5433/agent_memory`；CI 按仓库规则跳过付费 API 评测。实测需安排有隔离用量账本和费用边界的环境。
 - 2026-12-04 再次尝试正式 Codex Security diff scan：目标主工作树 setup 明确识别为非裸 Git worktree，且 `reviewChangesSupported=true`，精确范围 `4f77031..a91b3d6` 有效；但启动仍返回 `Review changes requires a non-bare Git worktree with a resolvable HEAD.`，没有 scan ID 或报告，正式差异扫描仍未完成。CI `scan` 不能替代正式扫描。当前账号 Daybreak 权限未获授权，受保护结果可能不可见。
 
-下一步按顺序推进：身份沿用公司现有已获批 IdP，不新建或另行选型 IdP；有权限的目标环境负责人需在部署工作流默认读取的 `/opt/agent/.env.production` 中配置 `COMPOSE_PROFILES=mcp-domains`、`MCP_PROTOCOL_AUTH_MODE=oauth`、`TOOL_APPROVAL_MODE=required`、有效 HTTPS issuer/introspection、OAuth client ID/secret、knowledge/data/results 三个 HTTPS resource URL、匹配 IdP 的 audience/scope，以及精确的 `MCP_EGRESS_ALLOWLIST`。不要把 client secret 发到聊天。配置完成后再批准生产部署工作流。部署后验收 knowledge/data/results 三域、Gate 13、真实 IdP 用户/租户授权与 OBO、跨域租户限流、审计/Trace、4C8G 容量及回滚。真实 Provider Selector 与 Token 节省测量需在隔离用量账本和明确费用边界下执行；正式 Codex Security diff scan 仍需等扫描器提供可用入口。
+剩余任务按顺序是：先完成代码差异复核与 PR #615 的 CI/Review；按仓库交付规则确认后提交并更新现有 PR；CI 和审查通过后，通过受保护的 production 发布流程运行预检并部署。部署后再验收三个 MCP 域、Gate 13、项目本地账号的专用用户/租户授权、限流、审计/Trace、4C8G 峰值和回滚。真实 Provider Selector 付费评测需在隔离用量账本和明确费用边界下执行；正式 Codex Security diff scan 当前工具无法启动，保持 `UNVERIFIED`。上游 OBO 只在具体上游信任本地签发方并支持 token exchange 时验收；不作为公司统一登录的替代品或本地 MCP OAuth 的前置条件。
 
 ## 历史续工记录（截至 2026-12-03）
 
@@ -140,7 +150,7 @@ PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `mai
 - 用本 worktree 的 APISIX 3.13.0 配置做独立在线路由 smoke 时发现 8 条 MCP 路由误用 `proxy-rewrite.headers.set.Host`：无 Key 请求因鉴权先行返回 401，带 Key 后服务因收到客户端 Host 返回 421。已按 APISIX 插件契约改为顶层 `proxy-rewrite.host`，并在 `backend/tests/api/test_apisix_b4_direct_routes.py` 增加 8 条路由配置守卫（该文件已在 `rag_smoke` 清单）。定向测试 4 passed。
 - 使用隔离 Compose 项目 `mcp-enterprise-hardening-smoke`（独立网络、宿主端口 19080、MCP 每实例 512 MB、无共享数据库）复测后，默认 `/mcp`、knowledge/data/results 三个域路径均通过真实 APISIX 转发，分别只发现 6/3/2/1 个工具；所有路由 tools/list 返回 200。该 smoke 只使用开发 API Key，不验证生产 OAuth、租户授权、共享 Redis 限流或业务工具执行；临时容器/网络已按项目规则停止并移除，镜像保留供本任务后续复测。
 - 使用第二套隔离 Compose 配置验证 knowledge 域 OAuth discovery：经 APISIX 访问 `/.well-known/oauth-protected-resource/mcp/domains/knowledge` 返回配置中的 resource 与 issuer；未带 Bearer 调用域 MCP 返回 401，并包含 `WWW-Authenticate`。测试使用占位 issuer，不请求真实 IdP，因此真实令牌 introspection、scope 拒绝和 OBO/token exchange 仍未验证；该临时 Compose 容器与网络已停止并移除。
-- 补充 OAuth 协议边界回归：错误 audience/scope、非法 tenant claim、错误 issuer 的 introspection 结果均必须在 `tools/call` 返回 401，且工具执行计数与租户限流计数均为 0。`D:/Python/python.exe -m pytest backend/tests/test_mcp_oauth.py -q`：20 passed in 20.23s；退出时测试辅助的 `TaskService.ensure_schema` 因本机 PostgreSQL 未配置密码记录 PoolTimeout，因此该结果只作为 OAuth 协议测试证据，不代表数据库验收。该 OAuth 测试文件已纳入 `rag_smoke`；TASK 与运维发布清单已补充“协议拒绝必须发生在工具/租户限流之前”的验收条件。真实 IdP introspection/OBO 仍待环境验收。
+- 补充 OAuth 协议边界回归：错误 audience/scope、非法 tenant claim、错误 issuer 的 introspection 结果均必须在 `tools/call` 返回 401，且工具执行计数与租户限流计数均为 0。`D:/Python/python.exe -m pytest backend/tests/test_mcp_oauth.py -q`：20 passed in 20.23s；退出时测试辅助的 `TaskService.ensure_schema` 因本机 PostgreSQL 未配置密码记录 PoolTimeout，因此该结果只作为 OAuth 协议测试证据，不代表数据库验收。该 OAuth 测试文件已纳入 `rag_smoke`；TASK 与运维发布清单已补充“协议拒绝必须发生在工具/租户限流之前”的验收条件。此后续已改为项目本地 OAuth 授权服务器；生产用户/租户授权仍待专用账号验收，上游 OBO 仅在具体上游支持受信任令牌交换时单独验收，项目外 IdP 不作为前置条件。
 - 为消除 OAuth 协议验证的 SDK 版本差异，把同一测试文件挂载到现有隔离 smoke 镜像运行；镜像核心依赖为 MCP 1.30.0 / FastMCP 3.4.10 / Pydantic 2.14.1，结果 `20 passed in 27.97s`。该 smoke 镜像未安装 Git，按测试配置显式使用 `RAG_EVAL_NO_ISOLATION=1`；OAuth 用例不读取评测数据，仓库以只读挂载，临时容器已自动移除。结束时仅有预期的 `TaskService.ensure_schema` 无数据库 PoolTimeout。此结果验证锁定版 MCP 协议依赖，不代表官方 Dockerfile 全锁构建、数据库验收或真实 IdP 验收。
 - 按 [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693.html) 收紧动态 MCP OBO：登记时必须提供显式 scope；交换请求固定申请 access-token 类型；响应必须有 `issued_token_type=access_token`、Bearer 与不超过 1 小时的 TTL；Bearer 值按 [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html) token 字符集过滤；IdP 若返回 scope，必须是申请 scope 的子集，否则 fail-closed。补充缺 scope、缺/错误签发类型、过宽 scope、非法 Bearer 和合法缩窄 scope 测试；更新 Tool/Skill 开发规范与 ADR-0016。
 - OBO 定向测试与 MCP 管理 API：`D:/Python/python.exe -m pytest backend/tests/test_mcp_delegation.py backend/tests/api/test_admin_mcp_api.py -q`，41 passed in 21.54s；`TaskService.ensure_schema` 因本机 PostgreSQL 未配置密码记录 PoolTimeout，不作为数据库证据。
@@ -163,7 +173,7 @@ PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `mai
 - 新增测试覆盖 all/knowledge/data/results 默认值、分域显式覆盖、禁止回退到通用 scope，以及错误域 scope 在工具执行和租户限流之前被拒绝。
 - `D:/Python/python.exe -X utf8 -m pytest backend/tests/test_mcp_oauth.py -q`：22 passed in 20.64s。使用锁定核心依赖的 `mcp-enterprise-hardening:worktree-smoke` 镜像再次运行同文件：22 passed in 31.46s，容器退出码 0。两次测试退出阶段的 `TaskService.ensure_schema` 因本机 PostgreSQL 未配置密码产生 PoolTimeout；该组测试不覆盖数据库验收。
 - 使用 `.env.example` 临时生成工作树 `.env` 后执行 `docker compose --profile mcp-domains config --quiet`，配置解析通过；Compose 提示示例未设置可选 `REDIS_PASSWORD`。临时 `.env` 已按路径核实并删除，工作树中不存在 `.env`。没有启动或重建共享开发栈。
-- `git diff --check` 通过；OAuth 测试通过同时覆盖了代码语法。真实 IdP introspection、生产令牌及官方 Dockerfile 全锁构建/受影响服务健康检查仍未验证。
+- `git diff --check` 通过；OAuth 测试通过同时覆盖了代码语法。当时生产令牌及官方 Dockerfile 全锁构建/受影响服务健康检查仍未验证；“真实 IdP introspection”待办已由后续项目本地 OAuth 授权实现取代。
 
 ### 外部 MCP 目录分页与 Schema 预算（2026-11-30）
 
@@ -306,7 +316,7 @@ PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `mai
 ### 生产发布门禁补充 MCP 检查（2026-12-02）
 
 - 核对发现现有生产 Release Gate 覆盖登录、跨租户任务访问、业务链路、Worker、Provider 和观测，但没有 MCP 协议入口验收。新增 Gate 13：读取当前 Compose 中正在运行的 `mcp-service`/分域服务，经 APISIX 拉取每个活动入口的 OAuth protected-resource 元数据，并与生产配置的 issuer/resource URL 精确比对；随后不带 Bearer 和平台 API Key 请求 `tools/list`，要求返回 401，且 `WWW-Authenticate` 中的元数据 URL 主机和路径必须与该入口配置的 resource URL 一致。
-- Gate 13 只做元数据读取和匿名工具目录请求，不调用业务工具、不接触生产租户数据、不需要长期令牌。生产发布工作流仅把 issuer/resource 公开 URL 注入临时权限为 0600 的 Release Gate 环境文件；OAuth client ID/secret 不传给 Gate，临时文件执行前删除。真实令牌的 scope、用户/租户授权、工具输出和业务调用仍由隔离测试与 IdP 验收覆盖。
+- Gate 13 只做元数据读取和匿名工具目录请求，不调用业务工具、不接触生产租户数据、不需要长期令牌。生产发布工作流仅把 issuer/resource 公开 URL 注入临时权限为 0600 的 Release Gate 环境文件；OAuth client ID/secret 不传给 Gate，临时文件执行前删除。真实令牌的 scope、用户/租户授权、工具输出和业务调用由隔离测试与后续生产专用账号验收覆盖；项目外 IdP 不作为前置条件。
 - 将 `scripts/release.sh`、Release Gate 文案、生产运维说明和本任务验收矩阵更新为 13 门；将 Gate 主流程 smoke 与 readiness 用例加入 `rag_smoke.yml`，并扩展生产工作流契约测试，确认发布只透传公开 URL、不透传 OAuth client secret。
 - 定向验证：Release Gate readiness/smoke `27 passed`；生产发布工作流契约 `1 passed`；相关 Python `py_compile` 和 Ruff 通过；`rag_smoke.yml`、`deploy-production.yml` YAML 解析通过。pytest 公共清理钩子因本机 PostgreSQL 无密码配置打印 PoolTimeout/认证错误，但测试通过，未连接生产数据库。
 - 当前任务分支未提交、未发布，故 Gate 13 尚未在生产运行；生产实际路由、真实 IdP 元数据与生产配置的逐项比对仍待后续经 PR 与已审批发布流程验证。当前宿主可用内存约 1.55 GB，低于项目 2 GB 门槛，本轮未启动容器或重建镜像。
@@ -1151,4 +1161,173 @@ PR #610 的代码、配置、测试和架构/开发文档改造已合并到 `mai
 - 生产仍只有单体 `agent-mcp-service-1`，没有 knowledge/data/results 三个域服务，Gate 13 不通过。`/data` 约 5.2 GiB 可用；四个新镜像去重后的压缩层约 1.02 GiB，解压后占用尚未测量。发布前还需核实磁盘余量及 4C8G 峰值容量，不能把单时点资源数据当成容量通过证据。
 - 本机真实 Provider Selector 评测未运行：评测会发起真实模型请求，并把调用用量写入本机共享 PostgreSQL `localhost:5433/agent_memory` 的用量账本（当前 `OBS_ANALYTICS_ENABLED=true`）；为避免共享账本污染和未核定的真实调用费用，没有在本机执行。PR CI 按仓库规则跳过付费真实 API 评测，因此真实 Provider 的选择效果、报告 token 与上下文节省比例仍为 `UNVERIFIED`。
 - 正式 Codex Security 差异扫描仍为 `UNVERIFIED`：针对提交范围 `4f77031..a91b3d6`，扫描设置检查已确认工作树、HEAD 和基线有效，但正式启动仍返回 `Review changes requires a non-bare Git worktree with a resolvable HEAD.`，没有生成 scan ID 或报告。当前账号 Daybreak 权限未开通，提示受保护扫描结果可能无法显示；它不替代或否定启动错误。CI 的 `scan` 检查不替代该正式差异扫描。
-- 下一步由有权限的目标环境负责人沿用公司现有已获批 IdP，把 OAuth/OIDC 地址、client 凭据和三个域资源 URL 写入服务器安全配置（不新建或采购 IdP），并补齐审批、分域和精确出站主机配置；之后通过现有 `.github/workflows/deploy-production.yml` 的 `agent-production-deploy` self-hosted Runner 执行预检，获 `production` 环境批准后再部署。部署后核对磁盘/峰值预算，完成分域部署后的 Gate 13、真实用户/租户授权与回滚验收。真实 Provider 用量评测也需转到有隔离账本和费用边界的环境执行。以上前置未满足前，生产部署及完整验收保持 `BLOCKED` / `UNVERIFIED`，不得报告为通过。
+- 本段的 2026-12-04 后续计划已被 2026-12-05 的范围确认取代：本任务只以当前项目为身份来源，不查找或等待项目外的公司 IdP。生产仍需按受保护发布流程补齐项目本地 OAuth 配置、分域服务、出站白名单、Gate 13、容量和回滚验收；未实际完成的项目保持 `UNVERIFIED`，不报告为通过。真实 Provider 用量评测仍需隔离账本和明确费用边界。
+
+### 管理员入口确认及生产 IdP 配置源复核（2026-12-04）
+
+- 更正前次权限判断：低权限 SSH 账号无法读取配置或访问 Docker，但本次通过现有 root 运维入口完成了只读核对；管理员权限可用，未创建新账号或密钥。
+- 只检查配置项名称和是否有值，没有读取或记录任何凭据值。生产 `/opt/agent/.env.production` 缺少 `COMPOSE_PROFILES`、`MCP_PROTOCOL_AUTH_MODE`、`TOOL_APPROVAL_MODE`、`MCP_ALLOWED_HOSTS`、OAuth issuer/introspection/client ID/client secret、通用及 knowledge/data/results 资源 URL 和 `MCP_EGRESS_ALLOWLIST`；`MCP_OAUTH_*` 配置项数量为 0。
+- 生产配置中的 `JWT_ISSUER` 是项目内部值 `agent-platform`；源码确认 Java auth-service 已退役，平台现由本地模块签发 HS512 JWT。生产数据库 `agent_memory` 的 `auth.sso_provider_configs` 有 0 条记录；该表只支持飞书、企业微信、钉钉扫码登录。当前应用没有已配置、可直接复用的外部 IdP/OAuth 客户端；这不证明公司外部没有获批 IdP，只说明本次核查可访问的生产配置、数据库和 GitHub 仓库/环境里没有找到其连接资料。不得把项目 JWT 密钥当成 IdP 或 OAuth 客户端凭据。
+- 本机主工作树及验收工作树的 `.env` 和本机 `.env.bak` 也没有 MCP OAuth/SSO 客户端配置；只发现项目 JWT/Gateway 参数和本地飞书告警 webhook。模板里的 MCP OAuth issuer/introspection/client ID/client secret 均为空占位。未读取任何密钥值。
+- GitHub `production` 环境及仓库级配置中未发现 OAuth 配置变量或客户端密钥。这是 2026-12-04 的历史盘点；用户随后明确本任务只以项目为范围，因此不再从外部取得 IdP/client 凭据。项目本地 OAuth 配置和内部服务密钥按本仓库发布说明处理。
+- 部署工作流 `47323261642` 的镜像摘要校验通过，`Deploy selected images` 仍等待 `production` 环境审批且没有执行步骤。本次没有批准工作流，也没有修改生产配置或重启服务。
+- 生产主机只读资源核对：总内存约 7.8 GiB、可用约 3.8 GiB；`/data` 可用约 5.5 GiB、使用率 91%。运行 20 个容器，仅有单体 `agent-mcp-service-1`，没有 knowledge/data/results 分域服务，Gate 13 未通过。以上是当前点位和拓扑证据，不是峰值容量验收。
+- 本次没有触发部署工作流的正式预检；宿主 `/opt/agent` 部署目录没有仓库预检脚本，宿主 Python 也缺少 `python-dotenv`。已完成的脱敏字段核对足以确认 MCP 必需配置缺失；正式预检仍须由部署 Runner 在配置补齐后执行。不得为此在生产主机安装依赖或绕过工作流门禁。
+- 当前身份方案不再依赖项目外 IdP。生产配置由项目本地 OAuth 授权服务提供；获批发布仍须先通过 Runner 预检，再按 `production` 环境审批部署。部署后继续验收三个 MCP 域健康、Gate 13、专用用户/租户授权、限流/审计/Trace、4C8G 峰值与回滚。真实 Provider 付费评测仍须在隔离账本和费用边界下另行执行。
+
+### 身份来源范围确认与凭据边界（2026-12-05）
+
+- 用户确认本任务只处理项目 `D:\Program Files\workplace\agent`；如果项目中没有公司统一登录入口，就按“本项目没有可接入的公司统一登录”处理，不继续查找项目外系统，也不要求用户提供外部账号或密钥。
+- 身份沿用项目现有账号、登录会话和用户权限。`JWT_SECRET` 继续只用于平台自己的 HS512 登录令牌；它不是 MCP introspection 凭据，也不会被复制、轮换或当成公司统一登录密钥。
+- `MCP_OAUTH_CLIENT_SECRET` 是 MCP 域服务调用本平台 introspection 端点的内部服务凭据，与用户登录身份无关。项目已有受保护发布脚本会在服务器配置中生成/保留它；文档不记录明文。无需为不存在的公司 IdP 虚构或生成 OAuth 凭据。
+- 对上游系统的用户委托（OBO）仅在上游确实信任本平台签发方并支持令牌交换时单独验收；否则按已审核的受限服务身份处理，不作为本地 MCP OAuth 或本任务完成的前置条件。
+
+### 项目内登录能力与 MCP OAuth 方案调整（2026-12-05）
+
+本节取代前文“需要公司统一登录/IdP 配置才能继续”的后续计划。前文保留的是当时调查和判断记录；当前实施范围只认本项目，不再等待项目外登录系统。
+
+- 用户确认本任务只有项目 `D:\Program Files\workplace\agent` 可作为身份来源；后续不再等待或要求查找项目外的统一登录入口。
+- 项目已有本地账号登录和 JWT 签发：`backend/security/local_jwt.py` 用 `JWT_SECRET` 签发 HS512 访问令牌，`iss=agent-platform`、有效期默认 30 分钟，并带用户、租户、角色、会话/JTI 信息。但它没有 MCP 所需的 OAuth 授权码/PKCE、授权服务器发现、资源 audience 和 scope。
+- 补充核对后更正“项目内没有统一登录入口”的说法：仓库已有可选的飞书、企业微信、钉钉扫码登录，配置按租户保存在 `auth.sso_provider_configs`，由登录页只展示已启用项。当前 worktree 的 `.env` 没有这些提供方配置；对正在运行的项目 PostgreSQL 仅执行只读计数，结果为已配置 0 条、启用 0 条。因此当前本地环境没有启用企业登录；这不代表生产数据库的配置状态。MCP OAuth 沿用平台登录会话，密码登录或项目以后启用的 SSO 都走同一身份绑定链路。
+- 当前 `mcp_servers/oauth.py` 是资源服务器验证器：要求外部 issuer、RFC 7662 introspection URL、客户端 ID 和客户端密钥；项目没有对应的 OAuth 授权服务器端点。故把 `JWT_SECRET` 填进 `MCP_OAUTH_CLIENT_SECRET` 不能接通，轮换它也不会补上缺少的协议端点。
+- 项目内最小可行方向是复用现有用户登录和会话，在现有应用中增加 MCP 所需的 OAuth 授权码 + PKCE 与发现端点，并签发带资源 audience、域 scope、用户/租户和会话约束的短期令牌；MCP 域服务按本地可信签发方验证令牌及会话撤销。无需另部署独立身份服务，也不轮换现有 `JWT_SECRET`。
+- 这会把原先“接入公司现有 IdP”的验收前提改为“Agent Platform 本地登录作为 MCP 授权签发方”。对上游系统的 OBO 仍只有在上游信任该签发方并支持 token exchange 时才能验收；否则按受限服务身份处理，不冒称用户委托。
+
+### 项目本地 MCP OAuth 授权实现与复核（2026-12-05）
+
+- 已在现有 API 应用内增加本地 OAuth 授权码 + PKCE、动态公共客户端注册、用户同意、短期不透明令牌、刷新轮换、撤销和 introspection；身份沿用 HttpOnly 登录 Cookie 与原账号、租户、会话。新增迁移 160 并登记到记忆库；授权令牌只存哈希，资源服务 introspection 使用单独随机服务密钥，该密钥不代表用户身份，也不替代 `JWT_SECRET`。
+- 生产配置预检与发布前 Gate 13 已改为核对项目本地 issuer、同源 introspection 和本地授权发现端点；首次受保护发布只在服务器配置文件中生成并保留内部 introspection 服务密钥，不读取或记录明文到任务文档。
+- OAuth 登录跳转只回到本站 `/login`。应用访问日志、APISIX stdout/Redis 审计日志隐藏登录与授权查询参数，应用容器关闭 Uvicorn 原始请求行日志，防止 `state` 和 PKCE 参数被另一条默认日志记录。
+- 已用隔离 PostgreSQL 16 和 Redis 实际跑通本地账号登录、授权同意、PKCE 换令牌、用户/租户绑定、introspection 和整组撤销；并发刷新/撤销的数据库 advisory lock 回归也通过。两项数据库测试的测试记录均已清理。
+- 初次 OAuth/APISIX/配置和日志定向测试 `31 passed`；最新覆盖范围与结果见本文件“当前阶段与下一步”。`py_compile`、聚焦 Ruff 和 `git diff --check` 均通过。pytest 收尾守卫的 embedding 绑定提示及 Windows asyncio transport 清理警告不影响测试退出码。另一次数据库初始化的只读账号连通性检查曾因临时测试账号口令不匹配退出 1；迁移本身在数据库台账中为 `applied`，OAuth 表及端点流程已单独验证，不把该初始化命令记作整体通过。
+- 上游 OBO 只有在相应上游信任本地签发方且支持 token exchange 时才适用；否则记录为受限服务身份，不作为项目本地登录改造的前置条件。
+- 定向验证：授权服务、生产配置校验、Gate 13、APISIX 路由、迁移登记、访问日志等 7 组测试 `101 passed`；`py_compile` 通过，聚焦 Ruff 通过，`git diff --check` 通过。该组 pytest 把 PostgreSQL 指向 `127.0.0.1:1`，结束钩子连接超时并记录错误；没有连接共享数据库。
+- 另用本任务创建的隔离 PostgreSQL 16 和 Redis 容器复核：`160_mcp_local_oauth_authorization_server.sql` 状态为 `applied`；4 张 OAuth 表、56 个表约束和 10 个索引存在。验证后先确认客户端、授权请求、授权码、令牌和测试用户均为 0 条，再停止并移除本任务的两个容器及网络。共享 `agent` 栈仍为 13 个运行容器，没有连接共享数据库或生产。
+- Codex Security 差异扫描因工具无法识别此 Git worktree 而未创建扫描：setup 提示重新选择未提交改动，启动返回“requires a non-bare Git worktree with a resolvable HEAD”；没有 scan ID 或报告，正式安全复核保持 `UNVERIFIED`。本轮已重点人工复核授权和日志链路，但未覆盖全差异，不能替代正式扫描。
+- 最终复验的 `deploy-production.yml` YAML 语法解析通过；本机未安装 `actionlint`，因此 GitHub Actions 专用静态 lint 未执行。
+- 当前改动仍在任务 worktree、尚未提交；后续按仓库流程核对当前 PR/CI 和完整差异后再交付，不另建重复 PR。生产尚未部署；受保护预检、获批发布、三域 Gate 13、生产专用用户/租户授权、峰值容量及回滚仍为 `UNVERIFIED`。本地验证不能替代生产验收。
+
+### 项目 SSO 接入核对与 MCP OAuth 登录回跳修复（2026-12-05）
+
+- 本仓库提供飞书、企业微信、钉钉的可选扫码登录代码，但这只是接入能力，不等于公司登录已经接通。当前本地 PostgreSQL 的租户配置为 0 条、启用 0 条；项目生产 PostgreSQL 的既有只读记录（2026-12-04）同样为 `auth.sso_provider_configs` 0 条。因此截至这两次项目内检查，没有已配置可用的公司统一登录入口；没有查找项目外的身份系统或凭据。MCP OAuth 绑定项目本地账号和登录会话；若以后在项目中启用现有 SSO，也沿用这条身份链路。
+- 补上 SSO 回调登录成功后的 MCP OAuth 回跳：密码登录和 SSO 回调统一调用 `navigateAfterLogin`；授权端点使用整页导航以接收 OAuth 303 响应，普通站内页面仍使用 SPA 导航，危险回跳仍回退到 `/agent`。
+- 登录页和 SSO 回调均配置并测试 `Referrer-Policy: no-referrer`、`Cache-Control: no-store`，避免转发或缓存 URL 中的一次性授权参数。前端定向测试 `18 passed`，`npx tsc --noEmit` 通过，Next.js 生产构建成功；按 Dockerfile 的 standalone 启动方式本机运行后，两个页面均返回 HTTP 200 且带上述两个响应头；页面引用的 8 个 JS bundle 也全部返回 200。临时服务已停止，构建改写的 `next-env.d.ts` 已按构建前状态恢复，未改依赖锁文件。
+- 未重建共享 Docker 前端：`agent-frontend-1` 当前标签指向另一工作树 `D:\Program Files\workplace\agent-cs-mobile-card-stack`。为避免覆盖该会话的运行服务，本轮使用本任务代码的 standalone 构建做隔离运行验证；共享栈仍为 13 个容器且未被本轮修改。按项目交付门禁，目标 Docker 镜像重建与容器健康仍标记 `UNVERIFIED`。
+- 人工复核部署工作流时确认：`deploy-production.yml` 的 deploy job 显式设置 `COMPOSE_PROFILES=mcp-domains`，Gate 13 进程能继承该值并按三域拓扑验收；仅把部分配置导出到临时运行环境文件不会造成拓扑误判，无需额外改发布代码。
+- 当前未提交快照的正式 Codex Security diff scan setup 要求重新选择 Git 改动，直接启动仍返回 `Review changes requires a non-bare Git worktree with a resolvable HEAD`；没有 scan ID 或报告。正式差异安全审查保持 `UNVERIFIED`，本轮的源码定向复核不替代它。
+
+### 项目生产配置模板核对与身份范围确认（2026-12-05）
+
+- 用户再次明确只以 `D:\Program Files\workplace\agent` 项目为范围；项目中若没有已配置的公司统一登录，就按没有处理，不再到项目外找入口或凭据。
+- 只检查版本库中的 `部署/prod-4c8g/env.production` 配置项是否留空，没有读取或记录密钥值。模板中协议模式、部署 profile 和 OAuth client ID 已填写；issuer、introspection 地址、knowledge/data/results 资源 URL、`MCP_EGRESS_ALLOWLIST` 留空。内部 `MCP_OAUTH_CLIENT_SECRET` 留空是预期行为，受保护的生产发布会生成并保存它。
+- 这是项目模板的状态，不代表服务器当前 `.env.production`；线上实际值仍须由受保护发布预检确认。当前没有修改生产配置、访问项目外身份系统或生成公司 IdP 凭据。
+
+### 发布切换门禁修复与验收边界补齐（2026-12-05）
+
+- 代码复核发现从兼容 `mcp-service` 切到三域时，旧服务必须保留到 Gate 后作回退，但原 Gate 又要求切换前运行服务恰好为三个域，发布会因此自我阻断。现将 Gate 默认严格行为保留；发布脚本仅在切换窗口显式允许旧兼容服务与三域共存，Gate 仍逐个验收目标三域。Gate 通过后脚本停止旧服务并核对运行中 MCP 恰好为 knowledge/data/results；最终拓扑不符时发布失败并尝试恢复兼容服务。
+- 同步更新 Release Gate、MCP 运维手册、4C8G 部署手册和任务验收说明。手册现在区分默认严格门禁与短暂切换模式，并明确本地 OAuth 的 canonical issuer 必须是浏览器和 MCP 客户端均可访问的同一个 HTTPS 地址；服务器内网 Gate 不能代替公网登录/同意/回跳验收。
+- 幂等复核确认动态 MCP 子键目前按请求键、工具、操作和参数生成；相同输入的重放使用现有 PostgreSQL 持久账本并拦截未知结果。不同参数定义为新操作，前次结果未知时必须先查上游业务状态。账本没有自动过期规则，因此本轮不直接替换子键算法，以免已存的长期记录失配；如果今后要改成逻辑步骤 ID，需要先设计能兼容既有账本键的迁移。
+- 实际验证：Gate 与发布脚本两份完整定向测试 `40 passed`；生产环境文档契约、动态 MCP 幂等子键及运行时重放/未知结果四组定向测试 `21 passed, 2 skipped`；Python `py_compile`、聚焦 Ruff、`scripts/release.sh` 的 Bash 语法检查和 `git diff --check` 通过。Pytest 收尾钩子访问 `127.0.0.1:1` 超时是刻意隔离配置；两组测试都没有连接共享 PostgreSQL 或生产。
+- 当前 PR #615 的远端检查针对较早快照，不能覆盖此工作树的未提交差异；本轮没有提交、推送、合并、重启或部署。正式 Codex Security 差异扫描工具仍未给出 scan ID/报告，状态为 `UNVERIFIED`。生产受保护预检、审批发布、三域 Gate 13、公网 OAuth 用户/租户 canary、4C8G 峰值与回滚仍未验收；生产配置模板中的 issuer、三个 resource URL、出站精确 Host 也仍是待发布环境填写项，不得当成现网已经配置。
+
+### 远端主线与现有 PR 状态复核（2026-12-05）
+
+- 上次成功刷新后的 `origin/main=7d88a9a410da0650e53bac60388ac0ab002a35bb`；任务分支远端 HEAD 与本机 HEAD 都是 `94e4b76490e5f5045941d11270ee2a52a66543cf`，相对 main 落后 4 个、领先 4 个提交。main 新增 PR #620–#623。本轮结束刷新连接被 GitHub 重置，未确认之后是否又有新提交。
+- PR #615 仍为 open，远端标题和说明只覆盖旧的 IdP 盘点，远端变更列表仍只有 3 个文档文件；最新 PR 查询为 `mergeable=true`。本轮 `gh pr checks` 因无法连接 GitHub GraphQL 超时，未取得新检查状态。此前 RAG PR Smoke (`47420624428`) 与 secret-scan (`47420624369`) 只针对远端 HEAD `94e4b76`；本地 40 个已修改文件和 5 个新文件没有进入这些检查，不能引用为当前差异的 CI 通过证据。
+- 生产自托管 Runner `agent-production-hk` 当前在线且空闲；发布工作流使用受保护 `production` 环境、要求 `RELEASE_PASSWORD`，并部署已验证的镜像摘要。当前本地差异尚未进入发布镜像，因此没有触发生产工作流，避免验收旧远端版本。
+- main 新增的 4 个提交尚未同步；对 `origin/main=7d88a9a` 与任务 HEAD 的最新 `git merge-tree --write-tree` 预演未发现已提交历史冲突。该预演不包含未提交差异；本地差异仍触及 `PROGRESS.md`、`TASK.md` 和部署 README，同步时需保留并合并这些本任务改动。本轮没有提交、推送、合并或更新远端 PR。
+
+### 当前工作树定向复验（2026-12-05）
+
+- OAuth 授权服务器、MCP 资源服务器、访问日志、APISIX 直连边界、生产环境配置契约、发布身份、Gate 13、迁移登记和 CI 工作流契约覆盖 9 个测试文件。常规 pytest 两批合计 `132 passed, 2 skipped`，但日志显示 `TaskService.ensure_schema` 成功；工作树 `.env` 中数据库位置指向本机共享 PostgreSQL `localhost:5433/agent_memory`。该函数执行幂等建表 DDL，无法从本次日志判断表是新建还是已存在，因此这两批结果不作为数据库隔离验收证据。没有删除表或尝试回滚，未连接生产数据库。
+- 随后在 `--noconftest` 下重新执行相同 9 个测试文件，并显式把 PostgreSQL 指向拒绝连接的 `127.0.0.1:1`、关闭 Redis 共享开关：`132 passed, 2 skipped`（46.73 秒）。本轮隔离测试没有成功的任务表初始化日志；该结果作为当前定向单元测试证据，不代替容器重建或生产验收。
+- 改动 Python 文件语法编译通过；新增 OAuth/配置脚本及其余没有既有 lint 问题的本次变更 Python 文件 Ruff 检查通过；`scripts/release.sh` 使用 Git for Windows Bash 做语法检查通过；`git diff --check` 通过。覆盖所有“已修改 Python 文件”的 Ruff 检查另外发现 21 项导入排序/未使用变量问题，集中在本轮未改动的旧代码行；本轮差异没有改写这些无关代码。
+- 按仓库工作树审计脚本复核当前路径，结果为 `[DIRTY_OR_IGNORED]`：40 个已修改跟踪文件、5 个未跟踪文件、169 个忽略文件。当前不能收尾或清理工作树；本轮未提交、推送、合并或部署。
+- Docker 状态复核显示共享 `agent` 栈有 13 个容器、Windows 可用内存约 4 GB，Compose 配置混用了本任务和其他活动工作树的配置文件。没有对共享后端/MCP/前端服务执行 rebuild 或替换容器，避免影响其他会话；因此本地目标镜像和容器健康仍为 `UNVERIFIED`。生产工作流使用受保护的专用 Runner，待差异进入 PR 并通过仓库发布门禁后再做该项验收。
+
+### 持久化测试隔离守卫与真实 PostgreSQL 验证（2026-12-05）
+
+- 复核发现 `test_persistent_state.py` 原守卫只检查数据库名是否以 `_test` 结尾，放行了本机固定共享测试库。现改为复用动态 MCP E2E 的数据库守卫：本机必须使用随机 `mcp_e2e_<12位>_memory_test` / `..._business_test`，固定 `agent_*_test` 只接受 GitHub Actions 自有临时数据库。新增两条联动回归测试，守卫测试文件共 `7 passed`；Ruff 与 `py_compile` 通过。
+- 使用单个独立 PostgreSQL Compose 项目和随机命名测试库验证跨 Store 幂等重放、确认一次性消费、并发 OAuth 撤销、本地 OAuth 会话、结果引用归属和任务委托生命周期：`backend/tests/mcp_registry/test_persistent_state.py` 为 `6 passed`（11.40 秒）。先在隔离容器中完成 166 项迁移（含 Migration 160）；因历史迁移 004 需要 `agent_business` 名称的只读授权目标，在同一隔离容器内建立该兼容库后，`scripts/init_db.py` 退出 0。未触碰本机共享 PostgreSQL 或生产数据库。
+- 测试容器已停止；为保留可复测状态，隔离数据库卷和位于 `D:\tmp` 的 Compose 文件暂留。此前尝试移除该独立匿名卷的命令被执行策略拒绝，因此没有删除卷；共享项目没有使用宽泛清理命令。
+- 生产受保护发布、公网 OAuth 登录/同意/回跳、三域 Gate 13、真实用户/租户 canary、峰值与回滚仍未验收；原因是当前实现仍处于未提交工作树，现有 PR/CI 检查没有覆盖它。下一阶段先完成变更差异复核并按仓库规则同步最新主线、交付 PR 检查，再进行获准的生产验收。
+
+### 2026-12-06 续工：安全复核与远端状态
+
+- 用户明确本任务身份来源只看项目 `D:\Program Files\workplace\agent`；项目没有已配置公司统一登录时，就按没有处理。继续沿用项目本地账号与登录会话，不查询项目外身份系统，不创建公司 IdP 密钥。
+- 本轮重跑前端 OAuth 登录回跳专项测试：`18 passed`；`npm exec -- tsc --noEmit` 退出码 0；`git diff --check` 通过。
+- 复核了本地 OAuth 授权码/PKCE、用户会话与租户绑定、刷新令牌轮换/撤销、MCP 域 scope/audience 校验、APISIX `/api/auth/*` 的 30 次/分钟限制、OAuth 查询参数日志脱敏及受保护发布密钥生成。该定向读码尚未确认 P0/P1 问题，但只覆盖这些敏感路径，不能替代完整差异安全审查。
+- 正式 Codex Security diff scan 本轮再次未启动：setup 返回“HEAD changed after these working-tree changes were selected”，prompt-only launcher 返回“Review changes requires a non-bare Git worktree with a resolvable HEAD”。当前 Git 工作树本身可解析 HEAD（`94e4b76490e5f5045941d11270ee2a52a66543cf`），但没有 scan ID、canonical artifacts 或报告；正式差异安全审查保持 `UNVERIFIED`。不把手工定向复核说成正式扫描通过。
+- `git fetch origin` 本轮仍因 GitHub 连接重置失败。可用的缓存 `origin/main=7d88a9a410da0650e53bac60388ac0ab002a35bb`，相对当前 HEAD 仍显示落后 4、领先 4；不能据此断言远端主线在最近一次成功同步后没有继续前进。
+- 当前工作树仍是 `[DIRTY_OR_IGNORED]`：40 个跟踪文件已修改、5 个新文件、169 个忽略文件；没有提交、推送、合并、重建共享容器或部署生产。PR #615 的旧远端检查仍不覆盖这些本地改动。下一步是在用户确认提交后同步最新主线、保留并复核文档重叠，提交并更新现有 PR；随后等待 CI/安全审查，再按受保护生产发布流程补齐项目本地 OAuth 配置并执行生产验收。
+- 用户再次明确：身份来源只看本项目；项目内没有已配置的公司统一登录入口，就按没有处理。MCP 用户登录使用 Agent Platform 本地账号和登录会话，不创建或记录公司 IdP 凭据。`MCP_OAUTH_CLIENT_SECRET` 是 MCP 资源服务访问本项目 introspection 服务的内部密钥，由受保护发布 helper 生成并写入服务器密钥配置，不把明文写进文档。
+- 定向复核发布切换与 Gate 13 后重跑 `backend/tests/scripts/test_release_script_identity.py`、`backend/tests/scripts/test_verify_release_gate_readiness.py`：`40 passed`（33.99 秒）。复核涵盖目标域服务健康后再切换网关、Gate 失败保留旧服务，以及最终拓扑不符时恢复兼容服务。
+- 本机共享 `agent` Compose 栈仍有 13 个运行容器，配置来自多个活动工作树；本轮未重建或重启共享服务。当前代码镜像健康、正式差异安全扫描、生产 OAuth canary 与容量/回滚验收仍为 `UNVERIFIED`；没有提交、推送、合并或部署。
+- 本轮 OAuth 授权服务器、迁移登记、访问日志和 APISIX 路由契约定向测试 `25 passed`；发布脚本与 Gate 13 定向测试 `40 passed`。针对本次新增/修改的 OAuth、生产预检、Gate 和发布测试代码 Ruff 检查通过，相关 Python 文件 `py_compile` 通过。`scripts/init_db.py` 的 Ruff 全文件检查仍报两个未改旧行的未使用变量（783、1157 行）；本次差异只新增迁移 160 的登记。
+- GitHub 只读查询确认 `main=7d88a9a410da0650e53bac60388ac0ab002a35bb`，现有 PR #615 仍为 open，head=`94e4b76490e5f5045941d11270ee2a52a66543cf`，相对主线落后，PR 文件清单只有旧的 3 个文档文件，当前本地差异不在其中。GitHub Actions 上的旧检查只覆盖该旧 head。`git fetch origin` 仍因连接重置失败；对本地缓存主线的无写入 `merge-tree` 检查无冲突，主线与当前未提交差异的 40 个文件没有路径重叠；这不是同步或合并完成的证据。
+- 本轮再次运行前端登录/OAuth 回跳测试：`18 passed`；`npm exec -- tsc --noEmit` 退出码 0。当前环境没有安装 `actionlint`，所以三份未提交工作流的本地 actionlint 校验未执行；需由更新后 PR 的 GitHub 检查验证，旧 PR 的 actionlint 通过不能替代。
+- `docker compose -f docker-compose.yml -f 部署/prod-4c8g/docker-compose.local.yml --profile mcp-domains config --quiet` 退出码 0，确认 Compose 配置可解析，不代表镜像或服务健康。当前没有 `luac`，APISIX Lua 与宿主 Nginx 配置未做运行时语法验收；共享 APISIX 容器挂载的是主工作树文件，本轮没有拿它冒充本任务代码验收。
+- 对部署工作流、RAG Smoke、前端工作流和两份 APISIX YAML 用本机 PyYAML 做语法解析，5 个文件均通过；这不替代 GitHub Action 语义检查。结束时要求的 `worktree_lifecycle.ps1 -Action Audit -RefreshRemote` 因远端引用刷新失败而返回 `BLOCKED`；不带刷新参数的本地盘点通过，当前仍为 40 个已修改、5 个未跟踪、169 个忽略文件。工作树未清理，改动均保留。
+- 生产环境变量契约与受保护服务密钥 helper 定向测试再跑：`backend/tests/test_mcp_env_documentation.py` 为 `15 passed, 2 skipped`；跳过项是项目既有环境条件测试，不涉及 OAuth helper 正常用例。
+- 本轮按 Codex Security `diff-scan` 指引，对当前工作树快照重新执行 setup 和 prompt-only launcher；setup 仍提示重新选择未提交改动，launcher 仍提示无法解析本地 Git worktree。没有 scan ID 或报告；不再重复相同失败调用，正式差异扫描继续为 `UNVERIFIED`。
+- 后续结束审计 `worktree_lifecycle.ps1 -Action Audit -RefreshRemote` 本轮已成功刷新。当前 `origin/main=7d88a9a410da0650e53bac60388ac0ab002a35bb`，任务分支相对主线落后 4、领先 4；`git merge-tree` 预演无冲突，主线近 4 个提交涉及 9 个文件，与本工作树的 40 个已修改文件无路径重叠。现有 PR #615 仍只含旧的 3 个文档文件且为 `behind`，其旧 Actions 检查不覆盖本地改动。
+
+### 2026-12-06：同步主线与提交前复核
+
+- 通过 GitHub 只读接口重新确认 `main=7d88a9a410da0650e53bac60388ac0ab002a35bb`；随后将该主线合并进任务分支，合并提交为 `34312c79bb8ecf87395917ec26df80969a69a2c3`，无冲突，40 个本任务修改文件均保留。
+- 合并后 MCP/OAuth、APISIX 路由、迁移、发布 Gate、环境契约和 CI 契约定向测试为 `102 passed, 2 skipped`；前端登录回跳测试为 `18 passed`，`npm exec -- tsc --noEmit` 退出码 0。完整部署与生产验收尚未执行。
+- 合并后 `git diff --check` 通过。工作树中本任务范围为 40 个已修改跟踪文件和 5 个新文件；没有额外暂存内容。生命周期审计的远端刷新再次遇到 GitHub 连接重置；主线 SHA 由 GitHub 只读接口独立确认，因此合并目标已核实，但刷新审计状态仍记录为受网络阻断。
+- 提交前检查发现 PR #615 仍指向旧 head `94e4b76490e5f5045941d11270ee2a52a66543cf`，说明本地实现尚未进入 PR。下一步按用户授权提交并推送任务分支，更新该 PR 的范围、验证证据和未验收项；不合并主线、不部署生产。
+- 生产 OAuth canary、三域 Gate 13、专用用户/租户授权、容量与回滚、共享服务重建，以及正式差异安全扫描均未验收；仍按 `UNVERIFIED` 处理。当前记录的单元测试不代替这些生产门禁。
+
+### 2026-12-06：第 1 批知识域 MCP 入口验收
+
+- 范围限定为项目本地 OAuth → APISIX → knowledge MCP → `search_knowledge` 的只读链路；不增加身份源、工具或执行器，不做 Top-K、上游 OBO、生产/共享环境操作、付费模型调用，也不提交或推送。
+- 当前 HEAD 为 `34312c79bb8ecf87395917ec26df80969a69a2c3`。GitHub 只读检查显示 PR #615 仍为 open/behind，远端 head 为 `94e4b76490e5f5045941d11270ee2a52a66543cf`，只有 `PROGRESS.md`、`TASK.md`、`部署/prod-4c8g/README.md` 3 个文件（19 additions/5 deletions）；当前工作树实现不在该 PR 中，未改动 PR。
+- 代码核对确认 APISIX 有 knowledge MCP 路由；资源服务器验证 issuer、audience、scope、期限及用户/租户身份；协议层将已验证身份绑定到既有治理上下文并返回 `X-Trace-ID`；RAG MCP 工具经既有 GovernanceRuntime 调用 `search_knowledge_tool`，输出走统一 MCP 裁剪器。此次只读检查未发现该入口的直接代码错误，因此没有改动运行时代码。
+- 定向测试证据：`backend/tests/test_mcp_oauth.py`、`backend/tests/test_mcp_protocol.py`、`backend/tests/api/test_mcp_oauth_authorization_server.py` 使用 `--noconftest` 共 `60 passed`（15.43 秒）；`backend/tests/test_mcp_output.py` 为 `16 passed`（8.29 秒）；`backend/tests/api/test_apisix_b4_direct_routes.py` 为 `9 passed`（1.15 秒）。这些是单元/TestClient 和静态路由/输出边界测试，不是 APISIX、隔离数据库或运行服务的端到端证据。负向用例证明匿名、缺少 scope、错误 audience/issuer 和无效租户 claim 会在工具执行前拒绝；还没有通过入口用真实隔离账号与异租户合成记录验证跨租户检索为零。
+- 完整入口验收保持 `UNVERIFIED`：有非空检索结果时，`search_knowledge` 会进入 RAG 生成链并调用项目登记的云端 LLM；仓库内没有核实到不计费的真实生成路径。按本批要求不能为得到答案而触发潜在付费请求，也不能把 mock 结果当实机验收。当前共享 Docker 有 13 个容器且配置混用多个工作树，本批没有启动第二套服务、建测试库或写入合成数据。
+- 本批没有代码变更、服务启动/停止、数据库写入、提交、推送、合并或部署；只更新本任务记录。后续要完成成功授权、有界非空检索和同一 Trace 的入口验收，需先在隔离环境提供已登记且确认不产生费用的测试 LLM 路径；在此之前，APISIX 实机请求、专用测试账号、合成知识数据、跨租户实测和 Trace 全链路均不得标为通过。
+
+### 2026-12-06：第 2 批知识 MCP 错误反馈修复
+
+- 检查了仓库内确定性模型 fixture：`backend/tests/e2e_p1.py` 和 `backend/tests/e2e_doc_driven.py` 使用 Stub 模型，但没有组成隔离 APISIX、专用 OAuth 用户、测试 PostgreSQL 与合成知识库的入口验收环境；部分 RAG pipeline 仍依赖项目运行配置。因此没有运行这些脚本，也没有调用模型或启动服务，避免误连共享资源。
+- 在 `mcp_servers/servers/rag.py` 修复 `search_knowledge` 的错误反馈：按超时、服务不可用、限流、参数错误、无权限和执行失败返回可操作的原因与建议；预算耗尽提示不要重试；保留降级状态下已有的部分答案并附安全提示。错误信息不泄露底层 provider 原始内容。
+- 新增 `backend/tests/test_mcp_rag_error_contract.py` 回归覆盖，并把测试加入 `.github/workflows/rag_smoke.yml`；同步更新 `docs/operations/mcp-server-governance.md` 的接口说明。
+- 定向验证：`backend/tests/test_mcp_rag_error_contract.py`、`backend/tests/test_mcp_protocol.py`、`backend/tests/test_mcp_output.py` 共 `42 passed`；`py_compile`、Ruff、工作流 YAML 解析及 `git diff --check` 均通过。这些验证覆盖本地代码契约，不代表 APISIX、PostgreSQL 或 OAuth 入口实机验收。
+- 本批没有触碰共享 Docker、数据库、生产配置，没有触发模型请求，也没有提交、推送、合并或部署。OAuth → APISIX → 非空知识结果 → 同一 Trace 的完整链路仍为 `UNVERIFIED`；后续需先提供可安全复用的隔离网关、测试数据库、OAuth 测试身份和合成知识数据路径，再补做实机验收。
+
+### 2026-12-08：同版 OAuth → APISIX → MCP 入口验收前置核对
+
+- 只读核对原 MCP 工作树：HEAD 为 `34312c79`，工作树仍有大量既有未提交改动，且本地 OAuth 路由与迁移文件未跟踪，当前源码不是可对应到单一不可变版本的发布候选。
+- 本机 `agent-app:latest` 与 `agent-mcp-service:latest` 镜像标签记录的源码版本为 `0297e05`，早于当前 HEAD；knowledge/data/results 分域 MCP 镜像不存在。管理端和客服前端镜像没有可核验的源码版本标签且创建时间较早，无法证明与当前登录改动同版。
+- 共享 `agent` 栈仍为 13 个运行容器。另有来自 `mcp-admin-ux-acceptance` 工作树的 `agent-mcp-acceptance` 项目，4 个容器已退出；本轮没有启动、停止或清理它们。缓存的 Keycloak 镜像及已停止的容器只能证明曾准备过 IdP，不能证明浏览器授权码/PKCE 正常登录。此前 Firefox 临时信任步骤被工具拒绝，本轮按要求不重试、不绕过证书校验。
+- 因缺少同版 API/登录前端与 MCP 候选镜像，也没有可用的可信正常 OAuth 浏览器入口，本轮未启动服务或占用验收位；未执行浏览器登录、tools/list、合成文档读取或持久化 Trace 验收，完整入口状态仍为 `UNVERIFIED`。
+- 恢复实机验收至少需要：可核验同一源码版本的 API、登录前端、knowledge MCP 与对应 APISIX 配置制品；正常可信的 OAuth 登录入口和专用合成租户/文档。满足后先走无模型的 `tools/list` 或文档列表，再用同一个 Trace ID 对照 MCP 响应、审计和持久化记录。
+- 本轮未构建镜像、启动或停止容器、访问数据库/外部身份服务、读取凭据、触发模型或发布流程；只追加本任务进度记录。
+
+### 2026-12-19：接手复核——离线回归重跑与同步主线预演（ZCode）
+
+- 按 AGENTS.md 长任务续工规则恢复。分支 `codex/mcp-prod-idp-source-check`，HEAD `34312c7`（含 12-06 合并的主线 `7d88a9a`）；相对当前 `origin/main=8b8903d` 落后 1、领先 5。工作区保持未提交，没有推送、合并、构建镜像、重启容器或部署，没有访问数据库、外部身份服务或模型。
+- 测试进程隔离：设 `PYTHON_DOTENV_DISABLED=1`（工作区根目录存在被忽略的 `.env`，本进程不加载其中任何值）以及 `PGHOST=127.0.0.1 PGPORT=1 REDIS_URL=redis://127.0.0.1:1/0`，任何连库尝试立即失败；沿用既有记录的 `--noconftest` / `--confcutdir`。
+- 后端重跑（逐组与既有记录一致）：`test_mcp_oauth.py`、`test_mcp_protocol.py`、`api/test_mcp_oauth_authorization_server.py` 共 `60 passed`；`test_mcp_output.py` `16 passed`；`api/test_apisix_b4_direct_routes.py` `9 passed`；`test_mcp_rag_error_contract.py` 加协议与输出 `42 passed`；`api/test_access_log.py` `8 passed`；`test_mcp_dynamic_e2e_guard.py` `7 passed`；发布脚本与 Gate 13 就绪两个文件 `40 passed`；`test_mcp_env_documentation.py` `15 passed, 2 skipped`；`mcp_registry/test_migration_registration.py` `2 passed`；`tests/evaluation/test_rag_ci_workflow_contracts.py` `16 passed`；`mcp_registry/test_persistent_state.py` 在无隔离库时 `6 skipped`（12-05 的隔离库 `6 passed` 证据不在本轮重跑范围）。
+- 前端重跑：`frontend/src/lib/authCredentials.test.ts` `18 passed`；`npm exec -- tsc --noEmit` 退出码 0。改动的 Python 文件 `py_compile`、`git diff --check` 通过；三份工作流与两份 APISIX YAML 用 PyYAML 解析通过（不替代 actionlint，本机仍未安装）。Ruff 对全部 22 个改动的 Python 文件报 21 条，逐文件对照 HEAD 版本数量相同（`auth.py` 1→1、`router.py` 1→1、`server.py` 17→17、`scripts/init_db.py` 2 条旧行），均为既有问题，本任务新增或修改的文件零新增；未顺手清理。
+- 同步主线预演（无写入）：自分叉点 `7d88a9a` 起 main 改动 8 个文件，与本工作区 216 个改动/新增文件零重叠；`git merge-tree --write-tree origin/main HEAD` 退出码 0、0 冲突。实际合并须在维护者确认提交后进行。
+- 证据归位：本工作树 `docs/tasks/mcp-admin-ux-acceptance/evidence/` 下 10 张 `before-*.png` 属于另一任务 `mcp-admin-ux-acceptance`（2026-12-06 在本树做浏览器验收时产生）。已把该任务工作树缺失的 6 张原样复制、2 张同名不同内容的加 `@from-mcp-enterprise-hardening-20261206` 后缀另存到该任务工作树，并逐字节校验；本树内的副本暂保留，提交本任务时不得带入。
+- 提交范围提示：本树 175 个未跟踪文件中，159 个是 `.playwright-mcp/` 浏览器会话快照、10 个是上述别任务截图，仅 6 个是本任务代码（`.github/scripts/ensure_mcp_oauth_secret.py`、`.github/workflows/frontend-main.yml`、`backend/app/api/routes/mcp_oauth.py`、`backend/sql/migrations/160_mcp_local_oauth_authorization_server.sql` 及两个测试）。
+- 迁移编号：`160_mcp_local_oauth_authorization_server.sql` 与 `travel-delivery-acceptance` 工作树的 `160_travel_v2_ai_edit_pending_confirmation.sql` 冲突，进 main 前须由维护者确定编号顺序并同步 `scripts/init_db.py` 登记与迁移登记测试。
+- 未完成项不变：正式差异安全扫描（此前工具故障，无 scanId）、actionlint、完整 PR CI、OAuth → APISIX → MCP 实机入口验收、生产受保护预检与发布、三域 Gate 13、容量与回滚均仍为 `UNVERIFIED`；生产 `.env.production` 缺 OAuth issuer、resource URL 与出站白名单，须由发布环境补齐。
+- 状态（2026-12-19）：`PAUSED`（离线就绪，等待维护者确认迁移编号、提交、推送并更新 PR #615）。当时文档头部仍写旧 HEAD `94e4b76`，已于下一节更正。
+
+### 2026-12-20：接手收尾——提交、合入主线并更新 PR #615（ZCode）
+
+- 按维护者指示接手旧工作树处理（只保留 `enterprise-p0` 在途树）。本任务改动整理为 9 个提交并合入最新 main，全部推送到分支 `codex/mcp-prod-idp-source-check`，更新到现有 PR https://github.com/Jayus-07/agent/pull/615 （未另开 PR）；PR 标题与说明已由最初的“IdP 配置源盘点”改为实际内容。未合并 main、未构建镜像、未启动容器、未部署，没有访问数据库、外部身份服务或模型。
+- 提交拆分：`596e400` OAuth 授权服务核心与迁移 160；`8d8cfa6` 网关/nginx 直通与认证请求日志脱敏；`21abf6b` 生产预检与 MCP 服务密钥自动生成；`3f96323` Gate 13 元数据契约与切换期拓扑复核；`b6f942d` 前端 OAuth 回跳整页跳转与登录页响应头（含 `frontend-main.yml`）；`01e0251` 知识工具结构化错误契约；`4473cbb` rag-smoke 登记；`d15e941` ADR 与手册、任务记录；`d1d05fd` 去掉测试文件末尾多余空行（`git diff --check` 发现）。
+- 合入主线：`git merge origin/main`（`8b8903d`）生成合并提交 `3d39aca`，零冲突；带入的 8 个文件均为客服域，与本任务无重叠。
+- 迁移编号：`160_mcp_local_oauth_authorization_server.sql` 保持 160。其余两个并行候选已分别定为 161（`codex/enterprise-fullpage-qa-20261206`）与 162（`codex/travel-delivery-acceptance-20261206`，已改号），三者互不冲突。
+- 与 #629 的重叠：`backend/app/server.py`、`docs/development/tool-skill-guide.md`、`docs/operations/mcp-server-governance.md` 在两个 PR 中都有改动，后合入的一方需要解决这三处冲突。
+- 本轮验证（2026-12-20，合入 main 之后重跑，`--noconftest`；进程内 `PYTHON_DOTENV_DISABLED=1 PGHOST=127.0.0.1 PGPORT=1 REDIS_URL=redis://127.0.0.1:1/0`，不加载工作区根目录被忽略的 `.env`）：OAuth + 协议 + 授权服务器 `60 passed`；`test_mcp_output.py` 16；知识错误契约 9；APISIX 路由守卫 9；`test_access_log.py` 8；`test_mcp_dynamic_e2e_guard.py` 7；发布脚本与 Gate 13 就绪 40；`test_mcp_env_documentation.py` 15 passed、2 skipped（Windows 无法建符号链接与 POSIX 权限断言，需 Linux CI 执行）；MCP 迁移登记 2；RAG CI 工作流合同 16；合计 `182 passed`。`mcp_registry/test_persistent_state.py` 6 skipped（需隔离库；2026-12-05 的 `6 passed` 证据不在本轮重跑范围）。前端 `authCredentials.test.ts` 18 passed，`tsc --noEmit --incremental false` 退出码 0。30 个改动的 Python 文件 `py_compile` 通过；ruff 在本任务文件上 21 条，逐文件与基线数量相同（`auth.py` 1、`router.py` 1、`server.py` 17、`scripts/init_db.py` 2，均为既有问题）；5 份工作流与 APISIX YAML 用 PyYAML 解析通过；`git diff --check` 通过。新增内容密钥形态扫描与 GitHub secret scanning 无告警。
+- 未带入提交的内容：`.playwright-mcp/` 下 159 个浏览器会话快照（不入公开仓库）；`docs/tasks/mcp-admin-ux-acceptance/` 是另一任务在本树做浏览器验收时留下的 10 张 `before-*.png` 副本，已逐个核对全部存在于 PR #629（8 张同名同内容，2 张以 `@from-mcp-enterprise-hardening-20261206` 后缀保存），随工作树收尾删除。
+- 文档更正：本文件“当前状态”中 6 条写于 2026-12-06 的过时信息（HEAD、分支领先/落后数、主工作树 27 项未跟踪、13 个容器、工作树审计、PR 标题）已按 2026-12-20 实际情况更正。
+- 未完成项（不变）：正式差异安全扫描（此前工具故障，无 scanId）、actionlint、完整 PR CI、OAuth → APISIX → MCP 实机入口验收、生产受保护预检与发布、三域 Gate 13、容量与回滚均仍为 `UNVERIFIED`。合并前还需确认生产 runner 对 `.env.production` 所在目录有写权限（首次发布会自动生成 `MCP_OAUTH_CLIENT_SECRET` 并收紧文件权限）。
+- 状态：`PAUSED`（代码已在 PR #615，等待评审、与 #629 的合并顺序及合并确认）。

@@ -41,12 +41,12 @@
 
 ## 身份与限流
 
-- 生产/预发仅使用 OAuth 资源服务器。introspection 响应必须包含与配置 issuer 完全匹配的 `iss`；缺失或不匹配都拒绝。继续检查 audience、短期有效期、scope、用户和租户 claim；身份由服务端绑定，不能取自工具参数或自报请求头。
+- 生产/预发由 Agent Platform 本地 OAuth 授权服务签发令牌，复用现有账号登录会话，不依赖项目外的统一登录系统。登录成功后浏览器必须整页返回 OAuth 授权端点，继续完成用户同意和授权码交换。授权端点及登录页跳转 URL 中的查询参数（含 `state` 与 PKCE 校验串）在应用日志和 APISIX 网关日志中脱敏；登录目标固定为本项目 `/login`。introspection 响应必须包含与配置 issuer 完全匹配的 `iss`；缺失或不匹配都拒绝。继续检查 audience、短期有效期、scope、用户和租户 claim；用户租户变化、强制改密或原会话失效后，旧令牌立即失效。身份由服务端绑定，不能取自工具参数或自报请求头。
 - MCP OAuth introspection 默认使用系统 TLS 信任。隔离测试可通过 `MCP_OAUTH_CA_BUNDLE` 指定 MCP 容器内可读的绝对 CA 文件；未设置时默认不变。指定后 TLS 只信任该 CA bundle，HTTPX 仍禁用环境代理与重定向，因此文件必须能验证目标 IdP 的完整证书链。不要把测试 CA 安装到主机全局信任或用于正式 IdP。
 - 域服务分别通过 `MCP_OAUTH_REQUIRED_SCOPES_KNOWLEDGE`、`_DATA`、`_RESULTS` 配置 scope，默认是 `mcp:knowledge`、`mcp:data`、`mcp:results`；分域令牌若同时含本域与全域 `mcp:tools`，或带另一个 MCP 域的基础 scope/子 scope，运行时都会拒绝；生产预检也会拦截对应配置错误。兼容 `all` 入口使用通用 `MCP_OAUTH_REQUIRED_SCOPES`，必须显式包含 `mcp:tools`；缺失时启动失败，不能配置成更窄 scope 后仍暴露全量工具。该入口仅用于本地或受控回退，生产必须接入分域入口。缺少域 scope 时使用该域默认值或启动失败。
-- 动态 MCP 的 OBO 连接必须显式配置最小 scope；RFC 8693 交换响应要声明 access-token 类型与 Bearer，期限不超过 1 小时。IdP 若返回实际 scope，平台只接受不宽于申请值的结果；配置或响应不合规时拒绝出站调用。
+- 动态 MCP 的 OBO 连接仅在上游授权服务信任平台签发方并支持 Token Exchange 时启用；必须显式配置最小 scope，RFC 8693 交换响应要声明 access-token 类型与 Bearer，期限不超过 1 小时。上游若返回实际 scope，平台只接受不宽于申请值的结果；配置或响应不合规时拒绝出站调用。否则使用已审核的受限服务凭据，并标明服务身份。
 - Agent 长任务跨 Worker 时，平台 access token 单独密文存入 `task_delegated_credentials`，只允许状态为 PENDING 的 `agent_chat_long` 任务写入，并绑定 task/user/tenant；错误用户、租户或任务类型的写入会被拒绝。写入或刷新前先锁定任务行，与状态迁移串行化，避免终态触发器先执行而遗漏尚未提交的凭证。凭证保留到原 JWT 的 `exp`（最长 30 分钟），不写入任务输入或图检查点。Worker 读取和每次 OBO 出站前检查签名、用户、租户、有效期及 Redis 会话闸；Redis 不可用、令牌过期或会话已撤销时不委托。SUCCESS/FAILED/CANCELLED 三种终态都由数据库触发器即时清理密文；`tasks.delegated_credential_cleanup` 每 5 分钟在 maintenance 队列清除仍未到终态的过期密文。不保存 refresh token。暂停/等待任务过期后，任务所有者可带新登录令牌恢复并更新凭证；若任务状态在更新凭证时发生竞争，接口返回 409，客户端刷新状态后再操作；终态任务需要新建。
-- `backend/tests/test_mcp_worker_revocation.py` 启动真实 Celery Worker 和 `TaskGraphExecutor.execute()`：任务读取委托密文后撤销 Auth Redis 会话，再验证 OBO 头解析在 Token Exchange 前拒绝。CI 使用临时 Redis 的独立 DB 12–15；本机只允许本任务临时 Redis 6382/DB 0–3，不得指向共享开发 Redis。该测试不访问真实 IdP 或生产环境。
+- `backend/tests/test_mcp_worker_revocation.py` 启动真实 Celery Worker 和 `TaskGraphExecutor.execute()`：任务读取委托密文后撤销 Auth Redis 会话，再验证 OBO 头解析在 Token Exchange 前拒绝。CI 使用临时 Redis 的独立 DB 12–15；本机只允许本任务临时 Redis 6382/DB 0–3，不得指向共享开发 Redis。该测试不访问真实上游 OAuth 服务或生产环境。
 - `task_service` 连接池使用 `autocommit=True`；写入和刷新委托凭证时，必须把任务行 `FOR UPDATE` 与后续 INSERT/UPDATE 放在同一个显式事务内，否则锁会在单条 SELECT 结束时释放。`backend/tests/test_mcp_task_delegation.py::test_terminal_transition_cannot_leave_task_delegated_credential` 在隔离 PostgreSQL 中并发取消任务并确认更新等待行锁、终态触发器最终删除密文；CI 通过 `rag_smoke` 运行该用例。
 - 每个 OAuth `tools/call` 按租户共享滑动窗口计数，默认 300 次/60 秒，配置项为 `MCP_TENANT_RATE_LIMIT_REQUESTS` 与 `MCP_TENANT_RATE_LIMIT_WINDOW_SECONDS`。窗口计数使用认证控制面 `auth-redis`（noeviction），按租户标识哈希分键，因此跨域服务和 worker 共用一个限额；窗口时间由 Redis `TIME` 在原子脚本内生成，不依赖各 Worker 的系统时钟。
 - staging/production 的 MCP 服务必须能访问 `auth-redis`；Redis 不可用时工具调用 fail-closed 并返回可重试错误。APISIX 的 600 次/分钟 IP 限制是外层反滥用保护，不能替代租户限流。
@@ -82,7 +82,9 @@
 - 大结果因缺少可信身份、无法创建结果引用或引用存储故障而降级返回预览时，嵌套 `error.trace_id` 复用该 Streamable HTTP 请求的 `X-Trace-ID`，并与对应降级日志、工具审计日志一致；无 HTTP 请求 Trace 的内部调用使用安全关联号。分页输入或单条内容超限则作为 MCP 工具错误返回，并由协议边界补齐 trace ID。
 - `rate_limited` 表示租户窗口到上限；等待建议来自最早计数项过期时间。`service_unavailable` 且限流错误表示共享 Redis 不可用，应检查 MCP 到 Redis 的网络、健康状态和凭据。
 - `invalid_arguments` 对应 MCP Schema 约束；先按错误给出的参数位置修复，不要在工单或日志中复制敏感输入。
+- `search_knowledge` 按 Tool Runtime 状态返回对应错误码和下一步：超时、暂不可用、限流、参数错误、无权限和处理失败不会被压成同一种 `tool_failed`。工具限流会提示等待窗口；本次调用预算用尽则提示不要重复当前请求并核对预算。部分降级但仍有结果时保留答案，并返回 `degraded: true` 与“不完整”提示；底层异常原文仍不进入响应或日志。
 - 未分类的内部异常统一返回稳定 `internal_error`，不向客户端暴露 Python 异常类名或原始消息；这类结果标为不可自动重试，客户端应把 `trace_id` 交给管理员排查，避免未知副作用状态或重复成本。
+- 动态 MCP 写操作的子幂等键由请求键、capability、operation 和参数派生；相同输入的重放复用持久账本记录，参数变化代表新操作。若前次结果未知，先用业务查询核实上游状态，再决定是否发起新的写操作；不能改参数后把它当作原操作重试。
 - REST MCP 的工具超时只会停止等待，无法强制停止已运行的线程；因此响应使用 `timeout`、`retryable=false` 和 `trace_id`，先查询业务状态确认原调用结果，再决定后续动作。
 
 ## 审批存储故障与生产验收
@@ -90,7 +92,7 @@
 - 用户确认、管理员批准/驳回和副作用放行都要求 PostgreSQL 持久审批存储。存储初始化或连接池/数据库连接失败时写操作 fail-closed；审批 API 返回 503，不得把进程内存中的临时记录显示为已持久批准。
 - `get_store(require_durable=True)` 每次在降级状态下重试 PostgreSQL。连接恢复后会切回持久存储并清除降级标记；故障期间只存在于内存中的记录不会迁移，恢复后必须重新发起审批/确认。
 - 生产验收必须在获批部署后执行，记录部署版本、迁移结果、Gate 13、各入口健康状态、OAuth/租户边界、限流与 Trace 证据。用专用测试身份和合成数据执行只读 canary；任何生产写 canary 都必须有单独批准的测试目标，验证确认、一次性执行和重放拒绝。没有安全测试目标时，将生产写路径标为未验收，不用真实业务数据代替。
-- 预生产、隔离 PostgreSQL、Mock IdP/上游和本地配置校验只证明对应环境内的行为，不算生产验收；Gate 13 也只覆盖入口、OAuth 元数据和匿名拒绝，不替代真实用户/租户授权验证。
+- 预生产、隔离 PostgreSQL、Mock 本地授权服务/上游和本地配置校验只证明对应环境内的行为，不算生产验收；Gate 13 检查 Agent Platform 授权端发现与 MCP 入口拒绝，无效 Bearer 会实际触发 introspection，但不替代专用生产测试账号/租户的授权验证。
 
 ## 上下文 Token 基准
 
@@ -103,7 +105,7 @@
 
 ## 迁移与持久状态验证
 
-- MCP 迁移必须登记在 `scripts/init_db.py` 的 `MIGRATION_TARGETS`：157（用户确认字段）归属 `agent_business`，158（OAuth OBO 配置）归属 `agent_memory`。任务运行时表由 `backend/tasks/schema.sql` 和 `task_service.ensure_schema()` 管理，其中包括短期委托凭证密文表及终态清理触发器。`backend/tests/mcp_registry/test_migration_registration.py` 会拒绝未登记的迁移。
+- MCP 迁移必须登记在 `scripts/init_db.py` 的 `MIGRATION_TARGETS`：157（用户确认字段）归属 `agent_business`，158（OAuth OBO 配置）和 160（本地 MCP OAuth 授权服务）归属 `agent_memory`。任务运行时表由 `backend/tasks/schema.sql` 和 `task_service.ensure_schema()` 管理，其中包括短期委托凭证密文表及终态清理触发器。`backend/tests/mcp_registry/test_migration_registration.py` 会拒绝未登记的迁移。
 - `backend/tests/mcp_registry/test_persistent_state.py` 用独立 PostgreSQL Store 实例和新 Python 进程模拟不同 Worker/重启后的读取，验证用户确认一次性消费、幂等账本重放，以及 MCP 大结果引用可跨进程读取并拒绝其他用户/租户。它默认跳过；只有 `MCP_PERSISTENCE_TEST=1` 且业务/记忆库名均以 `_test` 结尾、数据库位于本机时才运行。`rag_smoke` 使用临时 PostgreSQL 服务并启用此标记。
 - 同一隔离测试文件还验证任务委托密文跨进程读取、不同用户/租户不可见、过期密文清理，以及 SUCCESS/FAILED/CANCELLED 终态触发器清理；测试只写入并删除唯一生成的任务记录。离线定向测试还检查过期密文清理任务的 5 分钟 Beat 调度和维护队列路由。
 - `backend/tests/test_mcp_task_delegation.py` 的 PostgreSQL 并发回归分别覆盖新凭证保存和暂停任务刷新与 CANCELLED 竞争；确认事务持锁期间取消更新等待，提交后由触发器清除凭证。
@@ -111,8 +113,8 @@
 
 ## 发布检查
 
-1. 部署前生产配置预检必须通过：`ENVIRONMENT=production`，`COMPOSE_PROFILES` 必须包含 `mcp-domains`，显式设置 `MCP_PROTOCOL_AUTH_MODE=oauth`，`MCP_EGRESS_ALLOWLIST` 至少包含一个批准的精确上游 Host（生产/预发拒绝通配符）；OAuth issuer/introspection 必须是有效 HTTPS URL，client ID/secret 必须配置，knowledge/data/results 三个 resource URL 必须是各自路径的 HTTPS 地址。Compose 会为每个域自动追加内部 Host。随后 `docker compose config --quiet` 通过，域名、audience 与 IdP 注册一致；4C8G 资源峰值和宿主余量也必须有实测记录。
-2. 生产 Gate 13 按 `COMPOSE_PROFILES` 精确核对运行拓扑必须是 knowledge/data/results 三个服务，漏域或混入兼容 `mcp-service` 都在发 HTTP 请求前拒绝。随后经 APISIX 检查每个域的 OAuth protected-resource 元数据，并与生产配置中的 issuer/resource URL 逐项比对；发送不带 Bearer/API Key 的 `tools/list` 请求时，每个入口必须返回 401，challenge 必须指向同一入口的元数据主机和路径，且与该服务的生产 resource URL 相符。它还会发一个随机生成的无效 Bearer 值触发真实 IdP introspection；无效令牌应被拒为 401，IdP 不可用应暴露为 503 并阻止发布。门禁不调用业务工具，也不使用真实用户凭据。真实令牌的 issuer/audience/scope/tenant 拒绝及用户/租户授权边界仍由 `test_mcp_oauth.py` 和隔离 IdP 验收覆盖。
+1. 部署前生产配置预检必须通过：`ENVIRONMENT=production`，`COMPOSE_PROFILES` 必须包含 `mcp-domains`，显式设置 `MCP_PROTOCOL_AUTH_MODE=oauth`，`MCP_EGRESS_ALLOWLIST` 至少包含一个批准的精确上游 Host（生产/预发拒绝通配符）；issuer 必须是 Agent Platform 站点根地址，introspection 必须指向同源 `/api/auth/oauth/introspect`，OAuth 客户端密钥不少于 32 位且与 `JWT_SECRET` 分开，access token 时长为 60–3600 秒；knowledge/data/results 三个 resource URL 必须是各自路径的 HTTPS 地址。Compose 会为每个域自动追加内部 Host。随后 `docker compose config --quiet` 通过，域名与本地授权服务签发的 audience/scope 一致；4C8G 资源峰值和宿主余量也必须有实测记录。
+2. 生产 Gate 13 默认按 `COMPOSE_PROFILES` 严格核对拓扑：knowledge/data/results 必须齐全，漏域或多出兼容 `mcp-service` 会在发 HTTP 请求前拒绝。发布脚本在切换窗口显式启用 `--allow-legacy-mcp-during-transition`：只允许这三个目标域与旧 `mcp-service` 暂时共存，Gate 仍只探测三个目标域；通过后脚本停止旧服务并再次核对，最终必须恰好运行 knowledge/data/results。若切换后的拓扑不符，发布失败并尝试恢复兼容服务。Gate 随后经 APISIX 检查 Agent Platform 本地 OAuth 授权服务的发现文档、授权/令牌/注册/introspection/撤销端点、PKCE S256 和 resource 参数支持，再检查每个域的 OAuth protected-resource 元数据并与 issuer/resource 配置比对；发送不带 Bearer/API Key 的 `tools/list` 请求时，每个入口必须返回 401，challenge 必须指向同一入口的元数据主机和路径。Gate 还发送随机无效 Bearer，实际触发本地 introspection；令牌应被拒为 401，授权服务不可用产生的 503 会阻止发布。门禁不调用业务工具，也不使用真实用户凭据。真实用户/租户授权边界由本地 OAuth 流程测试和专用生产测试账号验证。
 3. `tools/list` 只显示该域目录，工具调用按用户/租户授权；验证同租户限额跨服务共享、不同租户隔离。
 4. 检查 `X-Trace-ID`、审计字段、429/限流结构错误、输出裁剪和结果引用 owner 隔离。
 5. 逐客户端迁移期间可保留兼容路由用于受控回退；正式验收须确认生产实例只运行 knowledge/data/results，回退发生时记录为生产变更事件，不能把回退形态标记为设计验收通过。

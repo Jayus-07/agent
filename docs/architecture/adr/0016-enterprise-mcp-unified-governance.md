@@ -40,10 +40,12 @@
 
 - Streamable HTTP 生产入口经 APISIX；后端协议服务不直接对外发布。APISIX 负责统一路由、IP 级反滥用限流、连接数保护，并将默认及分域 MCP 调用请求体限制为 1 MiB，避免协议审计在鉴权前缓冲不受限的大请求。
 - MCP OAuth 资源服务要求 introspection 响应包含 `iss` 且与配置的 issuer 完全匹配，同时验证 audience、短期有效期、租户、用户和作用域；缺失或不匹配的 issuer 必须拒绝。验证后的身份绑定到现有授权上下文；不能把 APISIX 的 IP 限制误当成用户认证。
+- 平台对外签发的 MCP 令牌由 Agent Platform 自己的 OAuth 授权端点签发，复用现有本地账号和登录会话；不假定组织另有外部 IdP。OAuth 客户端密钥只用于 MCP 域访问本地 introspection，必须随机生成并与 `JWT_SECRET` 分开；授权码和令牌只以哈希保存，用户授权需绑定现有账号、租户、域资源、scope 和原登录会话。
+- OAuth 登录和扫码回调可能在 URL 中携带一次性 `state`、PKCE 参数或授权码：应用/APISIX 对授权查询串脱敏，生产 Nginx 访问日志只记录路径；主登录页和 SSO 回调页返回 `Referrer-Policy: no-referrer` 与 `Cache-Control: no-store`，不转发含授权参数的来源地址，也不缓存一次性授权页面。
 - 分域 MCP 资源服务分别要求 `mcp:knowledge`、`mcp:data`、`mcp:results`（可按部署配置收窄或细分）；令牌不能同时携带本域与全域 `mcp:tools`，也不能携带其他域的基础 scope 或子 scope。兼容 `all` 入口的 `mcp:tools` 代表完整工具面，不作为分域服务的回退 scope；运行配置和生产预检也拒绝将全域或其他域 scope 配给分域服务。
 - MCP 服务使用认证控制面 Redis 按已验证租户执行跨域共享滑动窗口限流；生产 Redis 不可用时拒绝工具调用。可信身份由服务端注入，不能来自模型参数或客户端自报头。
 - MCP 服务在工具边界记录身份、Schema、风险、审批、结果尺寸、耗时和 Trace 审计；租户限流由共享 Redis Lua 原子计数并使用 Redis 服务端时间，避免 Worker 时钟偏差；APISIX IP 限额与 MCP 租户限额分层工作，不替代彼此。
-- 对上游支持委托授权的连接使用 [RFC 8693 Token Exchange](https://www.rfc-editor.org/rfc/rfc8693.html)；连接必须登记明确的最小 scope，响应必须声明签发类型是 OAuth access token、Bearer 且短期有效；若 IdP 返回实际 scope，其权限不能宽于申请值。不支持委托的上游使用明确受限的服务主体。所有秘密均通过凭据存储/运行时注入，不得进入 Prompt。
+- 对上游支持委托授权的连接使用 [RFC 8693 Token Exchange](https://www.rfc-editor.org/rfc/rfc8693.html)；连接必须登记明确的最小 scope，响应必须声明签发类型是 OAuth access token、Bearer 且短期有效；若上游授权服务返回实际 scope，其权限不能宽于申请值。不支持委托的上游使用明确受限的服务主体。所有秘密均通过凭据存储/运行时注入，不得进入 Prompt。
 - staging/production 中，只要 MCP/HTTP API 上游请求携带静态 Bearer 或 OBO access token，目标就必须是 HTTPS。登记/更新入口和每次实际出站都校验；存量明文 HTTP 配置 fail-closed。仅开发/测试环境保留本地 HTTP 联调。
 - Agent 长任务需要跨 Worker 继续执行时，原始平台 access token 只放入独立的 `task_delegated_credentials` 密文表，按 task/user/tenant 绑定，保留至 JWT 原始 `exp`（最长 30 分钟）；不放进 `tasks.input`、LangGraph checkpoint、日志或 Trace。Worker 读取时重新验签并检查 Redis 会话闸，每次 OBO 出站前再次检查会话；任务进入 SUCCESS/FAILED/CANCELLED 时由数据库触发器删除密文。凭证首次写入和暂停任务刷新前先锁定任务行，与任务状态迁移串行化，避免终态触发器先于未提交凭证执行。`tasks.delegated_credential_cleanup` 由 maintenance 队列每 5 分钟清理尚未到终态但已过期的密文。不开存 refresh token；到期、登出或会话状态不确定时 OBO fail-closed。用户本人恢复暂停/等待任务时可用新登录令牌更新短期委托凭证；恢复期间状态竞争返回 409，已终结任务需要新建。
 - 任务连接池使用自动提交；委托凭证的首次写入和暂停任务刷新必须用显式事务包住“锁定任务行→写入密文”，让行锁覆盖完整状态检查与写入。隔离 PostgreSQL 并发回归覆盖保存、刷新与 CANCELLED 状态竞争，并确认终态触发器最终清除凭证。
@@ -56,9 +58,11 @@
 - 复用 `backend/shared/idempotency.py`、`ai.idempotency_records` 和既有 IN_DOUBT 运维裁决；不新增 MCP 专属幂等账本。
 - 每个副作用操作使用可信 actor/tenant、业务操作、请求指纹和幂等键；缺少键时 fail-closed。明确处理同键冲突、运行中重放、结果未知和人工 reconciliation，不能盲重试。
 - 动态 MCP 按 `operation_by` 得到 action 的实际读写类型；写动作通过现有
-  `run_idempotent_side_effect()` 进入 PostgreSQL 账本。相同可信键和参数重放
-  返回已记录结果；同键不同参数冲突；上游请求已发出但结果不确定时进入
-  IN_DOUBT，阻止再次出网。上游若支持幂等键，适配层自动通过
+  `run_idempotent_side_effect()` 进入 PostgreSQL 账本。子键由请求幂等键、
+  capability、operation 和参数派生；相同输入重放命中原账本记录，不同参数
+  属于新操作。同键不同参数会冲突；上游请求已发出但结果不确定时进入
+  IN_DOUBT，阻止再次出网。结果未知后必须先核对上游状态，不能改参数后把
+  新调用当作原调用重试。上游若支持幂等键，适配层自动通过
   `Idempotency-Key` 请求头发送，并覆盖同名的不可信输入。
 - 复用 `ai.tool_approval_requests` 与现有管理员审批 API；用户确认以 `kind=user_confirmation` 持久化，绑定 actor/tenant/参数/ToolSpec 版本，10 分钟过期并原子消费一次。审批和确认写入都要求持久库，存储不可用时 fail-closed 并让 API 返回 503；数据库恢复后重试初始化并清除降级状态，故障期间的内存记录不迁移。
 - 高风险、不可逆、外发、配置和计费操作强制 HITL；低风险例外必须有显式审核记录。
@@ -94,8 +98,8 @@
 ## 后果
 
 - 保留现有 Tool/Skill 和动态 MCP 能力中心投资，避免第二套治理运行时。
-- Planner Top-K Schema 加载、标准 MCP OAuth 用户身份绑定、动态连接 OBO 代码路径、输出分页/引用、结构化错误和持久幂等/确认已落地代码；需分别用锁定依赖、隔离数据库和真实 IdP 完成相应运行验收。
-- 长任务的用户委托凭证使用独立密文表和原 JWT 到期时间，不进入任务 JSON 或图检查点；Redis 会话校验、事务内任务行锁与终态触发器共同限制可用期。隔离 PostgreSQL 跨进程用例、保存/刷新与终态更新并发用例，以及真实 Celery Worker 的撤销用例已通过；`TaskGraphExecutor.execute()` 执行期间撤销 Redis 会话后，MCP OBO 头解析会在出网前拒绝。真实 IdP Token Exchange 仍需独立验收。
+- Planner Top-K Schema 加载、标准 MCP OAuth 用户身份绑定、动态连接 OBO 代码路径、输出分页/引用、结构化错误和持久幂等/确认已落地代码；本地 MCP 授权端需用现有登录会话、隔离数据库和生产 Gate 验收。OBO 只有在目标上游确有可信授权服务时才做真实 Token Exchange 验收。
+- 长任务的用户委托凭证使用独立密文表和原 JWT 到期时间，不进入任务 JSON 或图检查点；Redis 会话校验、事务内任务行锁与终态触发器共同限制可用期。隔离 PostgreSQL 跨进程用例、保存/刷新与终态更新并发用例，以及真实 Celery Worker 的撤销用例已通过；`TaskGraphExecutor.execute()` 执行期间撤销 Redis 会话后，MCP OBO 头解析会在出网前拒绝。外部 Token Exchange 仍需按具体上游另行验收。
 - 业务域选择、公开路径、APISIX 路由和 Compose profile 已实现；当前源码的隔离 APISIX 运行 smoke 已验证默认及 knowledge/data/results 路径、Host 改写、401/403 和 11/5/5/1 工具目录。生产与生产验收固定使用 knowledge/data/results 三个独立服务；预检和发布工作流拒绝单体拓扑。4C8G 的真实资源峰值、OAuth 用户授权及预发/生产回滚仍需在目标环境实测，容量不足时先扩容或将 MCP 域服务部署到专用节点。
 - OBO 取决于上游授权能力；不支持时需显式采用受限服务身份，不能假称用户委托。
 - 逐域部署和工具数量必须根据现有真实能力编组，禁止为符合经验数量范围而制造工具。
