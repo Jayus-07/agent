@@ -208,6 +208,10 @@ jobs:
             echo "Runner account cannot read the production environment file." >&2
             exit 1
           }
+          test -w "$PRODUCTION_ENV_FILE" && test -w "$(dirname "$PRODUCTION_ENV_FILE")" || {
+            echo "Runner account cannot atomically update the protected production environment file." >&2
+            exit 1
+          }
           test -d "$PRODUCTION_RELEASES_DIR" && test -w "$PRODUCTION_RELEASES_DIR" || {
             echo "Create the release directory and grant the dedicated runner write access." >&2
             exit 1
@@ -224,6 +228,7 @@ jobs:
             echo "Configure the RELEASE_PASSWORD secret in the production environment." >&2
             exit 1
           }
+          python .github/scripts/ensure_mcp_oauth_secret.py "$PRODUCTION_ENV_FILE"
           python .github/scripts/validate_production_env.py "$PRODUCTION_ENV_FILE"
           docker info >/dev/null
           docker compose version

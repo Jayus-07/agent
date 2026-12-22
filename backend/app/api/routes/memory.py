@@ -256,6 +256,7 @@ def get_session(session_id: str, request: Request):
                 namespaced_session_id,
                 user_id=memory_user_id(product, ident.user_id),
                 tenant_id=ident.tenant_id,
+                include_failed_attempts=product.product_id == "agent",
             )
         )
     )

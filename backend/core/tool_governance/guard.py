@@ -239,6 +239,7 @@ class GovernanceRuntime:
         trace_span: Any | None = None,
         trace_agent: str = "",
         trace_capability: str = "",
+        trace_params: dict[str, Any] | None = None,
     ) -> ToolResult:
         request = self._request_context(request)
         decision = self.evaluate(request)
@@ -367,7 +368,9 @@ class GovernanceRuntime:
             trace_span=trace_span,
             trace_capability=trace_capability or request.capability,
             trace_agent=trace_agent,
-            trace_params=decision.arguments,
+            trace_params=(
+                decision.arguments if trace_params is None else trace_params
+            ),
         )
         if result.status is ToolStatus.SUCCESS and normalize_output:
             envelope = validate_tool_result(result.data, spec)

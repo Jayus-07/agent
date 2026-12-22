@@ -373,6 +373,12 @@ class RAGMCPServer(MCPServer):
                 tool_name="search_knowledge_tool",
                 trace_agent="mcp-rag",
             )
+            if result.status is ToolStatus.DEGRADED:
+                return {
+                    "answer": result.data,
+                    "degraded": True,
+                    "warning": result.user_friendly_message(),
+                }
             if result.status is not ToolStatus.SUCCESS:
                 # 业务失败 ≠ 协议成功（返修3+复核修正）：显式失败上抛受控
                 # 异常。result.error_message 来自治理链/执行器底层，可能
@@ -380,12 +386,68 @@ class RAGMCPServer(MCPServer):
                 # 与错误码（安全诊断）。
                 from mcp_servers.manager import MCPToolError
 
+                error_contract = {
+                    ToolStatus.TIMEOUT: (
+                        "timeout",
+                        "这是只读查询，可稍后手动重试；若仍失败，请把 trace_id 提供给管理员",
+                    ),
+                    ToolStatus.UNAVAILABLE: (
+                        "service_unavailable",
+                        "稍后重试；持续失败时请把 trace_id 提供给管理员",
+                    ),
+                    ToolStatus.RATE_LIMITED: (
+                        "rate_limited",
+                        "等待限流窗口结束后再重试",
+                    ),
+                    ToolStatus.INVALID_REQUEST: (
+                        "invalid_arguments",
+                        "检查 question 和 kb_id 是否符合 tools/list 的参数定义，再修正后重试",
+                    ),
+                    ToolStatus.UNAUTHORIZED: (
+                        "permission_denied",
+                        "使用有该知识库权限的账号，或联系管理员核对租户授权",
+                    ),
+                    ToolStatus.FAILED: (
+                        "tool_failed",
+                        "稍后手动重试一次；若仍失败，请把 trace_id 提供给管理员",
+                    ),
+                }
+                error_code, next_step = error_contract.get(
+                    result.status,
+                    (
+                        "tool_failed",
+                        "稍后手动重试一次；若仍失败，请把 trace_id 提供给管理员",
+                    ),
+                )
+                retryable = result.retryable
+                safe_message = f"知识检索{result.user_friendly_message()}"
+                if (
+                    result.status is ToolStatus.RATE_LIMITED
+                    and result.error_code == "tool_call_budget_exhausted"
+                ):
+                    error_code = "budget_exhausted"
+                    retryable = False
+                    safe_message = "知识检索调用预算已用尽"
+                    next_step = (
+                        "不要重复当前请求；稍后重新查询，或将 trace_id 提供给管理员核对预算"
+                    )
+                elif (
+                    result.status is ToolStatus.RATE_LIMITED
+                    and result.error_code == "tool_rate_limited"
+                ):
+                    retryable = False
+                    next_step = "等待本工具限流窗口结束后再手动重试"
+
                 logger.error(
                     f"[MCP-rag] search_knowledge 治理失败 "
                     f"status={result.status.value} "
                     f"error_code={result.error_code or '-'}")
                 raise MCPToolError(
-                    "search_knowledge 执行失败，请稍后重试", "tool_failed")
+                    safe_message,
+                    error_code,
+                    retryable=retryable,
+                    next_step=next_step,
+                )
             return {"answer": result.data}
 
         if tool_name == "list_documents":

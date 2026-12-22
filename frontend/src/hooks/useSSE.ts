@@ -161,6 +161,7 @@ export function useSSE() {
           replaceLastAssistant(
             `## ${evt.data.message}`,
             sessionId,
+            undefined, undefined, undefined, undefined, evt.data.trace_id,
           )
           // #19：error 帧后主动断开——后端可能不再发后续帧（连接悬挂，
           // 底层 socket 不释放），abort 让 for-await 立即终止

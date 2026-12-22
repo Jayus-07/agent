@@ -40,6 +40,7 @@ from backend.customer_service.dispatch.offers import (
     ReassignConflict,
     ReassignForbidden,
 )
+from backend.customer_service.trace import trace_customer_service_action
 from backend.memory.database import AsyncSessionLocal, MemoryDatabaseUnavailable
 
 router = APIRouter(tags=["智能客服-坐席 offer"])
@@ -233,15 +234,33 @@ async def accept_offer(
 ) -> OfferActionResponse:
     """接单：``agent_offered → human_active``；旧版本返回 409。"""
     try:
-        # P3 事务统一：route 持有事务，block 退出即提交（响应发出前落库
-        # 可见 —— 「接单→立即发消息」不再读到旧状态误报 409）。
-        async with session.begin():
-            result = await offers_service.accept_offer(
-                session,
-                tenant_id=context.tenant_id,
-                agent_id=context.agent_id,
-                handoff_id=handoff_id,
-                offer_version=body.offer_version,
+        with trace_customer_service_action(
+            "offer_accept",
+            session_id=handoff_id,
+            input_fields={"handoff_id": handoff_id},
+            rejected_exceptions=(OfferNotFound, OfferForbidden, OfferStale),
+        ) as action_trace:
+            # P3 事务统一：route 持有事务，block 退出即提交（响应发出前落库
+            # 可见 —— 「接单→立即发消息」不再读到旧状态误报 409）。
+            async with session.begin():
+                action_trace.set_session_id(
+                    await repository.find_handoff_conversation_id(
+                        session,
+                        tenant_id=context.tenant_id,
+                        handoff_id=handoff_id,
+                    )
+                )
+                result = await offers_service.accept_offer(
+                    session,
+                    tenant_id=context.tenant_id,
+                    agent_id=context.agent_id,
+                    handoff_id=handoff_id,
+                    offer_version=body.offer_version,
+                )
+            action_trace.set_output(
+                handoff_id=result.handoff_id,
+                assignment_version=result.assignment_version,
+                handoff_state=result.handoff_state,
             )
     except OfferNotFound as exc:
         raise HTTPException(404, detail=str(exc)) from exc
@@ -319,15 +338,37 @@ async def reassign_handoff(
     _require_supervisor(context)
 
     try:
-        # P3 事务统一：route 持有事务（同 accept 端点注释）。
-        async with session.begin():
-            result = await offers_service.reassign_handoff(
-                session,
-                tenant_id=context.tenant_id,
-                supervisor_agent_id=context.agent_id,
-                handoff_id=handoff_id,
-                target_agent_id=body.target_agent_id,
-                reason=body.reason,
+        with trace_customer_service_action(
+            "supervisor_reassign",
+            session_id=handoff_id,
+            input_fields={"handoff_id": handoff_id},
+            rejected_exceptions=(
+                OfferNotFound,
+                ReassignForbidden,
+                ReassignConflict,
+            ),
+        ) as action_trace:
+            # P3 事务统一：route 持有事务（同 accept 端点注释）。
+            async with session.begin():
+                action_trace.set_session_id(
+                    await repository.find_handoff_conversation_id(
+                        session,
+                        tenant_id=context.tenant_id,
+                        handoff_id=handoff_id,
+                    )
+                )
+                result = await offers_service.reassign_handoff(
+                    session,
+                    tenant_id=context.tenant_id,
+                    supervisor_agent_id=context.agent_id,
+                    handoff_id=handoff_id,
+                    target_agent_id=body.target_agent_id,
+                    reason=body.reason,
+                )
+            action_trace.set_output(
+                handoff_id=result.handoff_id,
+                assignment_version=result.assignment_version,
+                handoff_state=result.handoff_state,
             )
     except OfferNotFound as exc:
         raise HTTPException(404, detail=str(exc)) from exc
@@ -531,63 +572,77 @@ async def transfer_conversation(
     from backend.customer_service.models.handoff import CSHandoff
 
     try:
-        async with session.begin():
-            target_row = (
-                await session.execute(
-                    select(CSAgent).where(
-                        CSAgent.tenant_id == context.tenant_id,
-                        CSAgent.agent_id == target,
-                        CSAgent.enabled.is_(True),
+        with trace_customer_service_action(
+            "agent_transfer",
+            session_id=conversation_id,
+            rejected_exceptions=(
+                OfferNotFound,
+                ReassignForbidden,
+                ReassignConflict,
+            ),
+        ) as action_trace:
+            async with session.begin():
+                target_row = (
+                    await session.execute(
+                        select(CSAgent).where(
+                            CSAgent.tenant_id == context.tenant_id,
+                            CSAgent.agent_id == target,
+                            CSAgent.enabled.is_(True),
+                        )
                     )
-                )
-            ).scalar_one_or_none()
-            if target_row is None:
-                raise HTTPException(422, detail="目标坐席不存在或未启用")
-            if (target_row.status or "online") in ("away", "offline"):
-                raise HTTPException(
-                    422, detail="目标坐席处于小休/离线状态，暂不可转接",
-                )
-            handoff = (
-                await session.execute(
-                    select(CSHandoff).where(
-                        CSHandoff.tenant_id == context.tenant_id,
-                        CSHandoff.conversation_id == conversation_id,
-                        CSHandoff.handoff_state != "closed",
+                ).scalar_one_or_none()
+                if target_row is None:
+                    raise HTTPException(422, detail="目标坐席不存在或未启用")
+                if (target_row.status or "online") in ("away", "offline"):
+                    raise HTTPException(
+                        422, detail="目标坐席处于小休/离线状态，暂不可转接",
                     )
+                handoff = (
+                    await session.execute(
+                        select(CSHandoff).where(
+                            CSHandoff.tenant_id == context.tenant_id,
+                            CSHandoff.conversation_id == conversation_id,
+                            CSHandoff.handoff_state != "closed",
+                        )
+                    )
+                ).scalar_one_or_none()
+                if handoff is None:
+                    raise HTTPException(404, detail="会话无进行中的人工工单")
+                if str(handoff.assigned_agent_id or "") != context.agent_id:
+                    raise HTTPException(403, detail="仅会话当前认领坐席可发起转接")
+                if handoff.handoff_state not in ("human_active", "agent_offered"):
+                    raise HTTPException(
+                        409,
+                        detail=f"当前状态 {handoff.handoff_state} 不允许转接",
+                    )
+                result = await offers_service.reassign_handoff(
+                    session,
+                    tenant_id=context.tenant_id,
+                    supervisor_agent_id=context.agent_id,
+                    handoff_id=handoff.handoff_id,
+                    target_agent_id=target,
+                    reason=reason,
                 )
-            ).scalar_one_or_none()
-            if handoff is None:
-                raise HTTPException(404, detail="会话无进行中的人工工单")
-            if str(handoff.assigned_agent_id or "") != context.agent_id:
-                raise HTTPException(403, detail="仅会话当前认领坐席可发起转接")
-            if handoff.handoff_state not in ("human_active", "agent_offered"):
-                raise HTTPException(
-                    409,
-                    detail=f"当前状态 {handoff.handoff_state} 不允许转接",
+                append_event(
+                    session,
+                    tenant_id=context.tenant_id,
+                    conversation_id=conversation_id,
+                    type="conversation.transfer_requested",
+                    payload={
+                        "conversation_id": conversation_id,
+                        "from_agent_id": context.agent_id,
+                        "to_agent_id": target,
+                        "reason": reason[:200],
+                    },
+                    handoff_id=handoff.handoff_id,
+                    target_agent_id=target,
+                    actor_user_id=context.user_id,
+                    now=datetime.now(timezone.utc),
                 )
-            result = await offers_service.reassign_handoff(
-                session,
-                tenant_id=context.tenant_id,
-                supervisor_agent_id=context.agent_id,
-                handoff_id=handoff.handoff_id,
-                target_agent_id=target,
-                reason=reason,
-            )
-            append_event(
-                session,
-                tenant_id=context.tenant_id,
-                conversation_id=conversation_id,
-                type="conversation.transfer_requested",
-                payload={
-                    "conversation_id": conversation_id,
-                    "from_agent_id": context.agent_id,
-                    "to_agent_id": target,
-                    "reason": reason[:200],
-                },
-                handoff_id=handoff.handoff_id,
-                target_agent_id=target,
-                actor_user_id=context.user_id,
-                now=datetime.now(timezone.utc),
+            action_trace.set_output(
+                handoff_id=result.handoff_id,
+                assignment_version=result.assignment_version,
+                handoff_state=result.handoff_state,
             )
     except OfferNotFound as exc:
         raise HTTPException(404, detail=str(exc)) from exc

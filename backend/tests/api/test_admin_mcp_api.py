@@ -5,6 +5,9 @@
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from types import SimpleNamespace
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -30,6 +33,125 @@ def client():
     app = FastAPI()
     app.include_router(admin_mcp.router)
     return TestClient(app, raise_server_exceptions=False)
+
+
+def _install_mcp_test_invoke_doubles(monkeypatch, execute, adapter_invoke=None):
+    """构造不连数据库的 Trace/治理边界替身，保留真实 Trace 状态聚合逻辑。"""
+    from backend.app.api.routes.admin_mcp_subroutes import tool_routes
+    from backend.core.tool_governance import guard as tool_guard
+    from backend.infra.mcp_registry import store as mcp_store
+    from backend.observability.tracer import trace_collector
+    from backend.security import delegated_token_context
+    from backend.skills.mcp_dynamic import skill as mcp_skill
+
+    trace = SimpleNamespace(
+        id="a1b2c3d4e5f6", tags={}, metadata={}, spans=[],
+    )
+    finished = {}
+
+    def start_trace(**kwargs):
+        trace.question = kwargs["question"]
+        return trace
+
+    def start_span(span_id, **kwargs):
+        parent_id = kwargs.get("parent_id")
+        if parent_id is None and trace.spans and not trace.spans[-1].end_time:
+            parent_id = trace.spans[-1].span_id
+        span = SimpleNamespace(
+            span_id=span_id,
+            parent_id=parent_id,
+            status="open",
+            end_time="",
+            metrics={},
+            events=[],
+            input=kwargs.get("input"),
+        )
+        trace.spans.append(span)
+        return span
+
+    def end_span(span, *, output=None, metrics=None, status="success"):
+        span.output = output
+        span.metrics.update(metrics or {})
+        span.status = status
+        span.end_time = "synthetic-finished"
+
+    def add_event(span, name, level, message, data=None):
+        span.events.append({
+            "name": name,
+            "level": level,
+            "message": message,
+            "attributes": data or {},
+        })
+
+    def finish_trace(record, answer, total_ms, *, model, provider=""):
+        record.answer_preview = answer
+        record.total_ms = total_ms
+        record.model = model
+        record.provider = provider
+        record.status = trace_collector._aggregate_status(record)
+        finished[record.id] = record
+
+    async def require_admin(_request):
+        return SimpleNamespace(actor="u-admin-1")
+
+    @contextmanager
+    def scoped_token(*_args, **_kwargs):
+        yield
+
+    row = {
+        "capability_slug": "knowledge-search",
+        "status": "approved",
+        "schema_changed": False,
+        "conn_enabled": True,
+        "governance": {"operation": "read"},
+    }
+    monkeypatch.setattr(tool_routes, "require_admin_user", require_admin)
+    monkeypatch.setattr(tool_routes, "_tenant_of", lambda *_args: "tenant_gate_test")
+    monkeypatch.setattr(tool_routes, "_actor_of", lambda *_args: "u-admin-1")
+    monkeypatch.setattr(
+        tool_routes,
+        "current_load_tool",
+        lambda _fallback: lambda _tool_id, _tenant: row,
+    )
+    monkeypatch.setattr(
+        tool_routes,
+        "current_audit",
+        lambda _fallback: lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(mcp_store, "get_runtime", lambda _capability: object())
+    monkeypatch.setattr(tool_guard.governance_runtime, "execute", execute)
+    monkeypatch.setattr(
+        delegated_token_context,
+        "verified_local_access_token",
+        lambda *_args, **_kwargs: "synthetic-token",
+    )
+    monkeypatch.setattr(
+        delegated_token_context, "scoped_request_subject_token", scoped_token
+    )
+    monkeypatch.setattr(
+        mcp_skill,
+        "_McpDynamicToolAdapter",
+        lambda _capability: SimpleNamespace(
+            invoke=adapter_invoke or (lambda _args: {"ok": True})
+        ),
+    )
+    monkeypatch.setattr(trace_collector, "start", start_trace)
+    monkeypatch.setattr(trace_collector, "start_span", start_span)
+    monkeypatch.setattr(trace_collector, "end_span", end_span)
+    monkeypatch.setattr(trace_collector, "add_event", add_event)
+    monkeypatch.setattr(trace_collector, "finish", finish_trace)
+    return trace, finished
+
+
+def _post_mcp_test_invoke(client):
+    return client.post(
+        "/admin/mcp/tools/7/test-invoke",
+        headers={**ADMIN_HEADERS, "Authorization": "Bearer synthetic-token"},
+        json={
+            "arguments": {"question_id": "synthetic-private-value"},
+            "product_key": "agent",
+        },
+    )
 
 
 class TestPermissionGates:
@@ -68,10 +190,277 @@ class TestPermissionGates:
 
     def test_test_invoke_rejects_anonymous(self, client, monkeypatch):
         from backend.app.api import deps
+        from backend.observability.tracer import trace_collector
+
         monkeypatch.setattr(deps, "ALLOW_UNAUTHENTICATED", True)
+        trace_starts = []
+        monkeypatch.setattr(
+            trace_collector, "start", lambda **kwargs: trace_starts.append(kwargs)
+        )
         r = client.post("/admin/mcp/tools/1/test-invoke",
                         json={"arguments": {}})
         assert r.status_code == 403
+        assert trace_starts == []
+
+    def test_test_invoke_trace_matches_recovered_success_and_safe_retry_events(
+        self, client, monkeypatch
+    ):
+        from backend.core.tool_runtime.executor import safe_tool_executor
+        from backend.core.tool_runtime.models import OperationType
+        from backend.core.tool_runtime.policy import ToolPolicy
+
+        calls = {"count": 0}
+
+        def fail_once_then_recover(_args):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise OSError("connection reset synthetic-private-value")
+            return {"answer": "合成恢复结果"}
+
+        async def recovered(request, call, **kwargs):
+            assert kwargs["trace_params"] == {}
+            return await safe_tool_executor.run(
+                tool_key=request.capability,
+                call=call,
+                policy=ToolPolicy(
+                    timeout_ms=1_000,
+                    retries=1,
+                    retry_backoff_ms=0,
+                    circuit_breaker=False,
+                    bulkhead_wait_ms=0,
+                ),
+                operation_type=OperationType.READ,
+                tool_name=request.capability,
+                trace_agent=kwargs["trace_agent"],
+                trace_capability=kwargs["trace_capability"],
+                trace_params=kwargs["trace_params"],
+                on_event=kwargs["on_event"],
+            )
+
+        trace, finished = _install_mcp_test_invoke_doubles(
+            monkeypatch, recovered, adapter_invoke=fail_once_then_recover
+        )
+        response = _post_mcp_test_invoke(client)
+
+        assert response.status_code == 200
+        payload = response.json()
+        record = finished[payload["trace_id"]]
+        assert payload["tool_status"] == "success"
+        assert payload["trace_id"] == trace.id == record.id
+        assert record.status == "success"
+        assert calls["count"] == 2
+        assert record.spans[0].output == {"tool_status": "success"}
+        assert record.spans[0].metrics["retries"] == 1
+        assert record.spans[1].metrics["retries"] == 1
+        assert record.spans[1].input["params"] == {}
+        assert [event["name"] for event in record.spans[0].events] == [
+            "tool.attempt_start",
+            "tool.attempt_failed",
+            "tool.retry_scheduled",
+            "tool.attempt_start",
+            "tool.attempt_success",
+        ]
+        assert "synthetic-private-value" not in str(record)
+        assert "error" not in record.spans[0].events[0]["attributes"]
+
+    @pytest.mark.parametrize(
+        ("status", "error_code", "expected_trace", "expected_span"),
+        [
+            ("unauthorized", "product_capability_denied", "rejected", "rejected"),
+            ("failed", "BUSINESS_RULE_REJECTED", "error", "error"),
+        ],
+    )
+    def test_test_invoke_trace_distinguishes_expected_refusal_from_business_failure(
+        self, client, monkeypatch, status, error_code, expected_trace, expected_span
+    ):
+        from backend.core.tool_runtime.models import ToolResult, ToolStatus
+
+        async def denied_or_failed(*_args, **_kwargs):
+            return ToolResult(
+                status=ToolStatus(status),
+                tool_name="mcp.knowledge-search",
+                error_code=error_code,
+                error_message="合成结果",
+            )
+
+        trace, finished = _install_mcp_test_invoke_doubles(
+            monkeypatch, denied_or_failed
+        )
+        response = _post_mcp_test_invoke(client)
+
+        assert response.status_code == 200
+        payload = response.json()
+        record = finished[payload["trace_id"]]
+        assert payload["tool_status"] == status
+        assert payload["trace_id"] == trace.id == record.id
+        assert record.status == expected_trace
+        assert record.spans[0].status == expected_span
+        assert record.spans[0].metrics["error_code"] == error_code
+        if status == "unauthorized":
+            assert record.metadata["rejection"]["layer"] == "tool_governance"
+        else:
+            assert "rejection" not in record.metadata
+
+    def test_test_invoke_trace_keeps_degraded_envelope_partial(self, client, monkeypatch):
+        from backend.core.tool_runtime.models import ToolResult, ToolStatus
+
+        async def degraded_envelope(*_args, **_kwargs):
+            return ToolResult(
+                status=ToolStatus.SUCCESS,
+                tool_name="mcp.knowledge-search",
+                data={
+                    "status": "degraded",
+                    "data": {"answer": "合成部分结果"},
+                    "meta": {"degraded_reason": "备用来源只返回部分结果"},
+                },
+            )
+
+        trace, finished = _install_mcp_test_invoke_doubles(
+            monkeypatch, degraded_envelope
+        )
+        response = _post_mcp_test_invoke(client)
+
+        assert response.status_code == 200
+        payload = response.json()
+        record = finished[payload["trace_id"]]
+        assert payload["tool_status"] == "degraded"
+        assert payload["error_message"] == "备用来源只返回部分结果"
+        assert payload["trace_id"] == trace.id == record.id
+        assert record.status == "degraded"
+        assert record.metadata["business_outcome"] == "degraded"
+        assert record.spans[0].metrics["degraded_reason"] == "备用来源只返回部分结果"
+
+    def test_test_invoke_unexpected_exception_keeps_trace_on_http_500(
+        self, client, monkeypatch
+    ):
+        def raise_internal_error(*_args, **_kwargs):
+            raise RuntimeError("synthetic-private-exception")
+
+        trace, finished = _install_mcp_test_invoke_doubles(
+            monkeypatch, raise_internal_error
+        )
+        response = _post_mcp_test_invoke(client)
+
+        assert response.status_code == 500
+        detail = response.json()["detail"]
+        record = finished[detail["trace_id"]]
+        assert detail["code"] == "admin_test_exception"
+        assert detail["trace_id"] == trace.id == record.id
+        assert record.status == "error"
+        assert "synthetic-private-exception" not in response.text
+
+    def test_test_invoke_returns_finished_trace_id_without_copying_args_to_summary(
+        self, client, monkeypatch
+    ):
+        """管理端只读测试失败也要回 Trace，并保持 Trace 摘要不带测试参数。"""
+        from backend.app.api.routes.admin_mcp_subroutes import tool_routes
+        from backend.core.tool_governance import guard as tool_guard
+        from backend.core.tool_runtime.models import ToolResult, ToolStatus
+        from backend.infra.mcp_registry import store as mcp_store
+        from backend.observability.tracer import trace_collector
+        from backend.security import delegated_token_context
+
+        trace = SimpleNamespace(id="a1b2c3d4e5f6", tags={})
+        trace_start: dict = {}
+        trace_span: dict = {}
+        trace_finish: dict = {}
+
+        def start_trace(**kwargs):
+            trace_start.update(kwargs)
+            return trace
+
+        def start_span(span_id, **kwargs):
+            trace_span.update({"span_id": span_id, **kwargs})
+            return object()
+
+        def end_span(_span, *, output=None, metrics=None, status="success"):
+            trace_span["ended"] = {
+                "output": output,
+                "metrics": metrics,
+                "status": status,
+            }
+
+        def finish_trace(record, answer, total_ms, *, model, provider=""):
+            trace_finish.update({
+                "record": record,
+                "answer": answer,
+                "total_ms": total_ms,
+                "model": model,
+                "provider": provider,
+            })
+
+        async def require_admin(_request):
+            return SimpleNamespace(actor="u-admin-1")
+
+        async def fake_execute(*_args, **_kwargs):
+            return ToolResult(
+                status=ToolStatus.FAILED,
+                tool_name="mcp.knowledge-search",
+                error_code="UPSTREAM_TIMEOUT",
+                error_message="合成上游超时",
+            )
+
+        @contextmanager
+        def scoped_token(*_args, **_kwargs):
+            yield
+
+        row = {
+            "capability_slug": "knowledge-search",
+            "status": "approved",
+            "schema_changed": False,
+            "conn_enabled": True,
+            "governance": {"operation": "read"},
+        }
+        monkeypatch.setattr(tool_routes, "require_admin_user", require_admin)
+        monkeypatch.setattr(tool_routes, "_tenant_of", lambda *_args: "tenant_gate_test")
+        monkeypatch.setattr(tool_routes, "_actor_of", lambda *_args: "u-admin-1")
+        monkeypatch.setattr(
+            tool_routes,
+            "current_load_tool",
+            lambda _fallback: lambda _tool_id, _tenant: row,
+        )
+        monkeypatch.setattr(
+            tool_routes,
+            "current_audit",
+            lambda _fallback: lambda *_args, **_kwargs: None,
+        )
+        monkeypatch.setattr(mcp_store, "get_runtime", lambda _capability: object())
+        monkeypatch.setattr(tool_guard.governance_runtime, "execute", fake_execute)
+        monkeypatch.setattr(
+            delegated_token_context,
+            "verified_local_access_token",
+            lambda *_args, **_kwargs: "synthetic-token",
+        )
+        monkeypatch.setattr(delegated_token_context, "scoped_request_subject_token", scoped_token)
+        monkeypatch.setattr(trace_collector, "start", start_trace)
+        monkeypatch.setattr(trace_collector, "start_span", start_span)
+        monkeypatch.setattr(trace_collector, "end_span", end_span)
+        monkeypatch.setattr(trace_collector, "finish", finish_trace)
+
+        response = client.post(
+            "/admin/mcp/tools/7/test-invoke",
+            headers={**ADMIN_HEADERS, "Authorization": "Bearer synthetic-token"},
+            json={
+                "arguments": {"question_id": "synthetic-private-value"},
+                "product_key": "agent",
+            },
+        )
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["tool_status"] == "failed"
+        assert payload["trace_id"] == trace.id
+        assert trace_start["question"] == "管理端只读工具测试：mcp.knowledge-search"
+        assert "synthetic-private-value" not in trace_start["question"]
+        assert trace_span["input"] == {
+            "tool_id": 7,
+            "capability": "mcp.knowledge-search",
+            "product_key": "agent",
+        }
+        assert trace_span["ended"]["status"] == "error"
+        assert trace_span["ended"]["metrics"]["error_code"] == "UPSTREAM_TIMEOUT"
+        assert trace_finish["record"] is trace
+        assert trace_finish["answer"] == "管理端只读测试 failed"
 
 
 class TestSsrfGuard:

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from backend.customer_service import reporter
+from backend.observability.tracer import Span, TraceCollector, TraceRecord
 
 
 def test_output_guard_runs_after_response_composer(monkeypatch):
@@ -50,7 +51,13 @@ def test_output_guard_failure_returns_safe_template(monkeypatch):
 
 
 def test_reporter_records_task_and_pending_trace_fields(monkeypatch):
-    tracer = SimpleNamespace(tags={})
+    tracer = TraceRecord(id="trace-synthetic-success")
+    tracer.spans.append(Span(
+        span_id="root-synthetic",
+        parent_id=None,
+        name="客服请求",
+        type="workflow",
+    ))
     monkeypatch.setattr(
         "backend.observability.tracer.trace_collector.current",
         lambda: tracer,
@@ -71,6 +78,33 @@ def test_reporter_records_task_and_pending_trace_fields(monkeypatch):
     assert tracer.tags["cs_task_count"] == 2
     assert tracer.tags["cs_task_status"] == "success,skipped"
     assert tracer.tags["cs_pending_turn_kind"] == "READ_ONLY_QUERY"
+    assert TraceCollector._aggregate_status(tracer) == "success"
+
+
+def test_handled_business_failure_keeps_trace_outcome_distinct(monkeypatch):
+    trace = TraceRecord(id="trace-synthetic-business-failure")
+    trace.spans.append(Span(
+        span_id="root-synthetic",
+        parent_id=None,
+        name="客服请求",
+        type="workflow",
+    ))
+    monkeypatch.setattr(
+        "backend.observability.tracer.trace_collector.current",
+        lambda: trace,
+    )
+
+    # OrderNotEligibleError 等正常业务拒绝会被专家转成安全回复和 failed task_result，
+    # 不作为未处理异常向上抛出；Trace 应留 task 失败标签，运行状态仍可成功结束。
+    reporter._tag_reporter_trace({
+        "task_plan": {"tasks": [{"task_id": "synthetic-task"}]},
+        "task_results": [{"status": "failed"}],
+        "pending_turn_decision": "none",
+        "cs_route": {"metadata": {}},
+    })
+
+    assert trace.tags["cs_task_status"] == "failed"
+    assert TraceCollector._aggregate_status(trace) == "success"
 
 
 def test_knowledge_response_does_not_make_a_second_model_call(monkeypatch):

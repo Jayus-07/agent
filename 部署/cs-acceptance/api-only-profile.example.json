@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "mode": "api-only",
+  "runId": "cs-api-example-0001",
+  "projectName": "cs-api-acceptance-cs-api-example-0001",
+  "classification": "isolated-test",
+  "production": false,
+  "host": {
+    "dedicated": true,
+    "cpuCores": 4,
+    "memoryMiB": 8192,
+    "availableMemoryMiB": 0,
+    "availableDiskMiB": 0
+  },
+  "endpoint": {
+    "transport": "ssh-local-forward",
+    "baseUrl": "http://127.0.0.1:4380/api",
+    "localBindAddress": "127.0.0.1",
+    "localPort": 4380,
+    "remoteBindAddress": "127.0.0.1",
+    "remotePort": 4380,
+    "targetService": "apisix"
+  },
+  "release": {
+    "sourceSha": "0000000000000000000000000000000000000000",
+    "backendImage": "ghcr.io/example/agent@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "backendSourceSha": "0000000000000000000000000000000000000000",
+    "gatewayConfigSourceSha": "0000000000000000000000000000000000000000",
+    "gatewayConfigSourceFileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "gatewayConfigFile": "/srv/cs-api-acceptance/cs-api-example-0001/apisix.yaml",
+    "gatewayConfigFileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "gatewayBaseImage": "apache/apisix@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "infrastructureImages": {
+    "postgres": "pgvector/pgvector@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "redis": "redis@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "pgbouncer": "edoburu/pgbouncer@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "tenant": {
+    "tenantId": "cs-api-example-0001",
+    "gatewayInjectedTenantId": "cs-api-example-0001",
+    "normalProvisioning": true
+  },
+  "namespaces": {
+    "database": "cs-api-example-0001-database",
+    "cacheRedis": "cs-api-example-0001-cache",
+    "authRedis": "cs-api-example-0001-auth",
+    "queue": "cs-api-example-0001-queue"
+  },
+  "services": {
+    "api": ["apisix", "app"],
+    "workers": ["beat", "cs-dispatcher", "maintenance-worker"],
+    "data": ["postgres", "redis", "auth-redis", "redis-broker", "pgbouncer"],
+    "publicFrontends": []
+  },
+  "controls": {
+    "modelCallsDisabled": true,
+    "paidModelCallsDisabled": true,
+    "noModelProvidersConfigured": true,
+    "realRefundsDisabled": true,
+    "externalCallbacksDisabled": true,
+    "noSeedData": true,
+    "dedicatedDatabase": true,
+    "dedicatedRedis": true,
+    "dedicatedQueue": true,
+    "normalLoginRequired": true,
+    "tenantProvisionedThroughNormalFlow": true,
+    "schemaMatchesRelease": true,
+    "businessGatewayMode": "sandbox",
+    "refundRequestMode": "sandbox"
+  },
+  "diskBudget": {
+    "imageUnpackedMiB": {
+      "backend": null,
+      "apisix": null,
+      "postgres": null,
+      "redis": null,
+      "pgbouncer": null
+    },
+    "dataAndLogsReserveMiB": 1024,
+    "rollbackBackendReserveMiB": 0
+  }
+}

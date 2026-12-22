@@ -19,6 +19,7 @@ import {
   getSsoProviders,
   getSavedUsername,
   login,
+  navigateAfterLogin,
   safeRedirectPath,
   saveUsername,
   startSsoLogin,
@@ -113,7 +114,11 @@ function LoginForm() {
   }, []);
 
   const goNext = () => {
-    router.replace(redirect.startsWith("/") ? redirect : "/agent");
+    navigateAfterLogin(
+      redirect,
+      (target) => router.replace(target),
+      (target) => window.location.assign(target),
+    );
   };
 
   const handleSubmit = async (e: FormEvent) => {

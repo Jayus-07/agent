@@ -402,6 +402,9 @@ MIGRATION_TARGETS: dict[str, str] = {
     "158_mcp_oauth_on_behalf_of.sql": "memory",
     # 超时工单摘要任务持久化，确保 LLM 超时或 worker 重启后可以续跑。
     "159_cs_timeout_ticket_summary_jobs.sql": "memory",
+    # 项目内 MCP OAuth 授权服务器，令牌哈希与用户会话存于 memory.auth。
+    "160_mcp_local_oauth_authorization_server.sql": "memory",
+    "161_agent_failed_attempt_history.sql": "memory",
 }
 
 # 数字排序之外需要压到最后执行的（依赖其它迁移先建好的对象）。
@@ -646,6 +649,26 @@ _TERMINATE_READONLY_SESSIONS_SQL = (
 )
 
 
+def validate_business_database_identifier(dbname: str) -> None:
+    """只接受可安全写入 PostgreSQL DDL 的业务库标识符。"""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", dbname or ""):
+        raise ValueError(
+            "BUSINESS_PGDATABASE 不是合法 PostgreSQL 标识符 "
+            "（无法安全内插 DDL）"
+        )
+
+
+def target_readonly_role_database(sql_text: str, dbname: str) -> str:
+    """把 004 的库级授权指向配置业务库，并先校验可安全内插的标识符。"""
+    validate_business_database_identifier(dbname)
+    if dbname == "agent_business":
+        return sql_text
+    return sql_text.replace(
+        "ON DATABASE agent_business",
+        f'ON DATABASE "{dbname}"',
+    )
+
+
 def block_readonly_roles_for_migrations(
     conn,
     *,
@@ -740,14 +763,21 @@ def pending_readonly_authorization_migrations(
     conn,
     *,
     force: bool = False,
+    business_db: str = "agent_business",
 ) -> tuple[str, ...]:
     """返回待执行的只读权限迁移；无法判断时让调用方按需安全阻断。"""
     if force:
+        source_sql = (MIGRATIONS_DIR / "004_readonly_role.sql").read_text(
+            encoding="utf-8",
+        )
+        target_readonly_role_database(source_sql, business_db)
         return _READONLY_AUTHORIZATION_MIGRATIONS
 
     pending: list[str] = []
     for filename in _READONLY_AUTHORIZATION_MIGRATIONS:
         sql_text = (MIGRATIONS_DIR / filename).read_text(encoding="utf-8")
+        if filename == "004_readonly_role.sql":
+            sql_text = target_readonly_role_database(sql_text, business_db)
         expected_checksum = checksum_of(sql_text)
         with conn.cursor() as cur:
             cur.execute(
@@ -1052,15 +1082,7 @@ def heal_missing_readonly_role(
         return "absent-but-untracked（fresh 或跟踪表未登记，由迁移链建角色）"
 
     sql = (MIGRATIONS_DIR / "004_readonly_role.sql").read_text(encoding="utf-8")
-    # 004 硬编码 GRANT CONNECT ON DATABASE agent_business；存量库名可能
-    # 不同（BUSINESS_PGDATABASE），重放时对齐实际库名。DDL 无法参数化，
-    # dbname 来自环境变量（BUSINESS_PGDATABASE），内插前先做标识符校验
-    # quick-fail，不让配置错误变成 DDL 注入面。
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", dbname or ""):
-        raise ValueError(
-            f"BUSINESS_PGDATABASE 不是合法 PostgreSQL 标识符（无法安全内插 DDL）: {dbname!r}"
-        )
-    sql = sql.replace("ON DATABASE agent_business", f"ON DATABASE {dbname}")
+    sql = target_readonly_role_database(sql, dbname)
     with conn.cursor() as cur:
         cur.execute(sql)
     conn.commit()
@@ -1157,6 +1179,11 @@ def main() -> int:
     business_db = os.getenv("BUSINESS_PGDATABASE", "agent_business")
     ro_user = os.getenv("PG_READONLY_USER", "agent_readonly")
     ro_pw = os.getenv("PG_READONLY_PASSWORD", "")
+    try:
+        validate_business_database_identifier(business_db)
+    except ValueError as exc:
+        print(f"[init_db] ✗ {exc}")
+        return 2
     targets = {"memory": memory_db, "business": business_db}
 
     plan, unknown = discover_migrations()
@@ -1233,6 +1260,7 @@ def main() -> int:
                     pending_readonly = pending_readonly_authorization_migrations(
                         conn,
                         force=args.force,
+                        business_db=business_db,
                     )
                     if pending_readonly:
                         block_readonly_roles_for_migrations(
@@ -1266,6 +1294,8 @@ def main() -> int:
                               f"{RUNTIME_MANAGED_MIGRATIONS[name]}")
                         continue
                     sql = (MIGRATIONS_DIR / name).read_text(encoding="utf-8")
+                    if db_key == "business" and name == "004_readonly_role.sql":
+                        sql = target_readonly_role_database(sql, business_db)
                     t0 = time.time()
                     status, detail = apply_migration(
                         conn,

@@ -66,6 +66,8 @@ async def access_log_middleware(request: Request, call_next):
         elapsed_ms = (time.perf_counter() - start) * 1000
         path = request.url.path
         query = request.url.query
+        if path in {"/login", "/auth/oauth/authorize", "/api/auth/oauth/authorize"}:
+            query = "[redacted]"
         logger.info(
             "[Access] ip=%s user=%s auth=%s %s %s%s -> %s %.1fms trace=%s",
             client_ip(request),

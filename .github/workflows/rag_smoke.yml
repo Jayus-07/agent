@@ -231,6 +231,7 @@ jobs:
             backend/tests/test_mcp_tenant_rate_limit.py \
             backend/tests/test_mcp_business_tools.py \
             backend/tests/test_mcp_protocol.py \
+            backend/tests/test_mcp_rag_error_contract.py \
             backend/tests/test_registry_consistency.py::TestProtocolEndpointParity \
             backend/tests/mcp_registry/test_specs.py \
             backend/tests/mcp_registry/test_runtime_merge.py \
@@ -449,6 +450,7 @@ jobs:
             backend/tests/api/test_rbac_super_admin_guard.py \
             backend/tests/api/test_api_keys.py \
             backend/tests/api/test_apisix_b4_direct_routes.py \
+            backend/tests/api/test_mcp_oauth_authorization_server.py \
             backend/tests/api/test_cs_ops_stats.py \
             backend/tests/api/test_cs_admin_claim_regression.py \
             backend/tests/api/test_cs_admin_close_tenant_regression.py \

@@ -266,6 +266,8 @@ export interface AgentTrace {
 }
 
 export interface Message {
+  /** Display-only, sanitized failure restored by the history endpoint. */
+  restoredFailure?: 'timeout' | 'unavailable' | 'failed'
   taskId?: string
   id: string
   role: 'user' | 'assistant'

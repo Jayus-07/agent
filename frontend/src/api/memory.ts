@@ -62,6 +62,8 @@ export async function listProfileMemories(limit = 50): Promise<ProfileMemory[]> 
 
 /** GET /memory/agent/sessions/{id} — 获取会话消息 */
 type StoredSessionMessage = {
+  id?: string | number
+  failure_status?: string
   role: string
   content: string
   created_at?: string | null

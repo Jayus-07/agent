@@ -199,6 +199,9 @@ def test_migration_classification_categories():
         "backend/sql/migrations/158_mcp_oauth_on_behalf_of.sql"
     ) == "non_ai"
     assert _mod.classify_migration(
+        "backend/sql/migrations/161_agent_failed_attempt_history.sql"
+    ) == "non_ai"
+    assert _mod.classify_migration(
         "backend/sql/migrations/162_travel_v2_ai_edit_pending_confirmation.sql"
     ) == "non_ai"
 

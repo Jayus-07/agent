@@ -9,7 +9,7 @@ import { getMyStatus, type AgentStatusView } from './workspace/api'
 
 // cs-workstation-v2 P0 新工作台壳：独立于旧 components/layout/Sidebar，
 // Phase 8 切换 /cs/workspace 后旧壳整体退役。
-// P5：nav 按 cs_role 过滤 supervisorOnly 项（退款审核/看板对 agent 隐藏）；
+// 按 cs_role 过滤 supervisorOnly 项（工单管理/退款审核对 agent 隐藏）；
 // 角色未加载前不显示受限入口（安全默认）。
 export default function WorkstationShell({
   children,
@@ -18,6 +18,7 @@ export default function WorkstationShell({
 }) {
   const pathname = usePathname()
   const [role, setRole] = useState<string | null>(null)
+  const [roleUnavailable, setRoleUnavailable] = useState(false)
   const [username, setUsername] = useState<string>('')
   const [loggingOut, setLoggingOut] = useState(false)
 
@@ -30,12 +31,16 @@ export default function WorkstationShell({
     getMyStatus()
       .then((status: AgentStatusView) => {
         if (!cancelled) {
+          setRoleUnavailable(false)
           setRole(String(status.cs_role ?? 'agent'))
           if (status.display_name) setUsername(status.display_name)
         }
       })
       .catch(() => {
-        if (!cancelled) setRole('agent')
+        if (!cancelled) {
+          setRole(null)
+          setRoleUnavailable(true)
+        }
       })
     return () => {
       cancelled = true
@@ -43,7 +48,13 @@ export default function WorkstationShell({
   }, [])
 
   const isSupervisor = role === 'supervisor' || role === 'admin'
-  const roleLabel = isSupervisor ? '客服主管' : '客服坐席'
+  const roleLabel = roleUnavailable
+    ? '客服权限暂不可用'
+    : role === null
+      ? '正在核验客服身份'
+      : isSupervisor
+        ? '客服主管'
+        : '客服坐席'
   const displayUser = username || 'ops_cs_agent'
 
   const handleLogout = async () => {

@@ -1,0 +1,205 @@
+{
+  "format": "customer-service-release-input-sha256-v1",
+  "base_branch": "codex/cs-unified-acceptance-20261207",
+  "base_commit": "8b8903dcc5952ab503a72231f31bb87ccc707802",
+  "groups": {
+    "app": {
+      "runtime": [
+        {
+          "path": "backend/app/api/routes/cs_admin_subroutes/conversations.py",
+          "sha256": "b26d9cbed874331da79aab53e920a676281b46f9f2557a58aa75c4f108371623"
+        },
+        {
+          "path": "backend/app/api/routes/cs_admin_subroutes/handoff.py",
+          "sha256": "c52b435330356369ce27f5c78d74b27f8fb8d62ef9b74044489921238e270558"
+        },
+        {
+          "path": "backend/app/api/routes/cs_agent_offers.py",
+          "sha256": "067579e9936014c1ae0b0eb20fb89fefe02d0d0ad50e712830bc4772079c8cd5"
+        },
+        {
+          "path": "backend/app/api/routes/cs_dispatch.py",
+          "sha256": "f936f71f16ced33411d73c2447e825e97641896a652275a1c7d6d77348c11cfd"
+        },
+        {
+          "path": "backend/config/customer_service.py",
+          "sha256": "b3d04ded4195bf713d10c3b7207f65ae0354374b4adc950a800a98c7440cf537"
+        },
+        {
+          "path": "backend/customer_service/handoff/dispatch/reaper.py",
+          "sha256": "59c013633595785eb6cac6a38eebdf038f8f9063969585e02454042361778d2e"
+        },
+        {
+          "path": "backend/customer_service/trace.py",
+          "sha256": "d473a8159867d1cf3c3a37061420274cad5bdc1f5bdc2c261e75695261e84394"
+        },
+        {
+          "path": "backend/observability/trace_store.py",
+          "sha256": "63fbd44571c379ec8d97d7ad066cf22d887ebcd5ca365663a97be62f96bb288d"
+        },
+        {
+          "path": "backend/observability/trace_store_pg.py",
+          "sha256": "809287faeb856c999c27f6f8cfbdc701114d959e065b030f67541241f780a2d8"
+        },
+        {
+          "path": "scripts/ensure_dbs.py",
+          "sha256": "a6230dade11edb1bbd48b42c8bff59f0b27d1d7742c4a3d322a909d3a7338795"
+        },
+        {
+          "path": "scripts/init_db.py",
+          "sha256": "fe998879ad3b365a9d75b2deffe9ad748d77e5371e824e700638e4369670a537"
+        }
+      ],
+      "tests": [
+        {
+          "path": "backend/tests/api/test_cs_admin_agent_message_trace.py",
+          "sha256": "f62806956933a237259eee598ef87db7cec70f686db94621d41bd29187b331c8"
+        },
+        {
+          "path": "backend/tests/api/test_cs_admin_api.py",
+          "sha256": "d121f25653f3b812fdf0c2f265f4a1ded76f5f9633f55bb1185bb406ad026d03"
+        },
+        {
+          "path": "backend/tests/api/test_cs_admin_claim_regression.py",
+          "sha256": "c0509ed21ae5341f0f565e987f1d6b1879b175c571dcdbccd0b83d64784a83b3"
+        },
+        {
+          "path": "backend/tests/api/test_cs_agent_message_idempotency.py",
+          "sha256": "d84d446e950a024e2e6a48008dfec9f01f3b6768da522d391ba00e9183362917"
+        },
+        {
+          "path": "backend/tests/api/test_cs_agent_offers_api.py",
+          "sha256": "5d4609468e6aa1f8e9f7f11874c0712d9a618d4b27a8e4e040c20835a85fe5d5"
+        },
+        {
+          "path": "backend/tests/api/test_cs_dispatch.py",
+          "sha256": "a509f5cb1756710dd5a016798b563674e3e571988ccb9c85b178fd94c8239df3"
+        },
+        {
+          "path": "backend/tests/customer_service/test_business_service_mock_flow.py",
+          "sha256": "60f61143f09abd63826aca008e8a5b329bec0c3d9654577cf27bf78b4d058f59"
+        },
+        {
+          "path": "backend/tests/customer_service/test_dispatch_offers.py",
+          "sha256": "32fccceaeee415e2468f63a529fdbae9a56a03edcb6856e7dfdbed91d6e86711"
+        },
+        {
+          "path": "backend/tests/customer_service/test_reporter_facts.py",
+          "sha256": "2d4edf54518e5a1893f04f193797e336233c25a5cb03fe8b36c4131375e85a45"
+        },
+        {
+          "path": "backend/tests/customer_service/test_timeout_ticket_maintenance_real_pg.py",
+          "sha256": "41132d9aa333fa66d8c6758b4426a4fc4940d38963400864be1e76db19aa8eed"
+        },
+        {
+          "path": "backend/tests/customer_service/test_timeout_ticket_summary_jobs.py",
+          "sha256": "61b434a40aa6a427f3d6c83f135ec32fb463ece589348407474a2f2af6858868"
+        },
+        {
+          "path": "backend/tests/test_startup_validation.py",
+          "sha256": "d57b57f30889530de12a3b55e2c2da3695430a575f809897f3d454ffcf06115b"
+        }
+      ]
+    },
+    "customer_frontend": {
+      "runtime": [
+        {
+          "path": "frontend/src/cs2/ConfirmCard.tsx",
+          "sha256": "17b2f06487a86e05dba7cf50045c6799a1ff35abba77800e421e66594a4f4ff2"
+        },
+        {
+          "path": "frontend/src/cs2/CustomerAnswerMarkdown.tsx",
+          "sha256": "ac7025551ba88793b9fcd421a30d563077f7a10c69ba6750edf8b53691b72d33"
+        },
+        {
+          "path": "frontend/src/cs2/CustomerServicePage.tsx",
+          "sha256": "53ac80905421fa588369be847a112508b7d99895efc26b599ee44e930c72b57b"
+        }
+      ],
+      "tests": [
+        {
+          "path": "frontend/src/cs2/customer-service-page.test.tsx",
+          "sha256": "d7596aa07e78f8a4971a87c98589c46a25783e3c377040128e5944d293650ee6"
+        }
+      ]
+    },
+    "agent_manager": {
+      "runtime": [
+        {
+          "path": "frontend-cs/src/app/cs/refunds/page.tsx",
+          "sha256": "98a568a7ab667d34fc5a66a6d00552acb35fe37a48afe15783ca8e2ca205a7de"
+        },
+        {
+          "path": "frontend-cs/src/cs2/ConversationsAdminPage.tsx",
+          "sha256": "d398ae56b393d20b22bbf26383370a1ea47a3e3d60eb10fea679c23ccccc0c94"
+        },
+        {
+          "path": "frontend-cs/src/cs2/TicketsAdminPage.tsx",
+          "sha256": "4bf893d014db01707c7fc29d421de2308f3c22f72e9152492bae394766b48559"
+        },
+        {
+          "path": "frontend-cs/src/cs2/WorkstationShell.tsx",
+          "sha256": "46295e717c8959b91fc6a90ba64d0358e00aba39248c3300d9b0bfaa2d6edb73"
+        },
+        {
+          "path": "frontend-cs/src/cs2/nav.ts",
+          "sha256": "fe59e80a34f64d0fcc4424c772fcf4736e2eb0838cc2f9134c01fddeb386283e"
+        },
+        {
+          "path": "frontend-cs/src/cs2/workspace/WorkbenchPage.tsx",
+          "sha256": "cfed01c0de949112842f299fd3510a820d0227c3bdd78f6a2b90edad823094e1"
+        },
+        {
+          "path": "frontend-cs/src/cs2/workspace/api.ts",
+          "sha256": "9ea39aa24c0819d6ecae67427bbae4d6b93990fcd8dc281faf1393c414e05ded"
+        },
+        {
+          "path": "frontend-cs/src/cs2/workspace/reply-recovery.ts",
+          "sha256": "5ea1cfab7a9d8986fb9f3f914868b199adccd3fad0790804ec1725a5ea66cf6f"
+        }
+      ],
+      "tests": [
+        {
+          "path": "frontend-cs/src/app/cs/dashboard/page.test.tsx",
+          "sha256": "b51744152cfe156b2ea3c4d692dc68240fad83afb05498b27c93563774f2eeea"
+        },
+        {
+          "path": "frontend-cs/src/app/cs/refunds/page.test.tsx",
+          "sha256": "db03071b1f64f1586bae891ee6c3512924dda6883848455c11f5bdc3e651d206"
+        },
+        {
+          "path": "frontend-cs/src/cs2/conversations-admin.test.tsx",
+          "sha256": "81416e42c74eb446c332606708a4214f153c125bf4925a73e7f5ff6d0739cc7a"
+        },
+        {
+          "path": "frontend-cs/src/cs2/nav.test.ts",
+          "sha256": "2de634b9832829f4bf967e321f506e57d150fb63a32fee637a07b2a05a5cfb05"
+        },
+        {
+          "path": "frontend-cs/src/cs2/tickets-admin-page.test.tsx",
+          "sha256": "8e8416fd510312d7bf281309565dac00c94c65c38feba3168976130985dfc395"
+        },
+        {
+          "path": "frontend-cs/src/cs2/workspace/use-agent-socket.test.tsx",
+          "sha256": "df17ab35935d45e4bc5334d8abbf490131b958e6de58ef9c833c0fa703cabb53"
+        },
+        {
+          "path": "frontend-cs/src/cs2/workspace/api.test.ts",
+          "sha256": "02846c727fec2869df57e31cccfd2858fe3652c3d5efd1159a7f023746353fc9"
+        },
+        {
+          "path": "frontend-cs/src/cs2/workspace/reply-recovery.test.ts",
+          "sha256": "60ac1a97dbd662e288e80772707dfd157da69476c29eb2bc880f17f2e72d4d85"
+        },
+        {
+          "path": "frontend-cs/src/cs2/workspace/workbench-page.test.tsx",
+          "sha256": "9e19a83b9cd02149421c75ad561e528d841c3da7560db8104370ed9d1b3f60c7"
+        },
+        {
+          "path": "frontend-cs/src/cs2/workstation-shell.test.tsx",
+          "sha256": "a683fad6a7dfa956153c3c442189cc4032f808e126f13aa111c44a8a101c8d28"
+        }
+      ]
+    }
+  }
+}

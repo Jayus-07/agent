@@ -20,6 +20,16 @@ const nextConfig = {
   // 就永远不会被命中（2026-09-16 实测：请求全部走 rewrite、Key 未注入、后端 401）。
   // 临时绕过网关直连后端调试时：API_URL=http://localhost:8000（后端路由无
   // /api 前缀，需同时给代理路由的 target 去掉 /api，或临时恢复本 rewrite）。
+  async headers() {
+    const authHeaders = [
+      { key: 'Referrer-Policy', value: 'no-referrer' },
+      { key: 'Cache-Control', value: 'no-store' },
+    ]
+    return [
+      { source: '/login', headers: authHeaders },
+      { source: '/login/sso/callback', headers: authHeaders },
+    ]
+  },
 }
 
 module.exports = nextConfig

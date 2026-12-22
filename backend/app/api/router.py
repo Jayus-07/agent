@@ -51,6 +51,7 @@ from backend.app.api.routes import (
     mall,
     maps,
     mcp,
+    mcp_oauth,
     memory,
     observability,
     prompts,
@@ -87,6 +88,8 @@ api_router = APIRouter()
 # ── 业务路由 ──────────────────────────────────
 api_router.include_router(auth_local.router)  # 自建认证（2026-09-15 拆分，替代 Java auth-service）
 api_router.include_router(auth_local.sys_router)  # 用户中心（register）
+api_router.include_router(mcp_oauth.metadata_router)  # OAuth AS 元数据发现（RFC 8414）
+api_router.include_router(mcp_oauth.router)  # MCP OAuth 授权码、令牌与 introspection
 api_router.include_router(auth_sso.public_router)  # 外部身份确认 + 本地会话签发
 api_router.include_router(auth_sso.admin_router)  # 本地管理员配置和身份显式绑定
 api_router.include_router(rbac.router)  # 管理端 RBAC、客服档案与会话撤销

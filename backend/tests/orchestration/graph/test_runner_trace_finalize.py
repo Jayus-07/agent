@@ -64,6 +64,7 @@ def _spy_finish(monkeypatch):
 class _FakeMemory:
     def __init__(self):
         self.end_turn_calls = []
+        self.failed_attempts = []
         self.end_turn_idempotency_keys = []
         self.end_turn_answer_metadata = []
 
@@ -83,6 +84,9 @@ class _FakeMemory:
         self.end_turn_calls.append((session_id, question, answer))
         self.end_turn_idempotency_keys.append(idempotency_key)
         self.end_turn_answer_metadata.append(answer_metadata)
+
+    def record_failed_attempt(self, session_id, **kwargs):
+        self.failed_attempts.append((session_id, kwargs))
 
 
 def _root(record):
@@ -395,6 +399,7 @@ def test_worker_exception_finishes_once_with_error(_spy_finish):
     assert "error" in names
     assert len(_spy_finish.calls) == 1
     record, _answer = _spy_finish.calls[0]
+    assert next(event for event in out if event["event"] == "error")["data"]["trace_id"] == record.id
     root = _root(record)
     assert root.end_time != ""
     assert root.status == "error"
@@ -402,14 +407,45 @@ def test_worker_exception_finishes_once_with_error(_spy_finish):
     assert sys_obj._memory.end_turn_calls == []
 
 
+def test_worker_error_finishes_before_client_closes_stream(_spy_finish):
+    sys_obj = _make_system(_ExplodingGraph(_events_normal()))
+    stream = sys_obj.stream_events(
+        "Synthetic failure test", "s-error-close", kb_id="default", user_id="u-1",
+        tenant_id="tenant-a", product_id="agent",
+    )
+    try:
+        frame = next(event for event in stream if event["event"] == "error")
+        assert len(_spy_finish.calls) == 1
+        record, _answer = _spy_finish.calls[0]
+        assert frame["data"]["trace_id"] == record.id
+        assert _root(record).status == "error"
+        [(session, failure)] = sys_obj._memory.failed_attempts
+        assert session == "s-error-close"
+        assert failure["trace_id"] == record.id
+        assert failure["user_id"] == "u-1"
+        assert failure["tenant_id"] == "tenant-a"
+        assert failure["product"] == "agent"
+        assert "question" not in failure
+    finally:
+        stream.close()
+    assert len(_spy_finish.calls) == 1
+
+
 def test_worker_timeout_does_not_persist_memory(_spy_finish):
     sys_obj = _make_system(_TimedOutGraph())
-    out = list(sys_obj.stream_events("测试问题", "s-1", user_id="u-1"))
+    out = list(sys_obj.stream_events(
+        "Synthetic timeout", "s-timeout", user_id="u-1",
+        tenant_id="tenant-a", product_id="agent",
+    ))
 
     assert any(event["event"] == "error" for event in out)
     assert not any(event["event"] == "done" for event in out)
     assert len(_spy_finish.calls) == 1
     assert sys_obj._memory.end_turn_calls == []
+    [(session, failure)] = sys_obj._memory.failed_attempts
+    assert session == "s-timeout"
+    assert failure["error_code"] == "TIMEOUT"
+    assert failure["trace_id"] == _spy_finish.calls[0][0].id
 
 
 def test_double_close_does_not_finish_twice(_spy_finish):

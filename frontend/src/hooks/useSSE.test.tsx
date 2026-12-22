@@ -59,6 +59,19 @@ afterEach(() => {
 })
 
 describe('useSSE 会话级模型覆盖', () => {
+  it('keeps the backend trace ID on a failed streamed reply', async () => {
+    const traceId = 'c0ffeedecaf0'
+    vi.mocked(streamChat).mockImplementation(async function* () {
+      yield { event: 'error', data: { code: 'UPSTREAM_UNAVAILABLE', message: 'Service unavailable.', trace_id: traceId } } as any
+    })
+    const sessionId = useChatStore.getState().newSession()
+    const api = mount()
+    await act(async () => { await api.startStream('Synthetic question', sessionId) })
+    const message = useChatStore.getState().sessions.find((s) => s.id === sessionId)?.messages.at(-1)
+    expect(message?.trace_id).toBe(traceId)
+    expect(useChatStore.getState().isLoading).toBe(false)
+  })
+
   it('长任务交接只保存任务编号，后续继续不重发原问题', async () => {
     vi.mocked(streamChat).mockImplementation(async function* () {
       yield { event: 'done', data: { answer: '长任务已开始', elapsed: 0, task_id: 'task-1' } }
