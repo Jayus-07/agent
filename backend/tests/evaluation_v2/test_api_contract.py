@@ -1180,7 +1180,7 @@ def test_sql_run_rejects_online_mode_before_creating_or_queueing_run(monkeypatch
         ))
 
     assert captured.value.status_code == 422
-    assert "尚未接入受控测试数据库查询" in captured.value.detail
+    assert captured.value.detail == "SQL 评测方式不受支持"
 
 
 def test_evidence_anchor_is_derived_from_authorized_current_source(monkeypatch):

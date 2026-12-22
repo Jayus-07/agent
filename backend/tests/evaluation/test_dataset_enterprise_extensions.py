@@ -254,10 +254,10 @@ def test_managed_worker_authorization_and_cancel_boundary(monkeypatch):
         managed_tasks.execute(record, execution_id="lease", heartbeat=heartbeat)
 
 
-def test_eval_workflow_routes_to_existing_report_worker():
+def test_eval_workflow_routes_to_dedicated_evaluation_worker():
     from backend.tasks.queue_router import resolve_for_workflow
 
-    assert resolve_for_workflow("rag_eval").workload_class == "report"
+    assert resolve_for_workflow("rag_eval").workload_class == "evaluation"
 
 
 def test_snapshot_content_tampering_fails_closed():
@@ -408,8 +408,9 @@ def test_synthesis_uses_visible_snapshot_content_and_keeps_request_budget(monkey
     # ragas 是可选依赖（pyproject extras），CI 的 free contract 环境不安装。
     pytest.importorskip("ragas")
     import asyncio
-    from contextlib import nullcontext
+    from contextlib import contextmanager, nullcontext
     from types import SimpleNamespace
+    from unittest.mock import MagicMock
 
     import ragas.testset
     from ragas.testset.synthesizers.generate import calculate_split_values
@@ -453,6 +454,19 @@ def test_synthesis_uses_visible_snapshot_content_and_keeps_request_budget(monkey
     monkeypatch.setattr(doc_registry, 'DocumentRegistry', lambda: Registry())
     stored_v2 = []
     monkeypatch.setattr(repository, 'ensure_dataset', lambda *_args, **_kwargs: {'dataset_id': 'v2-dataset'})
+    # 生成结果必须汇入一个已存在的 RAG 题集：用替身游标提供目标题集行
+    target_dataset_id = '11111111-1111-4111-8111-111111111111'
+    target_cursor = MagicMock()
+    target_cursor.fetchone.return_value = {
+        'dataset_id': target_dataset_id, 'dataset_key': 'rag-daily',
+        'name': '日常 RAG 核心评测集', 'domain': 'rag',
+    }
+
+    @contextmanager
+    def target_transaction(_tenant_id):
+        yield None, target_cursor
+
+    monkeypatch.setattr(repository, '_transaction', target_transaction)
     def store_candidates(_tenant, _actor, *, source_kind, payloads, request_id):
         stored_v2.extend(payloads)
         assert source_kind == 'document_synthesized'
@@ -536,9 +550,12 @@ def test_synthesis_uses_visible_snapshot_content_and_keeps_request_budget(monkey
     monkeypatch.setattr(ragas.testset, 'TestsetGenerator', Generator)
     request = {'snapshot_id': 'a' * 24, 'task_id': 'task-probe', 'tenant_id': 'default', 'actor': 'user:1', 'count': 5,
                'query_counts': {'single_hop_specific': 3, 'multi_hop_abstract': 1, 'multi_hop_specific': 1},
-               'manifest': {'dataset_key': 'synthetic_probe', 'name': '候选题', 'version': '1.0.0'}}
+               'manifest': {'dataset_key': 'synthetic_probe', 'name': '候选题', 'version': '1.0.0'},
+               'target_dataset_id': target_dataset_id}
     result = synthetic.generate(request, boundary=boundaries.append)
     assert result['review'] == 'pending_review' and result['case_count'] == 5
+    assert result['target_dataset_id'] == target_dataset_id
+    assert result['target_dataset_key'] == 'rag-daily'
     assert result['v2_candidate_count'] == 5 and len(stored_v2) == 5
     assert 'expected' not in stored_v2[0] and stored_v2[0]['observed_answer'] == ''
     assert {item['metadata']['query_type'] for item in stored_v2} == {
@@ -634,13 +651,19 @@ def test_ragas_synthesis_request_checks_type_counts_and_presets():
             'multi_hop_specific': 1,
         },
         'request_id': 'request-probe',
+        'target_dataset_id': '11111111-1111-4111-8111-111111111111',
     }
     assert SynthesisRequest.model_validate(request).query_counts == request['query_counts']
+    with pytest.raises(ValidationError, match='target_dataset_id'):
+        SynthesisRequest.model_validate({
+            key: value for key, value in request.items() if key != 'target_dataset_id'
+        })
     defaulted_request = SynthesisRequest.model_validate({
         'snapshot_id': 'a' * 24,
         'manifest': package()['manifest'],
         'count': 1,
         'request_id': 'default-probe',
+        'target_dataset_id': '11111111-1111-4111-8111-111111111111',
     })
     assert defaulted_request.query_counts == default_query_counts(1)
     assert defaulted_request.dataset_query_counts == default_query_counts(1)
@@ -761,7 +784,7 @@ def test_dispatch_preserves_cancel_and_pause_flags(monkeypatch, dispatch_type):
     monkeypatch.setattr(agent_tasks.execute_agent_task, 'apply_async', lambda **kwargs: sent.append(kwargs) or SimpleNamespace(id='celery-probe'))
     monkeypatch.setattr(task_service, 'mark_queued', lambda *args, **kwargs: None)
     assert task_manager.enqueue_task(record, dispatch_type=dispatch_type) == 'celery-probe'
-    assert sent == [{'args': ['control-probe'], 'queue': 'report'}]
+    assert sent == [{'args': ['control-probe'], 'queue': 'evaluation'}]
 
 
 # ── 批次 6d：load_suite_config veto_rules 透传 ───────────────

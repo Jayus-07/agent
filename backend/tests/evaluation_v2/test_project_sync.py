@@ -21,7 +21,23 @@ def _case(case_id: str, doc: str, snippet: str):
     )
 
 
+def _patch_transaction(monkeypatch):
+    """同步引擎用事务读取题集键与既有用例；回归里用替身游标返回空结果，不连数据库。"""
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+
+    cursor = MagicMock()
+    cursor.fetchall.return_value = []
+
+    @contextmanager
+    def fake_transaction(_tenant_id):
+        yield None, cursor
+
+    monkeypatch.setattr(project_sync, "_transaction", fake_transaction)
+
+
 def test_sync_routes_pass_and_fail_cases_and_publishes_merged_version(monkeypatch):
+    _patch_transaction(monkeypatch)
     created = []
     reviews = []
     published = []
@@ -106,6 +122,7 @@ def test_sync_routes_pass_and_fail_cases_and_publishes_merged_version(monkeypatc
 
 
 def test_sync_fails_closed_when_quote_hits_multiple_anchors(monkeypatch):
+    _patch_transaction(monkeypatch)
     monkeypatch.setattr(
         "backend.app.api.routes.evaluation_subroutes.base.verify_evidence_anchors",
         lambda claims, actor, principal: claims)
