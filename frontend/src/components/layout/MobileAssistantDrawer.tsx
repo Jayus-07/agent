@@ -44,10 +44,12 @@ interface MobileAssistantDrawerProps {
   historyContent?: (onSelectSession: () => void) => ReactNode
   /** 自定义导航区（缺省 = 返回门户/记忆）。interactive 跟随抽屉开合（焦点管理），链接点击后调 close。 */
   navContent?: (close: () => void, interactive: boolean) => ReactNode
+  /** 页面已有自己的入口（如手机底导「我的」）时用：不渲染默认头像按钮，关闭后焦点回到开门事件带来的按钮。 */
+  hideTrigger?: boolean
 }
 
 /** 三个助手页面共用的手机端个人侧栏。 */
-export default function MobileAssistantDrawer({ historyContent, navContent }: MobileAssistantDrawerProps) {
+export default function MobileAssistantDrawer({ historyContent, navContent, hideTrigger = false }: MobileAssistantDrawerProps) {
   const [open, setOpen] = useState(false)
   const [avatarPickerOpen, setAvatarPickerOpen] = useState(false)
   const [username, setUsername] = useState('已登录用户')
@@ -56,6 +58,8 @@ export default function MobileAssistantDrawer({ historyContent, navContent }: Mo
   const [portalRoot, setPortalRoot] = useState<HTMLElement | null>(null)
   const drawerId = useId()
   const triggerRef = useRef<HTMLButtonElement>(null)
+  // 由外部按钮（底导「我的」）打开时记住它，关闭后把焦点还回去；没有外部入口时回到头像按钮。
+  const returnFocusRef = useRef<HTMLElement | null>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
   const avatarPickerOpenRef = useRef(false)
   const avatarInitial = username.slice(0, 1).toUpperCase()
@@ -96,7 +100,12 @@ export default function MobileAssistantDrawer({ historyContent, navContent }: Mo
         setAvatarPresetId(presetId)
       }
     }
-    const handleOpen = () => setOpen(true)
+    const handleOpen = (event: Event) => {
+      // 派发方带上自己（底导「我的」）时，关闭后焦点回到它。
+      const trigger = (event as CustomEvent<{ trigger?: unknown }>).detail?.trigger
+      returnFocusRef.current = trigger instanceof HTMLElement ? trigger : null
+      setOpen(true)
+    }
     window.addEventListener('storage', handleStorage)
     window.addEventListener(AVATAR_EVENT, handleAvatarChange)
     window.addEventListener(ASSISTANT_DRAWER_OPEN_EVENT, handleOpen)
@@ -124,7 +133,8 @@ export default function MobileAssistantDrawer({ historyContent, navContent }: Mo
           return
         }
         setOpen(false)
-        triggerRef.current?.focus()
+        const trigger = returnFocusRef.current ?? triggerRef.current
+        trigger?.focus()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
@@ -139,7 +149,8 @@ export default function MobileAssistantDrawer({ historyContent, navContent }: Mo
   const close = () => {
     setAvatarPickerOpen(false)
     setOpen(false)
-    triggerRef.current?.focus()
+    const trigger = returnFocusRef.current ?? triggerRef.current
+    trigger?.focus()
   }
 
   const selectAvatar = (presetId: AvatarPresetId) => {
@@ -159,18 +170,21 @@ export default function MobileAssistantDrawer({ historyContent, navContent }: Mo
 
   return (
     <>
-      <button
+      {!hideTrigger && <button
         ref={triggerRef}
         type="button"
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          returnFocusRef.current = null
+          setOpen(true)
+        }}
         aria-label="打开个人侧栏"
         aria-expanded={open}
         aria-controls={drawerId}
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent/10
+        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent/10
           text-[13px] font-semibold text-accent transition-colors hover:bg-accent/20"
       >
         {renderAvatar('h-full w-full text-[13px]', 16)}
-      </button>
+      </button>}
 
       {portalRoot && createPortal(
         <div

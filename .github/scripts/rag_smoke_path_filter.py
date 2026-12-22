@@ -368,6 +368,8 @@ NON_AI_MIGRATION_ENTRIES = frozenset({
     # Agent 会话失败回执（chat_sessions.failed_attempt_history，仅展示用，
     # 不改变模型调用面）；init_db.py 已登记为 memory
     "backend/sql/migrations/161_agent_failed_attempt_history.sql",
+    # Travel V2 AI 草案确认扩展既有请求账本，不改变模型推理或计费契约。
+    "backend/sql/migrations/162_travel_v2_ai_edit_pending_confirmation.sql",
 })
 
 

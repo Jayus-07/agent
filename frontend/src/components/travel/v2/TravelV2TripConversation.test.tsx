@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
   getPending: vi.fn(),
   resolvePending: vi.fn(),
   cancelPending: vi.fn(),
+  confirmDraft: vi.fn(),
+  cancelDraft: vi.fn(),
   fetchTrip: vi.fn(),
   fetchTripConversation: vi.fn(),
   stream: vi.fn(),
@@ -23,6 +25,8 @@ vi.mock('@/api/travelV2', async (importOriginal) => ({
   fetchTravelTripAIPendingResolutionV2: mocks.getPending,
   resolveTravelTripAIPendingResolutionV2: mocks.resolvePending,
   cancelTravelTripAIPendingResolutionV2: mocks.cancelPending,
+  confirmTravelTripAIDraftV2: mocks.confirmDraft,
+  cancelTravelTripAIDraftV2: mocks.cancelDraft,
   fetchTravelTripV2: mocks.fetchTrip,
   fetchTravelTripConversationV2: mocks.fetchTripConversation,
   createTravelV2IdempotencyKey: () => 'op-key-0001',
@@ -75,6 +79,15 @@ function makeTrip(revision = 1): TravelTripV2 {
   }
 }
 
+function makeBlueWindowTrip(revision: number, startTime: string): TravelTripV2 {
+  const trip = makeTrip(revision)
+  const item = trip.document.days[0].items[0]
+  item.title = '蓝窗馆'
+  item.start_time = startTime
+  if (item.kind === 'place' && item.place) item.place.name = '蓝窗馆'
+  return trip
+}
+
 function response(key: string, status: TravelAIEditResponseV2['status'], extra: Partial<TravelAIEditResponseV2> = {}): TravelAIEditResponseV2 {
   return {
     status, saved: status === 'saved' || status === 'succeeded', trip_id: tripId,
@@ -82,12 +95,19 @@ function response(key: string, status: TravelAIEditResponseV2['status'], extra: 
   }
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((accept) => { resolve = accept })
+  return { promise, resolve }
+}
+
 function Harness({
-  initialMessages, onTripSaved, onRestoreRequest, trip = makeTrip(),
+  initialMessages, onTripSaved, onRestoreRequest, onRefreshTrip, trip = makeTrip(),
 }: {
   initialMessages: TravelConversationMessage[]
   onTripSaved: (revision: number) => Promise<void> | void
   onRestoreRequest?: (revision: number) => void
+  onRefreshTrip?: () => Promise<void> | void
   trip?: TravelTripV2
 }) {
   const [messages, setMessages] = useState(initialMessages)
@@ -97,6 +117,7 @@ function Harness({
     conversation={{ messages, setMessages, syncError: '' }}
     onTripSaved={onTripSaved}
     onRestoreRequest={onRestoreRequest}
+    onRefreshTrip={onRefreshTrip}
   />
 }
 
@@ -107,11 +128,12 @@ function mount(
   onTripSaved: (revision: number) => Promise<void> | void = vi.fn(),
   onRestoreRequest?: (revision: number) => void,
   trip?: TravelTripV2,
+  onRefreshTrip?: () => Promise<void> | void,
 ) {
   const container = document.createElement('div')
   const root = createRoot(container)
   mounted.push({ root, container })
-  act(() => root.render(createElement(Harness, { initialMessages, onTripSaved, onRestoreRequest, trip })))
+  act(() => root.render(createElement(Harness, { initialMessages, onTripSaved, onRestoreRequest, onRefreshTrip, trip })))
   return { root, container, onTripSaved }
 }
 
@@ -445,6 +467,281 @@ describe('Trip 绑定的 V2 旅游会话', () => {
     expect(page.container.textContent).toContain('已保存')
   })
 
+  it('普通 AI 修改先显示真实差异草案，用户应用后才刷新正式 Revision', async () => {
+    const pending = {
+      pending_id: 'draft-0001', status: 'pending_confirmation' as const,
+      base_revision: 1, expires_at: '2026-10-20T10:00:00Z',
+      change_summary: '把西湖开始时间改到10:00',
+      diff: { changes: [{
+        item_id: `${tripId}-item`, item_title: '西湖', field: 'start_time',
+        before: '09:00', after: '10:00',
+      }] },
+    }
+    const pendingResult = response('op-key-0001', 'pending_confirmation', {
+      saved: false, pending_id: pending.pending_id, pending_confirmation: pending,
+    })
+    mocks.applyEdit.mockResolvedValue(pendingResult)
+    mocks.getStatus.mockResolvedValueOnce(pendingResult).mockResolvedValueOnce(
+      response('op-key-0001', 'succeeded', {
+        saved: true, pending_id: pending.pending_id, new_revision: 2,
+      }),
+    )
+    mocks.confirmDraft.mockResolvedValue(response('op-key-0001', 'succeeded', {
+      saved: true, pending_id: pending.pending_id, new_revision: 2,
+    }))
+    mocks.fetchTrip.mockResolvedValue(makeTrip(2))
+    const page = mount()
+
+    await submit(page.container, '把西湖开始时间改到10:00')
+
+    expect(page.container.textContent).toContain('修改建议预览')
+    expect(page.container.textContent).toContain('原内容：09:00')
+    expect(page.container.textContent).toContain('建议改为：10:00')
+    expect(mocks.confirmDraft).not.toHaveBeenCalled()
+    expect(page.onTripSaved).not.toHaveBeenCalled()
+
+    const apply = [...page.container.querySelectorAll('button')]
+      .find((button) => button.textContent?.includes('应用这项修改'))!
+    await act(async () => {
+      apply.click()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    expect(mocks.confirmDraft).toHaveBeenCalledWith(tripId, pending.pending_id)
+    expect(mocks.fetchTrip).toHaveBeenCalledWith(tripId)
+    expect(page.onTripSaved).toHaveBeenCalledWith(2)
+  })
+
+  it('双击应用只发一次确认，且必须等权威成功状态才刷新正式行程', async () => {
+    const pending = {
+      pending_id: 'draft-double-click', status: 'pending_confirmation' as const,
+      base_revision: 1, expires_at: '2026-10-20T10:00:00Z',
+      change_summary: '把西湖开始时间改到10:00',
+      diff: { changes: [{
+        item_id: tripId + '-item', item_title: '西湖', field: 'start_time',
+        before: '09:00', after: '10:00',
+      }] },
+    }
+    const pendingResult = response('op-key-0001', 'pending_confirmation', {
+      saved: false, pending_id: pending.pending_id, pending_confirmation: pending,
+    })
+    const confirmation = deferred<TravelAIEditResponseV2>()
+    const authoritativeStatus = deferred<TravelAIEditResponseV2>()
+    const onTripSaved = vi.fn()
+    mocks.applyEdit.mockResolvedValue(pendingResult)
+    mocks.getStatus.mockResolvedValueOnce(pendingResult).mockReturnValueOnce(authoritativeStatus.promise)
+    mocks.confirmDraft.mockReturnValue(confirmation.promise)
+    mocks.fetchTrip.mockResolvedValue(makeTrip(2))
+    const page = mount([], onTripSaved)
+
+    await submit(page.container, '把西湖开始时间改到10:00')
+    expect(mocks.getStatus).toHaveBeenCalledOnce()
+    const apply = [...page.container.querySelectorAll('button')]
+      .find((button) => button.textContent?.includes('应用这项修改'))!
+    await act(async () => {
+      apply.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      apply.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+
+    expect(mocks.confirmDraft).toHaveBeenCalledOnce()
+    expect(mocks.confirmDraft).toHaveBeenCalledWith(tripId, pending.pending_id)
+    expect(mocks.fetchTrip).not.toHaveBeenCalled()
+    expect(onTripSaved).not.toHaveBeenCalled()
+
+    confirmation.resolve(response('op-key-0001', 'succeeded', {
+      saved: true, pending_id: pending.pending_id, new_revision: 2,
+    }))
+    await settle()
+    expect(mocks.getStatus).toHaveBeenCalledTimes(2)
+    expect(mocks.fetchTrip).not.toHaveBeenCalled()
+    expect(onTripSaved).not.toHaveBeenCalled()
+
+    authoritativeStatus.resolve(response('op-key-0001', 'succeeded', {
+      saved: true, pending_id: pending.pending_id, new_revision: 2,
+    }))
+    await settle()
+
+    expect(mocks.fetchTrip).toHaveBeenCalledOnce()
+    expect(onTripSaved).toHaveBeenCalledOnce()
+    expect(onTripSaved).toHaveBeenCalledWith(2)
+  })
+
+  it('刷新后恢复仍有效的普通 AI 草案，不重放生成请求；取消不刷新正式行程', async () => {
+    const pending = {
+      pending_id: 'draft-recovered', status: 'pending_confirmation' as const,
+      base_revision: 1, expires_at: '2026-10-20T10:00:00Z',
+      change_summary: '把西湖开始时间改到10:00',
+      diff: { changes: [{
+        item_id: `${tripId}-item`, item_title: '西湖', field: 'start_time',
+        before: '09:00', after: '10:00',
+      }] },
+    }
+    mocks.getStatus.mockResolvedValue(response('op-key-0001', 'pending_confirmation', {
+      saved: false, pending_id: pending.pending_id, pending_confirmation: pending,
+    }))
+    mocks.cancelDraft.mockResolvedValue(response('op-key-0001', 'cancelled', {
+      saved: false, pending_id: pending.pending_id,
+    }))
+    const original: TravelConversationMessage = {
+      id: 'turn-1:user', conversationId, turnId: 'turn-1', role: 'user',
+      text: '把西湖开始时间改到10:00\n[[travel-v2-ai-edit:op-key-0001:1]]',
+    }
+    const page = mount([original])
+    await settle()
+
+    expect(page.container.textContent).toContain('修改建议预览')
+    expect(page.container.textContent).toContain('原内容：09:00')
+    expect(mocks.applyEdit).not.toHaveBeenCalled()
+    expect(page.onTripSaved).not.toHaveBeenCalled()
+
+    const cancel = [...page.container.querySelectorAll('button')]
+      .find((button) => button.textContent?.includes('取消草案'))!
+    await act(async () => {
+      cancel.click()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    expect(mocks.cancelDraft).toHaveBeenCalledWith(tripId, pending.pending_id)
+    expect(page.container.textContent).toContain('正式行程没有变化')
+    expect(page.onTripSaved).not.toHaveBeenCalled()
+  })
+
+  it('刷新后草案已过期时不提供应用动作也不刷新正式行程', async () => {
+    const pending = {
+      pending_id: 'draft-expired', status: 'expired' as const,
+      base_revision: 1, expires_at: '2026-10-20T10:00:00Z',
+      change_summary: '过期草案',
+      diff: { changes: [{
+        item_id: `${tripId}-item`, item_title: '西湖', field: 'start_time',
+        before: '09:00', after: '10:00',
+      }] },
+    }
+    mocks.getStatus.mockResolvedValue(response('op-key-0001', 'expired', {
+      saved: false, pending_id: pending.pending_id, pending_confirmation: pending,
+    }))
+    const original: TravelConversationMessage = {
+      id: 'turn-expired:user', conversationId, turnId: 'turn-expired', role: 'user',
+      text: '把西湖开始时间改到10:00\n[[travel-v2-ai-edit:op-key-0001:1]]',
+    }
+    const page = mount([original])
+    await settle()
+
+    expect(page.container.textContent).toContain('AI 草案已过期')
+    expect([...page.container.querySelectorAll('button')]
+      .some((button) => button.textContent?.includes('应用这项修改'))).toBe(false)
+    expect(page.onTripSaved).not.toHaveBeenCalled()
+    expect(mocks.applyEdit).not.toHaveBeenCalled()
+  })
+
+  it('旧视图仍可确认时收到版本冲突：刷新到蓝窗馆 16:00 的唯一新版本', async () => {
+    const initialTrip = makeBlueWindowTrip(1, '14:00')
+    const serverTrip = makeBlueWindowTrip(2, '16:00')
+    const server = {
+      trip: structuredClone(initialTrip),
+      revisions: [1],
+      confirmAttempts: [] as Array<{
+        httpStatus: number
+        tripId: string
+        pendingId: string
+        expectedRevision: number
+        currentRevision: number
+      }>,
+    }
+    const pending = {
+      pending_id: 'draft-version-conflict', status: 'pending_confirmation' as const,
+      base_revision: 1, expires_at: '2026-10-20T10:00:00Z',
+      change_summary: '把蓝窗馆开始时间改到18:00',
+      diff: { changes: [{
+        item_id: tripId + '-item', item_title: '蓝窗馆', field: 'start_time',
+        before: '14:00', after: '18:00',
+      }] },
+    }
+    const pendingResult = response('op-key-0001', 'pending_confirmation', {
+      saved: false, pending_id: pending.pending_id, pending_confirmation: pending,
+    })
+    const versionConflict = response('op-key-0001', 'failed', {
+      saved: false,
+      code: 'VERSION_CONFLICT',
+      message: '行程版本已变化，不能应用旧的 AI 草案。',
+      pending_id: pending.pending_id,
+      pending_confirmation: { ...pending, status: 'version_conflict' },
+      conflicts: [{
+        conflict_code: 'VERSION_CONFLICT',
+        message: '行程版本已变化，不能应用旧的 AI 草案。',
+        affected_item_ids: [],
+        allowed_resolutions: [],
+      }],
+    })
+    mocks.applyEdit.mockResolvedValue(pendingResult)
+    mocks.getStatus.mockResolvedValueOnce(pendingResult).mockResolvedValueOnce(versionConflict)
+    mocks.confirmDraft.mockImplementation(async (id: string, pendingId: string) => {
+      server.confirmAttempts.push({
+        httpStatus: 409, tripId: id, pendingId,
+        expectedRevision: pending.base_revision, currentRevision: server.trip.revision,
+      })
+      throw new Error('HTTP 409')
+    })
+    const onTripSaved = vi.fn()
+    const onRefreshTrip = vi.fn()
+    let visibleTrip = initialTrip
+    function RefreshHarness() {
+      const [trip, setTrip] = useState(initialTrip)
+      visibleTrip = trip
+      return <Harness
+        initialMessages={[]}
+        onTripSaved={onTripSaved}
+        trip={trip}
+        onRefreshTrip={async () => {
+          onRefreshTrip()
+          setTrip(structuredClone(server.trip))
+        }}
+      />
+    }
+    const container = document.createElement('div')
+    const root = createRoot(container)
+    mounted.push({ root, container })
+    act(() => root.render(createElement(RefreshHarness)))
+    const page = { root, container, onTripSaved }
+
+    await submit(page.container, '把蓝窗馆开始时间改到18:00')
+    expect(page.container.textContent).toContain('修改建议预览')
+    expect(visibleTrip.revision).toBe(1)
+    expect(visibleTrip.document.days[0].items[0]).toMatchObject({ title: '蓝窗馆', start_time: '14:00' })
+
+    // B 先把正式版保存为 v2 / 16:00；A 仍停在 v1，因此仍能点旧草案确认。
+    server.trip = structuredClone(serverTrip)
+    server.revisions.push(serverTrip.revision)
+    expect(server.trip.revision).toBe(2)
+    expect(server.revisions).toEqual([1, 2])
+
+    const apply = [...page.container.querySelectorAll('button')]
+      .find((button) => button.textContent?.includes('应用这项修改'))
+    expect(apply).toBeDefined()
+    expect(apply?.disabled).toBe(false)
+    await act(async () => {
+      apply!.click()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    await settle()
+
+    expect(mocks.confirmDraft).toHaveBeenCalledWith(tripId, pending.pending_id)
+    expect(server.confirmAttempts).toEqual([{
+      httpStatus: 409, tripId, pendingId: pending.pending_id,
+      expectedRevision: 1, currentRevision: 2,
+    }])
+    expect(mocks.getStatus).toHaveBeenLastCalledWith(tripId, 'op-key-0001')
+    expect(page.container.textContent).toContain('行程版本已变化，本次修改没有自动重放')
+    expect(onRefreshTrip).toHaveBeenCalledTimes(1)
+    expect(visibleTrip.revision).toBe(2)
+    expect(visibleTrip.document.days[0].items[0]).toMatchObject({ title: '蓝窗馆', start_time: '16:00' })
+    expect(server.trip.revision).toBe(2)
+    expect(server.revisions).toEqual([1, 2])
+    expect(mocks.fetchTrip).not.toHaveBeenCalled()
+    expect(onTripSaved).not.toHaveBeenCalled()
+    expect(page.container.textContent).not.toContain('服务端操作账本已确认保存')
+    expect([...page.container.querySelectorAll('button')]
+      .some((button) => button.textContent?.includes('应用这项修改'))).toBe(false)
+  })
   it('Pending 只显示服务端选项，用户确认后用稳定独立幂等键提交', async () => {
     const pending = {
       pending_id: 'pending-0001', trip_id: tripId, base_revision: 1,

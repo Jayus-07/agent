@@ -6,7 +6,9 @@ import { LoaderCircle, MessageCircle, RotateCw, Send, Sparkles } from 'lucide-re
 import { ApiError } from '@/api/client'
 import {
   applyTravelTripAIEditV2,
+  cancelTravelTripAIDraftV2,
   cancelTravelTripAIPendingResolutionV2,
+  confirmTravelTripAIDraftV2,
   createTravelV2IdempotencyKey,
   fetchTravelTripAIPendingResolutionV2,
   fetchTravelTripAIEditStatusV2,
@@ -31,13 +33,34 @@ import {
 } from './travelV2Conversation'
 
 const OPERATION_MARKER = /\n\[\[travel-v2-ai-edit:([^:\]]+):(\d+)\]\]$/
-const RESULT_MARKER = /\n\[\[travel-v2-ai-result:([^:\]]+):(read_only|clarify|unsupported|processing|unknown|pending_resolution|succeeded|failed|cancelled|expired|consumed)\]\]$/
+const RESULT_MARKER = /\n\[\[travel-v2-ai-result:([^:\]]+):(read_only|clarify|unsupported|processing|unknown|pending_resolution|pending_confirmation|succeeded|failed|cancelled|expired|consumed)\]\]$/
 const RESTORE_MARKER = /\n\[\[travel-v2-restore:(\d+)\]\]$/
 const TERMINAL_STATUSES = new Set<TravelAIEditStatusV2>([
   'read_only', 'clarify', 'unsupported', 'succeeded', 'failed', 'cancelled', 'expired', 'consumed',
 ])
 const POLL_INTERVAL_MS = 1200
 const POLL_ATTEMPTS = 6
+
+/** 草案 / 冲突项上用户可执行的动作；回执之后都要回到权威状态收口。 */
+type PendingAction = 'apply' | 'cancel' | 'resolve' | 'unresolve'
+
+/** 对某项草案 / 冲突项做过的一次动作；带 failure 表示请求明确没有成功。 */
+interface PendingAttempt {
+  action: PendingAction
+  failure?: unknown
+}
+
+const PENDING_ACTION_LABEL: Record<PendingAction, string> = {
+  apply: '应用这项修改', cancel: '取消草案', resolve: '确认解决选项', unresolve: '取消修改',
+}
+
+/** 权威状态证明条目仍未提交时，对用户说的话与下一步。 */
+const PENDING_ACTION_KEPT: Record<PendingAction, string> = {
+  apply: '正式行程没有变化，这份草案仍然有效。可以稍后再点「应用这项修改」，或选择「取消草案」。',
+  cancel: '这份草案仍然有效，还没有取消。可以稍后再点「取消草案」。',
+  resolve: '正式行程没有变化，冲突仍待解决。可以稍后再选择解决选项，或点「取消修改」。',
+  unresolve: '冲突仍待解决，还没有取消。可以稍后再点「取消修改」。',
+}
 
 interface ConversationState {
   messages: TravelConversationMessage[]
@@ -57,9 +80,16 @@ interface OperationView {
   intent: OperationIntent
   status: TravelAIEditStatusV2
   pending?: TravelAIEditResponseV2['pending_resolution']
+  pendingConfirmation?: TravelAIEditResponseV2['pending_confirmation']
   conflictMessage?: string
   detail: string
+  /** 确认 / 取消 / 冲突处理未能完成时的说明与下一步；条目仍有效时随卡片显示。 */
+  actionNotice?: string
+  /** 回执与权威状态都读不到时记下的动作；之后查到条目仍未提交时据此说明那次操作没有生效。 */
+  unresolvedAction?: PendingAction
 }
+
+type Recoverable = Pick<OperationView, 'pending' | 'pendingConfirmation' | 'conflictMessage'>
 
 export default function TravelV2TripConversation({
   trip,
@@ -129,7 +159,13 @@ export default function TravelV2TripConversation({
     })
   }, [conversationId, setMessages])
 
-  const showUncertain = useCallback((intent: OperationIntent, status: 'processing' | 'unknown', detail: string) => {
+  // 结果待核实时把草案 / 冲突项留在页面上：内容仍可核对，核实前不提供提交入口。
+  const showUncertain = useCallback((
+    intent: OperationIntent,
+    status: 'processing' | 'unknown',
+    detail: string,
+    keep?: Recoverable & { unresolvedAction?: PendingAction },
+  ) => {
     setAssistantResult(
       intent, status,
       status === 'processing'
@@ -137,7 +173,7 @@ export default function TravelV2TripConversation({
         : '结果待核实。系统会按原操作键查询服务端账本，不会重新生成或推测已经保存。',
       status === 'processing' ? '服务端处理中' : '结果待核实', 'warn',
     )
-    updateOperation({ intent, status, detail })
+    updateOperation({ intent, status, detail, ...keep })
   }, [setAssistantResult, updateOperation])
 
   const answerReadOnly = useCallback(async (intent: OperationIntent) => {
@@ -225,10 +261,12 @@ export default function TravelV2TripConversation({
     }
   }, [refreshPending, refreshingTrip, refreshOfficialTrip])
 
-  const loadPending = useCallback(async (intent: OperationIntent, response: TravelAIEditResponseV2) => {
+  const loadPending = useCallback(async (
+    intent: OperationIntent, response: TravelAIEditResponseV2, attempt?: PendingAttempt,
+  ) => {
     if (response.trip_id !== tripRef.current.trip_id || response.operation_key !== intent.key
       || response.base_revision !== intent.expectedRevision || !response.pending_id) {
-      showUncertain(intent, 'unknown', '待解决操作回执身份不匹配。')
+      showUncertain(intent, 'unknown', '待解决操作回执身份不匹配。', recoverable(operationRef.current))
       return
     }
     try {
@@ -241,7 +279,7 @@ export default function TravelV2TripConversation({
         || authoritative.base_revision !== intent.expectedRevision
         || authoritative.pending_id !== response.pending_id
         || !pending || pending.pending_id !== response.pending_id) {
-        showUncertain(intent, 'unknown', '无法核对服务端待解决记录。')
+        showUncertain(intent, 'unknown', '无法核对服务端待解决记录。', recoverable(operationRef.current))
         return
       }
       const pendingStatus = String(pending.status)
@@ -270,7 +308,7 @@ export default function TravelV2TripConversation({
         return
       }
       if (authoritative.status !== 'pending_resolution' || pendingStatus !== 'pending') {
-        showUncertain(intent, 'unknown', '待解决记录不是可确认状态；请查询原操作账本。')
+        showUncertain(intent, 'unknown', '待解决记录不是可确认状态；请查询原操作账本。', recoverable(operationRef.current))
         return
       }
       const status: TravelAIEditStatusV2 = 'pending_resolution'
@@ -279,11 +317,67 @@ export default function TravelV2TripConversation({
         ? '服务端提供了解决选项；只有你明确确认后才会提交。'
         : '服务端没有提供可确认的解决选项，当前操作保持阻塞。'
       setAssistantResult(intent, status, detail, '需要你确认', 'warn')
-      updateOperation({ intent, status, pending, conflictMessage, detail })
+      updateOperation({ intent, status, pending, conflictMessage, detail, actionNotice: attempt ? pendingActionNotice(attempt) : undefined })
     } catch {
-      showUncertain(intent, 'unknown', '待解决操作读取失败。')
+      showUncertain(intent, 'unknown', '待解决操作读取失败。', {
+        ...recoverable(operationRef.current),
+        unresolvedAction: attempt?.action ?? operationRef.current?.unresolvedAction,
+      })
     }
   }, [setAssistantResult, showUncertain, updateOperation])
+
+  /** 草案基于的正式版本已被其它写入推进：服务端只会以 VERSION_CONFLICT 拒绝，
+   * 按过期收口，不再把旧版本草案继续当成可应用。 */
+  const expireStaleDraft = useCallback((
+    intent: OperationIntent,
+    pending: NonNullable<TravelAIEditResponseV2['pending_confirmation']>,
+    reloadHint: boolean,
+  ) => {
+    setAssistantResult(
+      intent, 'expired',
+      `这项 AI 草案基于正式行程 v${pending.base_revision}，当前正式行程已是 v${tripRef.current.revision}；草案已过期。`
+        + (reloadHint ? '请重新载入页面，并基于当前版本重新提出修改。' : '请基于当前版本重新提出修改。'),
+      '草案已过期', 'warn',
+    )
+    updateOperation(null)
+  }, [setAssistantResult, updateOperation])
+
+  const loadPendingConfirmation = useCallback((
+    intent: OperationIntent, response: TravelAIEditResponseV2,
+    attempt?: PendingAttempt,
+  ) => {
+    const pending = response.pending_confirmation
+    if (response.status !== 'pending_confirmation' || response.saved !== false
+      || !pending || response.pending_id !== pending.pending_id
+      || response.trip_id !== tripRef.current.trip_id
+      || response.operation_key !== intent.key
+      || response.base_revision !== intent.expectedRevision
+      || pending.base_revision !== intent.expectedRevision) {
+      showUncertain(intent, 'unknown', '待确认草案与当前行程或版本不匹配。', recoverable(operationRef.current))
+      return
+    }
+    if (pending.status === 'expired') {
+      setAssistantResult(
+        intent, 'expired', '这项 AI 草案已过期；正式行程没有变化。请基于当前正式版本重新提出修改。', '草案已过期', 'warn',
+      )
+      updateOperation(null)
+      return
+    }
+    if (tripRef.current.revision > pending.base_revision) {
+      expireStaleDraft(intent, pending, true)
+      return
+    }
+    if (pending.status !== 'pending_confirmation') {
+      showUncertain(intent, 'unknown', '草案已离开待确认状态，正在核对正式操作账本。', recoverable(operationRef.current))
+      return
+    }
+    const detail = '修改建议已保存为草案。请先核对实际差异，再选择应用或取消。正式行程尚未改变。'
+    setAssistantResult(intent, 'pending_confirmation', detail, '待你确认', 'warn')
+    updateOperation({
+      intent, status: 'pending_confirmation', pendingConfirmation: pending, detail,
+      actionNotice: attempt ? pendingActionNotice(attempt) : undefined,
+    })
+  }, [expireStaleDraft, setAssistantResult, showUncertain, updateOperation])
 
   const handleAuthoritativeStatus = useCallback(async (
     intent: OperationIntent,
@@ -308,8 +402,15 @@ export default function TravelV2TripConversation({
       await refreshOfficialTrip(intent, revision!)
       return true
     }
+    // 上次动作的结果曾待核实：现在权威状态证明条目仍未提交，要说明那次动作没有生效。
+    const unresolved = operationRef.current?.status === 'unknown' ? operationRef.current.unresolvedAction : undefined
+    const attempt: PendingAttempt | undefined = unresolved ? { action: unresolved } : undefined
+    if (response.status === 'pending_confirmation') {
+      loadPendingConfirmation(intent, response, attempt)
+      return false
+    }
     if (response.status === 'pending_resolution') {
-      await loadPending(intent, response)
+      await loadPending(intent, response, attempt)
       return false
     }
     if (response.status === 'read_only') {
@@ -327,14 +428,12 @@ export default function TravelV2TripConversation({
       return true
     }
     if (response.status === 'failed' || response.status === 'cancelled' || response.status === 'expired' || response.status === 'consumed') {
-      const message = response.code === 'VERSION_CONFLICT'
-        ? '行程版本已变化，本次修改没有自动重放。请刷新正式行程后重新提出修改。'
-        : response.message || '服务端没有保存这项修改。'
+      const notice = terminalNotice(response)
       const conflictDetail = response.conflicts?.map((conflict) => {
         const names = affectedItemNames(conflict.affected_item_ids, tripRef.current)
         return `${conflict.message}${conflict.affected_item_ids.length ? `（影响：${names}）` : ''}`
       }).filter(Boolean).join('；')
-      setAssistantResult(intent, response.status, [message, conflictDetail].filter(Boolean).join(' '), response.code === 'VERSION_CONFLICT' ? '版本冲突' : '未保存', 'warn')
+      setAssistantResult(intent, response.status, [notice.message, conflictDetail, notice.nextStep].filter(Boolean).join(' '), notice.tag, 'warn')
       updateOperation(null)
       if (response.code === 'VERSION_CONFLICT') await onRefreshTrip?.()
       return true
@@ -345,14 +444,39 @@ export default function TravelV2TripConversation({
     }
     if (allowPolling) showUncertain(intent, 'unknown', '服务端状态尚未进入可确认终态。')
     return false
-  }, [answerReadOnly, loadPending, onRefreshTrip, refreshOfficialTrip, setAssistantResult, showUncertain, updateOperation])
+  }, [answerReadOnly, loadPending, loadPendingConfirmation, onRefreshTrip, refreshOfficialTrip, setAssistantResult, showUncertain, updateOperation])
+
+  /** 确认 / 取消 / 冲突处理的回执没有证明结果：只读一次权威状态再收口，不重发任何写请求。
+   * 条目仍未提交就带着回执里的原因说明并保留条目；已提交、失效或被拒绝都由权威状态解释。 */
+  const settlePendingAction = useCallback(async (
+    current: OperationView, action: PendingAction, failure?: unknown,
+  ) => {
+    const { intent } = current
+    let result: TravelAIEditResponseV2
+    try {
+      result = await fetchTravelTripAIEditStatusV2(tripRef.current.trip_id, intent.key)
+    } catch {
+      showUncertain(intent, 'unknown', pendingActionUncertainDetail(action, failure), {
+        ...recoverable(current), unresolvedAction: action,
+      })
+      return
+    }
+    const attempt: PendingAttempt = { action, failure }
+    if (result.status === 'pending_confirmation') {
+      loadPendingConfirmation(intent, result, attempt)
+    } else if (result.status === 'pending_resolution') {
+      await loadPending(intent, result, attempt)
+    } else {
+      await handleAuthoritativeStatus(intent, result, false)
+    }
+  }, [handleAuthoritativeStatus, loadPending, loadPendingConfirmation, showUncertain])
 
   const queryOperation = useCallback(async (intent: OperationIntent, attempts = POLL_ATTEMPTS) => {
     for (let index = 0; index < attempts && mountedRef.current; index += 1) {
       try {
         const result = await fetchTravelTripAIEditStatusV2(tripRef.current.trip_id, intent.key)
         const terminal = await handleAuthoritativeStatus(intent, result, false)
-        if (terminal || result.status === 'pending_resolution' || result.status === 'read_only'
+        if (terminal || result.status === 'pending_resolution' || result.status === 'pending_confirmation' || result.status === 'read_only'
           || result.status === 'clarify' || result.status === 'unsupported'
           || result.status === 'failed' || result.status === 'cancelled' || result.status === 'expired') return
         if (index + 1 < attempts) await new Promise((resolve) => window.setTimeout(resolve, POLL_INTERVAL_MS))
@@ -468,6 +592,16 @@ export default function TravelV2TripConversation({
     })
   }, [messages, queryOperation, updateOperation])
 
+  // 同页正式版本被其它写入推进（手动编辑、选入、恢复、冲突刷新）时，旧版本草案立即按过期收口，
+  // 不必等用户刷新。两种过渡不在这里判：确认 / 取消进行中（busyRef）页面会先切到新版本、草案卡
+  // 随后才撤下；回执待核实（unknown）时新版本也可能正是这次确认写出来的。两者都由权威状态查询收口。
+  useEffect(() => {
+    const current = operation
+    if (!current || current.status !== 'pending_confirmation' || !current.pendingConfirmation || busyRef.current) return
+    if (trip.revision <= current.pendingConfirmation.base_revision) return
+    expireStaleDraft(current.intent, current.pendingConfirmation, false)
+  }, [trip.revision, operation, working, expireStaleDraft])
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const text = draft.trim()
@@ -512,16 +646,67 @@ export default function TravelV2TripConversation({
       || busyRef.current) return
     busyRef.current = true
     setWorking(true)
-    updateOperation({ ...current, detail: '正在提交你明确确认的服务端解决选项。' })
+    updateOperation({ ...current, actionNotice: undefined, detail: '正在提交你明确确认的服务端解决选项。' })
     const stableResolutionKey = `travel-v2-resolution-${pending.pending_id}-${resolutionId}`
     try {
-      await resolveTravelTripAIPendingResolutionV2(
+      const receipt = await resolveTravelTripAIPendingResolutionV2(
         tripRef.current.trip_id, pending.pending_id, resolutionId, stableResolutionKey,
       )
-      await queryOperation(current.intent)
-    } catch {
-      showUncertain(current.intent, 'unknown', '解决操作回执待核实；请继续查询原操作状态。')
-      await queryOperation(current.intent)
+      // 服务端还在处理（同一幂等键的重放可能如此）：沿用原操作键轮询，不重发。
+      if (receipt.status === 'processing' || receipt.status === 'unknown') {
+        await queryOperation(current.intent)
+        return
+      }
+      await settlePendingAction(current, 'resolve')
+    } catch (cause) {
+      await settlePendingAction(current, 'resolve', cause)
+    } finally {
+      busyRef.current = false
+      if (mountedRef.current) setWorking(false)
+    }
+  }
+
+  async function confirmDraft() {
+    const current = operationRef.current
+    const pending = current?.pendingConfirmation
+    if (!current || current.status !== 'pending_confirmation' || !pending
+      || !pending.diff.changes.length || busyRef.current) return
+    busyRef.current = true
+    setWorking(true)
+    updateOperation({ ...current, actionNotice: undefined, detail: '正在验证草案有效期和行程版本，然后写入正式行程。' })
+    try {
+      await confirmTravelTripAIDraftV2(tripRef.current.trip_id, pending.pending_id)
+      await settlePendingAction(current, 'apply')
+    } catch (cause) {
+      await settlePendingAction(current, 'apply', cause)
+    } finally {
+      busyRef.current = false
+      if (mountedRef.current) setWorking(false)
+    }
+  }
+
+  async function cancelDraft() {
+    const current = operationRef.current
+    const pending = current?.pendingConfirmation
+    if (!current || current.status !== 'pending_confirmation' || !pending || busyRef.current) return
+    busyRef.current = true
+    setWorking(true)
+    updateOperation({ ...current, actionNotice: undefined, detail: '正在取消草案并核对正式行程保持不变。' })
+    try {
+      const result = await cancelTravelTripAIDraftV2(
+        tripRef.current.trip_id, pending.pending_id,
+      )
+      if (result.status === 'cancelled'
+        && result.trip_id === tripRef.current.trip_id
+        && result.pending_id === pending.pending_id
+        && result.operation_key === current.intent.key) {
+        setAssistantResult(current.intent, 'cancelled', '已取消这项 AI 草案；正式行程没有变化。', '草案已取消', 'warn')
+        updateOperation(null)
+        return
+      }
+      await settlePendingAction(current, 'cancel')
+    } catch (cause) {
+      await settlePendingAction(current, 'cancel', cause)
     } finally {
       busyRef.current = false
       if (mountedRef.current) setWorking(false)
@@ -543,11 +728,11 @@ export default function TravelV2TripConversation({
         && result.operation_key === current.intent.key) {
         setAssistantResult(current.intent, 'cancelled', '已取消待解决操作；正式行程没有变化。', '已取消', 'warn')
         updateOperation(null)
-      } else {
-        await queryOperation(current.intent, 1)
+        return
       }
-    } catch {
-      await queryOperation(current.intent, 1)
+      await settlePendingAction(current, 'unresolve')
+    } catch (cause) {
+      await settlePendingAction(current, 'unresolve', cause)
     } finally {
       busyRef.current = false
       if (mountedRef.current) setWorking(false)
@@ -584,13 +769,40 @@ export default function TravelV2TripConversation({
         </div>
       </details>}
       {qaCards.length > 0 && <div className="ml-9"><ToolCardBlock cards={qaCards} onAsk={askThroughEdit} /></div>}
-      {operation && operation.status === 'pending_resolution' && operation.pending && <div className="ml-9 rounded-xl border border-amber-200 bg-amber-50 p-3 text-[10px] leading-5 text-amber-950">
-        <p className="font-semibold">行程存在安排冲突</p>
+      {/* 冲突项：待解决时提供确认 / 取消；上次处理的结果待核实时只保留内容供核对，不提供任何提交入口。 */}
+      {operation && operation.pending && (operation.status === 'pending_resolution' || operation.status === 'unknown') && <div className="ml-9 rounded-xl border border-amber-200 bg-amber-50 p-3 text-[10px] leading-5 text-amber-950">
+        <p className="font-semibold">{operation.status === 'unknown' ? '行程存在安排冲突 · 上次处理的结果待核实' : '行程存在安排冲突'}</p>
         <p>{operation.conflictMessage || operation.pending.conflict_codes.join('、') || '服务端检测到时间冲突'} · 影响 {affectedItemNames(operation.pending.affected_item_ids, trip)}</p>
         <p>有效期至 {new Date(operation.pending.expires_at).toLocaleString('zh-CN')}</p>
-        {operation.pending.allowed_resolutions.length > 0
-          ? <div className="mt-2 flex flex-wrap gap-2">{operation.pending.allowed_resolutions.map((resolution) => <button key={resolution.resolution_id} type="button" disabled={working} onClick={() => void confirmResolution(resolution.resolution_id)} className="min-h-9 rounded-lg bg-amber-900 px-3 text-[10px] font-semibold text-white disabled:opacity-50">确认：{resolution.label}</button>)}<button type="button" disabled={working} onClick={() => void cancelResolution()} className="min-h-9 rounded-lg border border-amber-300 bg-white px-3 text-[10px] font-semibold disabled:opacity-50">取消修改</button></div>
-          : <><p className="mt-1">服务端没有提供可确认的解决选项，此操作保持阻塞。</p><button type="button" disabled={working} onClick={() => void cancelResolution()} className="mt-2 min-h-9 rounded-lg border border-amber-300 bg-white px-3 text-[10px] font-semibold disabled:opacity-50">取消修改</button></>}
+        {operation.actionNotice && <p role="alert" className="mt-2 font-medium">{operation.actionNotice}</p>}
+        {operation.status === 'unknown'
+          ? <p className="mt-2">结果核实前不能确认或取消这项修改；请先点「继续查询原操作」。</p>
+          : operation.pending.allowed_resolutions.length > 0
+            ? <div className="mt-2 flex flex-wrap gap-2">{operation.pending.allowed_resolutions.map((resolution) => <button key={resolution.resolution_id} type="button" disabled={working} onClick={() => void confirmResolution(resolution.resolution_id)} className="min-h-9 rounded-lg bg-amber-900 px-3 text-[10px] font-semibold text-white disabled:opacity-50">确认：{resolution.label}</button>)}<button type="button" disabled={working} onClick={() => void cancelResolution()} className="min-h-9 rounded-lg border border-amber-300 bg-white px-3 text-[10px] font-semibold disabled:opacity-50">取消修改</button></div>
+            : <><p className="mt-1">服务端没有提供可确认的解决选项，此操作保持阻塞。</p><button type="button" disabled={working} onClick={() => void cancelResolution()} className="mt-2 min-h-9 rounded-lg border border-amber-300 bg-white px-3 text-[10px] font-semibold disabled:opacity-50">取消修改</button></>
+        }
+      </div>}
+      {/* 草案：待确认时提供应用 / 取消；上次操作的结果待核实时保留差异供核对，但不能应用或取消。 */}
+      {operation?.pendingConfirmation && (operation.status === 'pending_confirmation' || operation.status === 'unknown') && <div className="ml-9 rounded-xl border border-blue-200 bg-blue-50 p-3 text-[10px] leading-5 text-blue-950" aria-label="AI 修改草案">
+        <p className="font-semibold">{operation.status === 'unknown' ? '修改建议预览 · 上次操作的结果待核实' : `修改建议预览 · 正式行程 v${operation.pendingConfirmation.base_revision} 尚未改变`}</p>
+        <p className="mt-1">{operation.pendingConfirmation.change_summary}</p>
+        <p className="mt-1 text-blue-800">有效期至 {new Date(operation.pendingConfirmation.expires_at).toLocaleString('zh-CN')}</p>
+        {operation.pendingConfirmation.diff.changes.length > 0
+          ? <ul className="mt-2 space-y-2" aria-label="行程差异">
+            {operation.pendingConfirmation.diff.changes.map((change, index) => <li key={`${change.item_id || 'trip'}-${change.field}-${index}`} className="rounded-lg border border-blue-100 bg-white p-2">
+              <p className="font-semibold">{change.item_title || '行程'} · {diffFieldLabel(change.field)}</p>
+              <p className="mt-0.5 break-words"><span className="text-slate-500">原内容：</span>{formatDiffValue(change.before)}</p>
+              <p className="break-words"><span className="text-blue-700">建议改为：</span>{formatDiffValue(change.after)}</p>
+            </li>)}
+          </ul>
+          : <p role="status" className="mt-2 text-amber-800">没有检测到实际变化，因此不能应用这项草案。</p>}
+        {operation.actionNotice && <p role="alert" className="mt-2 font-medium">{operation.actionNotice}</p>}
+        {operation.status === 'unknown'
+          ? <p className="mt-3">结果核实前不能应用或取消这份草案；请先点「继续查询原操作」。</p>
+          : <div className="mt-3 flex flex-wrap gap-2">
+            <button type="button" disabled={working || !operation.pendingConfirmation.diff.changes.length} onClick={() => void confirmDraft()} className="min-h-9 rounded-lg bg-[#2878f5] px-3 font-semibold text-white disabled:opacity-50">应用这项修改</button>
+            <button type="button" disabled={working} onClick={() => void cancelDraft()} className="min-h-9 rounded-lg border border-blue-300 bg-white px-3 font-semibold disabled:opacity-50">取消草案</button>
+          </div>}
       </div>}
       {operation && (operation.status === 'unknown' || operation.status === 'processing') && !working && <div className="ml-9 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-[10px] leading-5 text-amber-950"><p>{operation.detail || '操作状态尚待服务端确认。'}</p><button type="button" onClick={() => { setWorking(true); void queryOperation(operation.intent, 10).finally(() => { if (mountedRef.current) setWorking(false) }) }} className="mt-2 inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-3 font-semibold"><RotateCw size={12} aria-hidden />继续查询原操作</button></div>}
       {refreshPending && <div role="status" className="ml-9 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-[10px] leading-5 text-amber-950"><p>服务端已确认保存到 v{refreshPending.revision}，但页面还没有核对最新行程和版本历史。重新读取不会再次提交修改。</p><button type="button" disabled={refreshingTrip} onClick={() => void retryTripRefresh()} className="mt-2 min-h-9 rounded-lg border border-amber-300 bg-white px-3 font-semibold disabled:opacity-50">{refreshingTrip ? '正在重新核对…' : '重新核对正式行程'}</button></div>}
@@ -626,6 +838,27 @@ function affectedItemNames(ids: string[], trip: TravelTripV2): string {
   return ids.map((id) => names.get(id) || id).join('、')
 }
 
+function diffFieldLabel(field: string): string {
+  const labels: Record<string, string> = {
+    item: '活动', start_time: '开始时间', duration_min: '时长', note: '备注',
+    title: '名称', place: '地点', day: '日期', position: '顺序', order: '行程顺序',
+  }
+  return labels[field] || field
+}
+
+function formatDiffValue(value: unknown): string {
+  if (value === null || value === undefined || value === '') return '无'
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value)
+  if (Array.isArray(value)) return value.map(formatDiffValue).join(' → ')
+  if (typeof value === 'object') {
+    return Object.entries(value as Record<string, unknown>)
+      .filter(([, entry]) => entry !== null && entry !== undefined && entry !== '')
+      .map(([key, entry]) => `${diffFieldLabel(key)}：${formatDiffValue(entry)}`)
+      .join('，') || '无'
+  }
+  return String(value)
+}
+
 function findUnresolvedOperation(messages: TravelConversationMessage[]): OperationIntent | null {
   const candidates = messages.flatMap((message) => {
     if (message.role !== 'user') return []
@@ -646,4 +879,70 @@ function findUnresolvedOperation(messages: TravelConversationMessage[]): Operati
 
 function stripInternalMarkers(text: string): string {
   return text.replace(OPERATION_MARKER, '').replace(RESULT_MARKER, '').replace(RESTORE_MARKER, '')
+}
+
+/** 权威状态证明条目仍未提交时，对用户说的话与下一步。失败原因取后端回执里面向用户的文案；
+ * 没有回执（如断网）就只说回执没能确认。 */
+function pendingActionNotice(attempt: PendingAttempt): string {
+  const label = PENDING_ACTION_LABEL[attempt.action]
+  if (attempt.failure) {
+    const reason = attempt.failure instanceof ApiError
+      ? attempt.failure.message.replace(/[。．.]$/, '')
+      : '请求回执未能确认'
+    return `这次「${label}」没有成功（${reason}）。已核对服务端，${PENDING_ACTION_KEPT[attempt.action]}`
+  }
+  return `已核对服务端：上次「${label}」没有生效，${PENDING_ACTION_KEPT[attempt.action]}`
+}
+
+/** 结果待核实时要留在页面上的可恢复内容（草案 / 冲突项）。 */
+function recoverable(current: OperationView | null): Recoverable | undefined {
+  if (!current || (!current.pending && !current.pendingConfirmation && !current.conflictMessage)) return undefined
+  return {
+    pending: current.pending,
+    pendingConfirmation: current.pendingConfirmation,
+    conflictMessage: current.conflictMessage,
+  }
+}
+
+/** 回执与权威状态都没有给出结果：说明原因是回执丢失还是服务端拒绝，下一步只能继续查询。 */
+function pendingActionUncertainDetail(action: PendingAction, failure?: unknown): string {
+  const label = PENDING_ACTION_LABEL[action]
+  const lead = failure instanceof ApiError
+    ? `服务端没有接受这次「${label}」（${failure.message.replace(/[。．.]$/, '')}），但操作状态暂时读不到。`
+    : `「${label}」的回执没有确认，服务端状态也暂时读不到。`
+  return `${lead}系统不会自动重发；请点「继续查询原操作」，核对结果后再决定下一步。`
+}
+
+/** 操作已离开待处理状态的说明：按后端契约区分过期 / 已取消 / 版本冲突 / 其它失败，并给出下一步。 */
+function terminalNotice(response: TravelAIEditResponseV2): { message: string; tag: string; nextStep?: string } {
+  const draft = response.pending_confirmation
+  const resolution = response.pending_resolution
+  if (response.code === 'VERSION_CONFLICT') {
+    return { message: '行程版本已变化，本次修改没有自动重放。请刷新正式行程后重新提出修改。', tag: '版本冲突' }
+  }
+  if (draft && response.status === 'expired') {
+    return { message: 'AI 草案已过期，正式行程没有变化。', tag: '草案已过期', nextStep: '请基于当前正式版本重新提出修改。' }
+  }
+  if (draft && response.status === 'cancelled') {
+    return { message: 'AI 草案已取消，正式行程没有变化。', tag: '草案已取消', nextStep: '需要时可基于当前版本重新提出修改。' }
+  }
+  if (resolution && response.status === 'expired') {
+    return { message: '待解决操作已过期；正式行程没有改变。', tag: '已过期', nextStep: '请基于当前正式版本重新提出修改。' }
+  }
+  if (resolution && response.status === 'cancelled') {
+    return { message: '待解决操作已取消；正式行程没有改变。', tag: '已取消', nextStep: '需要时可基于当前版本重新提出修改。' }
+  }
+  if (draft && response.status === 'failed') {
+    return {
+      message: response.message || '服务端没有保存这项修改。', tag: '未保存',
+      nextStep: '这份草案已失效，请基于当前正式版本重新提出修改。',
+    }
+  }
+  if (resolution && response.status === 'failed') {
+    return {
+      message: response.message || '服务端重新校验未通过，行程没有保存。', tag: '未保存',
+      nextStep: '请基于当前正式版本重新提出修改。',
+    }
+  }
+  return { message: response.message || '服务端没有保存这项修改。', tag: '未保存' }
 }

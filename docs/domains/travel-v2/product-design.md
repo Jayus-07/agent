@@ -6,7 +6,7 @@
 > **建议正式位置**：`docs/domains/travel-v2/product-design.md`  
 > **当前状态**：产品决策已统一；后端另一会话正在施工，接口差距、数据迁移和完成情况待最后对账；**本稿作为 v1.0-RC1 产品设计评审基线；允许前端 FE-0 审计，不授权据此直接扩大后端施工范围。**
 >
-> **唯一性说明**：本文件合并此前 v0.1–v0.6 的有效产品决策。重复描述、旧版 Active/Draft、“应用草案”交互、无源实时数据、假完成状态均不再作为 V2 要求。各条规则只在一个主章节定义，其他章节仅引用对应决策 ID。实际源码、Schema 和测试始终是“当前已实现状态”的事实源；本文件描述最终应达到的产品行为。
+> **唯一性说明**：本文件合并此前 v0.1–v0.6 的有效产品决策。重复描述、旧版 Active/Draft、本地演示“应用草案”交互、无源实时数据、假完成状态均不再作为 V2 要求。当前普通 AI 改稿持久在线确认契约以 §2 D-03、§5.2 和 §10 API 表为准；各条规则只在一个主章节定义，其他章节仅引用对应决策 ID。实际源码、Schema 和测试始终是“当前已实现状态”的事实源；本文件描述最终应达到的产品行为。
 
 ---
 
@@ -14,14 +14,14 @@
 
 **产品一句话**：用户通过 AI 对话获得旅行灵感、规划行程，并能把真实景点、美食、住宿、铁路与地图数据融入一份可编辑、可恢复、可分享的正式旅行计划。
 
-**核心体验**：聊天主入口 + 结构化 TripBrief + PC 三栏工作台 / 手机单列体验 + Provider 独立查询与行程联动 + 手动及 AI 修改自动保存 + 追加式 Revision 历史 + 固定 Revision 分享。
+**核心体验**：聊天主入口 + 结构化 TripBrief + PC 三栏工作台 / 手机单列体验 + Provider 独立查询与行程联动 + 手动及明确选入动作校验后保存、AI 改稿持久预览并显式确认 + 追加式 Revision 历史 + 固定 Revision 分享。
 
 **团队分工**：
 - 本设计会话：产品交互、跨模块契约、优先级与验收口径。
 - 另一后端会话：现有后端改造，按当前独立任务继续；交付 Commit、接口 Schema、测试证据后再对账。
 - 前端 Codex：**可以先启动独立前端批次**，仅处理前端已有能力收口、响应式、用户状态与测试。后端变更点仅使用边界清晰的 API Adapter、状态类型和隔离测试 Fixture，不假装真实联调已完成。
 
-**本期不交付**：真实预订、支付、出票、退款；没有真实 Provider 的实时价格/余票/房态；重建主 Agent Runtime、Tool Governance、V1 版本账本；独立的酒店/动车/美食 Agent；旧版“应用草案”机制。
+**本期不交付**：真实预订、支付、出票、退款；没有真实 Provider 的实时价格/余票/房态；重建主 Agent Runtime、Tool Governance、V1 版本账本；独立的酒店/动车/美食 Agent；V1 本地演示用的“应用草案”机制。
 
 **交付策略**：前端先审计→做不依赖后端变化的用户界面与状态→组件/定向测试；待后端契约冻结后联调→跑真实网关/数据库/Provider E2E→发布验收。开发不需要影子双跑或长时间灰度，但任何发布都必须具备安全回退与数据迁移保护。
 
@@ -61,7 +61,7 @@
 |---|---|---|
 | D-01 | Provider **独立查询 + 行程内嵌** 双入口，复用同一查询服务、数据归一与 Evidence | 没有 Trip 也能查；查询本身只读 |
 | D-02 | AI 修改默认最小爆炸半径，优先局部；必要时在用户明确授权范围内重排 | 不隐式跨天搬运/删除未提及 POI |
-| D-03 | 手动和 AI **在服务端完整校验及事务提交成功后自动保存正式行程** | V2 无“应用草案”；校验冲突时不保存 |
+| D-03 | 手动编辑与明确选入动作在服务端完整校验及事务提交成功后保存正式行程；普通 AI 改稿先保存为服务端 `pending_confirmation` 草案，用户核对差异并确认后才新增正式 Revision | 草案必须绑定 Trip/tenant/owner、基准 Revision、原操作键和有效期；校验冲突仍走独立 `pending_resolution`，取消/过期不写正式 Trip |
 | D-04 | 正式行程的单一事实源是 **Trip + 追加式 Revision** | 不恢复 V1 Active/Draft，也不建立第二套版本账本 |
 | D-05 | Undo、Redo 和历史恢复统一执行 Restore，产生新的 Revision | 不是完整 Event Sourcing，不建设单独 Redo 栈 |
 | D-06 | 分享固定创建分享时的 Revision | 后续 Trip 修改不改变分享内容 |
@@ -103,7 +103,7 @@
 - 中间每日时间轴只展示当天景点/活动及餐饮；**住宿安排**以入住区间组织；**城际交通**在去程/返程或日期交通卡展示，不全部塞进景点时间轴。
 - 手机首页：AI 输入、快捷查询、模板、最近 Trip，底部 `首页/行程/发现/我的`；手机 Trip 页面优先时间轴，聊天和查询全屏/抽屉切换。
 - 不做繁复技术仪表板：默认仅展示当前阶段与最近结果，需要时展开工具执行详情；不泄露模型原始思维链或敏感参数。
-- 不再出现 V1 “应用草案”按钮。以`校验中/保存中/已保存/保存失败/版本冲突/待澄清/状态待核实`替代。
+- 不恢复 V1 本地 Draft/Active 快照和演示状态机。普通 AI 改稿可显示真实服务端持久草案及 before/after 差异，并提供“应用/取消”；状态需区分`待确认草案/冲突待解决/保存中/已保存/保存失败/版本冲突/待澄清/状态待核实`。
 
 ### 3.3 页面动作 → 业务语义
 
@@ -117,7 +117,7 @@
 | “选为住宿” | 绑定入住区间、注明未预订 | 是，校验通过才写 |
 | “选为去程/返程” | 绑定班次和站点、注明未购票 | 是，校验通过才写 |
 | AI 问答“我第 2 天去哪” | 只读回答及引用 | 否 |
-| AI 修改“第二天轻松些” | 仅目标范围变更；自动保存或待澄清 | 条件满足时写 |
+| AI 修改“第二天轻松些” | 只生成服务端持久草案与真实差异；用户确认应用或取消 | 确认前不写；确认后校验并新增 Revision |
 | 撤销 / 恢复历史版本 | 新恢复 Revision、Diff、成功消息 | 是 |
 | 分享 / 导出 | 固定当前选定 Revision | 不更改正式行程内容 |
 | 浏览模板 / 使用模板 | 先预览；使用时创建新 Trip | 仅创建独立 Trip |
@@ -162,14 +162,14 @@ Validator / Repair / Reporter 属于门禁及渲染节点，**不另算 Agent**�
 
 ### 5.2 F-02：AI / 手动修改 Trip
 
-`当前 Trip + expected_revision → 明确 MODIFY 意图/操作目标 → 受约束编辑方案 → 尽量局部优化 → Trip 统一 Validator → CAS + 幂等事务提交 → 新 Revision + Diff → GET 权威 Trip → 已保存`。
+`当前 Trip + expected_revision → 明确 MODIFY 意图/操作目标 → 受约束编辑方案 → 尽量局部优化 → Trip 统一 Validator → 保存绑定基准版本/身份/有效期/operation 的 pending_confirmation + before/after Diff → 用户明确应用 → 锁定并重验身份/有效期/版本/Validator → CAS + 幂等事务提交 → 新 Revision → GET 权威 Trip → 已保存`。用户取消或草案过期不写正式 Trip/Revision；Validator 的 BLOCKED 仍走单独的 `pending_resolution` 解决流程。
 
-- AI、手动、选入 Provider 候选使用同一正式写入不变量；能使用类型化操作的优先使用已有结构化编辑 API。
+- AI、手动、选入 Provider 候选使用同一正式写入不变量；能使用类型化操作的优先使用已有结构化编辑 API。普通 AI 提案不直接提交正式 Trip，而是持久化服务端草案，显式确认后复用同一 Validator/CAS/Revision 写路径。
 - AI 对话可提出方案，但不能依靠模型直接写库；整文档替换也必须经过等效硬约束。
 - 影响范围：单 POI→半天→当天→必要的跨天/全局，只有明确指令或无法局部满足且用户授权时才扩大。
 - `INFO` 正常保存；`WARNING` 在不违反硬约束时保存且标注；`BLOCKED` 不保存，输出结构化冲突详情并挂起待澄清。
 - 挂起对象的逻辑契约：`pending_id, trip_id, base_revision, conflict_codes, affected_item_ids, allowed_resolutions, expires_at`。可复用现有会话/检查点机制，不强制新表；恢复前再次校验版本与身份。
-- 保存 UI 必须区分 `VALIDATING/SAVING/SAVED/INVALID/CONFLICT/FAILED/UNKNOWN_COMMIT/PENDING_RESOLUTION`；乐观预览不是正式行程。
+- UI 必须区分 `PENDING_CONFIRMATION/PENDING_RESOLUTION/VALIDATING/SAVING/SAVED/INVALID/CONFLICT/FAILED/UNKNOWN_COMMIT`；草案差异仅供预览，不是正式行程。
 
 ### 5.3 F-03：酒店搜索 → 选为住宿
 
@@ -265,6 +265,7 @@ Provider 结果逻辑契约包含：`provider_id, external_id, category, source,
 - `INFO`：已知可行。
 - `WARNING`：合法但紧凑或依赖不确定估算；可保存，保留证据与提示。
 - `BLOCKED`：实际硬重叠、明确必去/固定项非法删改、已核实闭馆、关键交通衔接不可能或其他硬规则；禁止写入。
+- `PENDING_CONFIRMATION`：普通 AI 修改的完整候选与差异已绑定原请求并持久保存；正式 Revision 不变，用户确认后才进入正式写路径；取消/过期不写。
 - `PENDING_RESOLUTION`：业务层待用户选择如何解决 BLOCKED；不视为已保存，也不改变正式 Revision。
 
 被 BLOCKED 后的追问必须基于 Validator 的真实结构化冲突，不得凭模型幻觉给出虚构理由；可选动作必须真正可执行。
@@ -350,7 +351,7 @@ SSE 是真实过程和运行结果事件通道，REST 正式 Trip 是最终行�
 | 创建 Trip | `POST /api/travel/v2/trips` | 幂等写入，Revision 1；可传 `conversation_id`，服务端与 Trip 在同一事务内建立不可变关联 |
 | 恢复 Trip 原会话 | `GET /api/travel/v2/trips/{trip_id}/conversation` | 先按当前身份验证 Trip 属主，再返回服务端持久关联；无关联时返回空且客户端不得读取 URL 会话或其他历史 |
 | 结构化编辑 | `POST /api/travel/v2/trips/{trip_id}/edits` | 类型化操作、CAS、幂等 |
-| Trip 绑定 AI 修改 | `POST /api/travel/v2/trips/{trip_id}/ai-edits` | 请求含 `expected_revision/user_message`、可选 `conversation_id`；身份来自服务端；同键原始请求持久占位；只提交一个白名单结构化操作并复用统一 Validator/CAS/Revision。成功回执含 `base_revision/new_revision/operation_key/change_summary/document/diff`；只读、澄清、不支持和 UNKNOWN 不产生正式 Revision。 |
+| Trip 绑定 AI 修改 | `POST /api/travel/v2/trips/{trip_id}/ai-edits` | 请求含 `expected_revision/user_message`、可选 `conversation_id`；身份来自服务端；同键原始请求持久占位。普通单项改稿保存为 `pending_confirmation`，返回 `pending_id/base_revision/operation_key/expires_at/change_summary/diff`，不修改正式 Trip/Revision。只读、澄清、不支持、无实际差异和 UNKNOWN 不产生正式 Revision。 |
 | 整文档替换 | `PUT /api/travel/v2/trips/{trip_id}/document` | AI/整文档适配，须统一硬校验 |
 | Revision 历史 | `GET /api/travel/v2/trips/{trip_id}/revisions` | 含 `change_summary` |
 | Restore | `POST /api/travel/v2/trips/{trip_id}/restore` | 新 Revision |
@@ -370,13 +371,15 @@ SSE 是真实过程和运行结果事件通道，REST 正式 Trip 是最终行�
 | 分享 ICS 导出 | `GET /api/travel/v2/shares/{share_id}/export.ics`，请求头 `X-Travel-Share-Token` | 使用同一固定 Revision 与匿名令牌策略；日程项、住宿和城际动车来自该 Revision；所有本地时刻按 Trip IANA timezone 解释。跨午夜结束时间按持续分钟数换算；DST 不存在时刻返回 422，歧义时刻采用较早的 fold；缺少具体日历日期返回 422；中文文件名使用 RFC 6266 `filename*` |
 | PDF 导出 | 暂未实现 | ReportLab 当前仅是可选开发依赖；生产导出还需中文字体与版式验证，本批不增加运行依赖 |
 | 查询 AI 操作终态 | `GET /api/travel/v2/trips/{trip_id}/ai-edits/{operation_key}` | 只读；身份、tenant、owner、Trip 和 key 联合限域；成功必须关联真实 `edit_operations`；UNKNOWN 不从 Revision 变化推断 |
+| 确认普通 AI 草案 | `POST /api/travel/v2/trips/{trip_id}/ai-edits/drafts/{pending_id}/confirm` | 按 Trip/tenant/owner 联合限域；重新校验有效期与 base Revision；复用 Validator/CAS/operation ledger；草案状态、Trip、Revision、操作账本同一事务，重复确认幂等 |
+| 取消普通 AI 草案 | `POST /api/travel/v2/trips/{trip_id}/ai-edits/drafts/{pending_id}/cancel` | 按同一资源范围校验；与确认使用相同锁序；取消/过期不写正式 Trip/Revision |
 | 查询冲突待确认项 | `GET /api/travel/v2/trips/{trip_id}/ai-edits/pending/{pending_id}` | 返回持久化冲突、允许选项和过期状态；pending 期间正式 Revision 不变 |
 | 确认冲突解决 | `POST /api/travel/v2/trips/{trip_id}/ai-edits/pending/{pending_id}/resolve` | Body 只接收服务端提供的 `resolution_id`；使用独立 `Idempotency-Key`，重新校验后复用 CAS/Revision/操作账本 |
 | 取消/拒绝冲突解决 | `POST /api/travel/v2/trips/{trip_id}/ai-edits/pending/{pending_id}/cancel` | 与确认共用 Trip 行锁；终态 pending 不可再次执行 |
 
 > FE-4 公开页从 `/travel/share/{share_id}#token=...` 的 fragment 读取一次性令牌，再经同源 BFF 调用公开 API；BFF 需转发 `X-Travel-Share-Token` 与响应 `Cache-Control` / `Referrer-Policy` / `X-Robots-Tag` / `Vary`。令牌不放 query/path，公开读取不需要用户 Bearer；BFF 继续使用现有服务端 `X-API-Key` 通道。
 
-> BE-4C 的 `ai_edit_requests` 账本同时持久化原始 AI 请求和 pending 生命周期，没有新增 Trip 版本系统或 pending 表。可安全给出下一可用时刻的单项时间冲突才提供受限解决选项；锁定、固定、必去、闭馆等无法安全自动修复的冲突保持 BLOCKED。确认使用独立幂等键，并在同一事务内写正式 Trip、Revision、`edit_operations` 与 AI 回执；失败、取消和过期不写正式 Trip。90 秒陈旧 `processing` 查询返回 UNKNOWN，仍可能在原工作运行中，不代表取消或回滚；原调用迟到时只允许同一请求账本身份、作用域和幂等键安全保存 Pending，不重新调用模型，也不覆盖其他终态。复杂多操作、整体重规划和无法从当前 Trip 快照确认的地点修改会澄清或拒绝。
+> `ai_edit_requests` 账本承载原始 AI 请求、普通 `pending_confirmation` 草案与冲突 `pending_resolution` 生命周期，没有新增 Trip 版本系统或 pending 表。普通确认沿用原 AI operation key，在同一事务写正式 Trip、Revision、`edit_operations` 与 AI 回执；取消和过期不写正式 Trip。冲突解决仍使用独立幂等键；可安全给出下一可用时刻的单项时间冲突才提供受限选项，锁定、固定、必去、闭馆等无法安全自动修复的冲突保持 BLOCKED。90 秒陈旧 `processing` 查询返回 UNKNOWN，仍可能在原工作运行中，不代表取消或回滚；原调用迟到时只允许同一请求账本身份、作用域和幂等键安全保存挂起结果，不重新调用模型，也不覆盖其他终态。
 
 > 幂等令牌恢复依赖服务端专用密钥。部署需配置至少 32 字节的 `TRAVEL_V2_SHARE_TOKEN_SECRET`；只要对应 `trip_shares` 幂等记录仍保留，就必须保留原密钥以恢复原链接。提前轮换时，已发链接仍按数据库摘要有效，但旧幂等请求将 fail closed 并返回 503，不会返回一个无法使用的新链接；密钥不参与令牌校验，轮换不会单独撤销已有链接。
 
@@ -393,7 +396,7 @@ SSE 是真实过程和运行结果事件通道，REST 正式 Trip 是最终行�
 - 不重构全部旅游页面。先复用 `frontend/src/components/travel/v2/`、`frontend/src/api/travelV2.ts`、`frontend/src/app/travel/`。
 - 真实数据默认经既有 API；测试用 fixture/mock 限于测试、Storybook/明确 demo 入口，不能在正式页面静默兜底虚假酒店/动车/POI 数据。
 - UI 完成和业务联调完成是不同验收状态；未接真实后端的动作标 `UI_READY / INTEGRATION_PENDING`，不能标 `PASS_E2E`。
-- 对已有自动保存、编辑、撤销、搜索能力优先审计和修复 UX 细节，不再造平行全局状态容器、第二个 Trip API client 或旧版 Draft/Apply。
+- 对已有手动保存、编辑、撤销、搜索能力优先审计和修复 UX 细节；AI 改稿只复用服务端 `pending_confirmation`，不造平行全局状态容器、第二个 Trip API client 或 V1 本地 Draft/Apply 状态机。
 
 ### 11.2 推荐前端 Batch
 
@@ -428,11 +431,11 @@ SSE 是真实过程和运行结果事件通道，REST 正式 Trip 是最终行�
 | FE-P0-06 | 查询无 Trip 时只读；有 Trip 才可选择写入 | 前端网络与 Revision 断言 |
 | FE-P0-07 | Provider 数据无来源时不显示“实时” | 空/失败/过期 fixture 测试 |
 | FE-P0-08 | 切 Trip 后旧 run/result 不污染当前页 | 竞争条件反例测试 |
-| FE-P0-09 | UI 界面没有“应用草案”旧机制 | 真实路由截图及查找 |
+| FE-P0-09 | UI 不恢复 V1 本地演示 Draft/Active 状态机；AI 持久草案只能来自服务端 `pending_confirmation` 并显示其真实差异 | 真实路由截图、操作账本与 Trip/Revision 对照 |
 | FE-P0-10 | 已实现接口使用现有 `travelV2.ts` 而非重复 API 层 | diff/调用关系审查 |
 | FE-P0-11 | Share/新终态 API 尚未完成时不会虚假宣称已分享/已保存 | 明确禁用及 `INTEGRATION_PENDING` 报告 |
 
-**未接后端不能作为真实业务验收**：完整 AI 修改自动保存、真实 Provider 购买相关信息、分享链接权限、失联后操作状态查证，均须 INT-1 通过。
+**未接后端不能作为真实业务验收**：AI 草案持久化/确认、真实 Provider 购买相关信息、分享链接权限、失联后操作状态查证，均须 INT-1 通过。
 
 ---
 
