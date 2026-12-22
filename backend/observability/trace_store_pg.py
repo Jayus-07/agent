@@ -322,6 +322,39 @@ class PostgresTraceStore(TraceStore):
             logger.warning(f"[TraceStore-PG] list 失败: {e}")
             return []
 
+    def list_ids_by_session_id(
+        self, session_id: str, *, limit: int = 500,
+    ) -> list[str]:
+        """按稳定会话 ID 列出 Trace，供客服跨请求生命周期对账。"""
+        session = (session_id or "").strip()
+        if not session:
+            return []
+        try:
+            with self._lock, self._conn() as conn:
+                rows = self._exec(
+                    conn,
+                    f"SELECT trace_id FROM {self._table} "
+                    "WHERE created_at <= %s AND ("
+                    "session_id = %s OR COALESCE("
+                    "data::jsonb -> 'tags' -> "
+                    "'customer_service_session_ids', '[]'::jsonb"
+                    ") @> %s::jsonb) "
+                    "ORDER BY created_at DESC LIMIT %s",
+                    (
+                        _utc_ceiling_text(),
+                        session,
+                        json.dumps([session]),
+                        max(1, min(int(limit), _MAX_ROWS)),
+                    ),
+                ).fetchall()
+            return [str(row["trace_id"]) for row in rows]
+        except Exception as e:
+            logger.warning(
+                "[TraceStore-PG] session Trace 查询失败: %s",
+                type(e).__name__,
+            )
+            return []
+
     def list_with_spans(self, limit: int = 20) -> list[dict]:
         """最近 N 条完整 Trace，一次查询返回 spans，避免逐条 get 的 N+1 查询。"""
         try:

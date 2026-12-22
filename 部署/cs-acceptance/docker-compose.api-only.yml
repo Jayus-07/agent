@@ -1,0 +1,61 @@
+# API-only 最后一层：只给隔离 APISIX 换成同批租户配置，并限定 API/维护服务。
+# 必须叠加仓库根、4c8g、本地资源、release 和 cs-acceptance Compose 文件。
+networks:
+  agent-net:
+    internal: true
+
+services:
+  apisix:
+    volumes: !override
+      - ${CS_API_ACCEPTANCE_GATEWAY_CONFIG_FILE:?required}:/usr/local/apisix/conf/apisix.yaml:ro
+      - ./apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+      - ./apisix/plugins:/usr/local/apisix/custom_plugins/apisix/plugins:ro
+    networks: !override
+      - agent-net
+
+  app:
+    depends_on: !override
+      db-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      auth-redis:
+        condition: service_healthy
+    environment:
+      - EVAL_RUNS_HOST_DIR=${CS_ACCEPTANCE_EVAL_RUNS_DIR:?required}
+      - CS_TIMEOUT_TICKET_SUMMARY_ENABLED=false
+
+  cs-dispatcher:
+    deploy:
+      replicas: 1
+
+  maintenance-worker:
+    depends_on: !override
+      db-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      CS_TIMEOUT_TICKET_SUMMARY_ENABLED: "false"
+
+  beat:
+    depends_on: !override
+      db-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    profiles: ["cs-browser-acceptance"]
+
+  frontend-admin:
+    profiles: ["cs-browser-acceptance"]
+
+  frontend-cs:
+    profiles: ["cs-browser-acceptance"]

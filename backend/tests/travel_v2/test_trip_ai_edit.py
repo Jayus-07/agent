@@ -499,3 +499,109 @@ def test_unknown_route_and_unverified_hours_are_nonblocking_advisories() -> None
     assert "ROUTE_TIME_UNKNOWN" in {
         conflict["conflict_code"] for conflict in conflicts
     }
+
+def test_ordinary_ai_edit_persists_diff_draft_before_formal_revision(monkeypatch) -> None:
+    class RecordingEditService:
+        def __init__(self) -> None:
+            self.apply_calls = 0
+            self.pending = None
+
+        def apply_operation(self, **_kwargs):
+            self.apply_calls += 1
+            return {"status": "saved", "saved": True}
+
+        def persist_ai_pending_confirmation(self, **kwargs):
+            self.pending = kwargs
+            return kwargs["response"]
+
+    current = {
+        "trip_id": "trip-1", "tenant_id": "tenant-1", "owner_id": "owner-1",
+        "title": "杭州一日", "revision": 1, "document": valid_document(),
+    }
+    candidate = AITripEditCandidate.model_validate({
+        "outcome": "candidate", "change_summary": "把西湖开始时间调整到10:00",
+        "operation": {
+            "op": "update_item", "item_id": "item-1", "start_time": "10:00",
+        },
+    })
+    edits = RecordingEditService()
+    service = TripAIEditService(edit_service=edits)
+    monkeypatch.setattr(
+        service, "_reserve",
+        lambda **_kwargs: (None, current, "request-1"),
+    )
+    monkeypatch.setattr(
+        service, "_generate_candidate",
+        lambda _message, _context: (candidate, {"role": "main"}),
+    )
+
+    result = service.edit(
+        trip_id="trip-1", tenant_id="tenant-1", owner_id="owner-1",
+        actor_id="owner-1", idempotency_key="draft-key",
+        request={
+            "expected_revision": 1,
+            "user_message": "把西湖开始时间改到10:00",
+        },
+    )
+
+    assert result["status"] == "pending_confirmation"
+    assert result["saved"] is False
+    assert "new_revision" not in result
+    assert result["pending_confirmation"]["diff"]["changes"] == [{
+        "item_id": "item-1", "item_title": "西湖", "field": "start_time",
+        "before": "09:00", "after": "10:00",
+    }]
+    assert edits.apply_calls == 0
+    assert edits.pending is not None
+
+
+def test_ordinary_ai_edit_with_no_actual_diff_does_not_create_a_draft(monkeypatch) -> None:
+    class RecordingEditService:
+        def __init__(self) -> None:
+            self.apply_calls = 0
+            self.pending = None
+
+        def apply_operation(self, **_kwargs):
+            self.apply_calls += 1
+            return {"status": "saved", "saved": True}
+
+        def persist_ai_pending_confirmation(self, **kwargs):
+            self.pending = kwargs
+            return kwargs["response"]
+
+    current = {
+        "trip_id": "trip-1", "tenant_id": "tenant-1", "owner_id": "owner-1",
+        "title": "杭州一日", "revision": 1, "document": valid_document(),
+    }
+    candidate = AITripEditCandidate.model_validate({
+        "outcome": "candidate", "change_summary": "把西湖开始时间调整到09:00",
+        "operation": {
+            "op": "update_item", "item_id": "item-1", "start_time": "09:00",
+        },
+    })
+    edits = RecordingEditService()
+    service = TripAIEditService(edit_service=edits)
+    monkeypatch.setattr(
+        service, "_reserve", lambda **_kwargs: (None, current, "request-1"),
+    )
+    monkeypatch.setattr(
+        service, "_generate_candidate",
+        lambda _message, _context: (candidate, {"role": "main"}),
+    )
+    monkeypatch.setattr(
+        service, "_finish_result", lambda **kwargs: kwargs["result"],
+    )
+
+    result = service.edit(
+        trip_id="trip-1", tenant_id="tenant-1", owner_id="owner-1",
+        actor_id="owner-1", idempotency_key="no-op-key",
+        request={
+            "expected_revision": 1,
+            "user_message": "把西湖开始时间调整到09:00",
+        },
+    )
+
+    assert result["status"] == "failed"
+    assert result["code"] == "AI_EDIT_NO_CHANGES"
+    assert edits.apply_calls == 0
+    assert edits.pending is None

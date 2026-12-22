@@ -25,6 +25,14 @@ nginx_config:
     - GATEWAY_AUTH_REDIS_POOL_SIZE
     - GATEWAY_AUTH_REDIS_POOL_IDLE_MS
 
+  # OAuth 授权请求的 state 与 PKCE 校验串只用于本次浏览器跳转，不写入网关日志。
+  http_configuration_snippet: |
+    map $uri $access_log_query {
+      default $args;
+      ~^/login$ "";
+      ~^/(api/)?auth/oauth/authorize$ "";
+    }
+
   # ── 访问审计日志（docs/gateway-observability-and-ratelimit.md GAP 5 第一层）──
   # 每请求一行 JSON 到 /dev/stdout（docker logs agent-apisix 直接查）；
   # 字段含义：
@@ -38,7 +46,7 @@ nginx_config:
   http:
     enable_access_log: true
     access_log: /dev/stdout
-    access_log_format: '{"time":"$time_iso8601","client_ip":"$remote_addr","user_id":"$http_x_user_id","auth_type":"$http_x_auth_type","trace_id":"$http_x_trace_id","method":"$request_method","uri":"$uri","query":"$args","status":$status,"bytes":$body_bytes_sent,"duration":$request_time,"upstream_time":"$upstream_response_time","ua":"$http_user_agent"}'
+    access_log_format: '{"time":"$time_iso8601","client_ip":"$remote_addr","user_id":"$http_x_user_id","auth_type":"$http_x_auth_type","trace_id":"$http_x_trace_id","method":"$request_method","uri":"$uri","query":"$access_log_query","status":$status,"bytes":$body_bytes_sent,"duration":$request_time,"upstream_time":"$upstream_response_time","ua":"$http_user_agent"}'
     access_log_format_escape: json
     # 2026-11-08 安全审计（T6）：全局请求体硬上限。此前仓库与 APISIX 均无
     # 上限，nginx 会先完整收包再转上游。64m > RAG 单文件 50MB（含 multipart

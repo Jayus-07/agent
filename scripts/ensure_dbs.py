@@ -142,7 +142,12 @@ def _apply_migration(
     sql = sql.replace("${PG_READONLY_USER}", os.getenv("PG_READONLY_USER", "agent_readonly"))
 
     try:
-        from scripts.init_db import apply_migration
+        from scripts.init_db import apply_migration, target_readonly_role_database
+
+        if filename == "004_readonly_role.sql":
+            sql = target_readonly_role_database(
+                sql, os.getenv("BUSINESS_PGDATABASE", "agent_business"),
+            )
 
         status, detail = apply_migration(
             conn,
@@ -187,7 +192,9 @@ def _apply_business_migrations(
         conn, user=user, dbname=db_label,
     )
     print(f"[ensure_dbs]   ({db_label}) 只读角色探测: {heal_status}")
-    if pending_readonly_authorization_migrations(conn):
+    if pending_readonly_authorization_migrations(
+        conn, business_db=db_label,
+    ):
         block_readonly_roles_for_migrations(conn, readonly_user=user)
 
     rc = 0
@@ -277,6 +284,13 @@ def main() -> int:
     memory_db = os.getenv("PGDATABASE", "agent_memory")
     ro_user = os.getenv("PG_READONLY_USER", "agent_readonly")
     ro_pw = os.getenv("PG_READONLY_PASSWORD", "")
+    from scripts.init_db import validate_business_database_identifier
+
+    try:
+        validate_business_database_identifier(business_db)
+    except ValueError as exc:
+        print(f"[ensure_dbs] ✗ {exc}")
+        return 2
 
     print(f"[ensure_dbs] 目标: host={os.getenv('PGHOST')}:{os.getenv('PGPORT')} "
           f"business={business_db} memory={memory_db} readonly_user={ro_user}")

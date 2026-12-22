@@ -14,13 +14,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mcp_servers.manager import MCPManager, MCPServer
+from mcp_servers.oauth import MCPUserIdentity
 from mcp_servers.protocol_app import (
     _emit_tool_audit,
     _make_tool_fn,
     _transport_security,
     build_protocol_app,
 )
-from mcp_servers.oauth import MCPUserIdentity
 
 _JSON_HEADERS = {"Accept": "application/json, text/event-stream"}
 
@@ -73,6 +73,36 @@ def client(monkeypatch):
     app = build_protocol_app(mgr)
     with TestClient(app) as c:
         yield c
+
+
+@pytest.fixture()
+def captured_protocol_traces(monkeypatch):
+    """截获现有 TraceWriter 入队边界，不创建存储或连接数据库。"""
+    from backend.observability.tracer import trace_collector
+
+    queued = []
+
+    class CapturingQueue:
+        def enqueue(self, record):
+            queued.append(record)
+
+    trace_collector.clear_for_test()
+    monkeypatch.setattr(
+        trace_collector,
+        "_backfill_usage_from_store",
+        lambda _record: None,
+    )
+    monkeypatch.setattr(
+        trace_collector,
+        "_record_prometheus",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "backend.observability.trace_writer.get_trace_write_queue",
+        lambda: CapturingQueue(),
+    )
+    yield queued
+    trace_collector.clear_for_test()
 
 
 def _rpc(method: str, params: dict | None = None, rpc_id: int | None = 1) -> dict:
@@ -167,6 +197,91 @@ class TestProtocol:
         assert data["answer"] == "mock:退货流程"
         assert data["kb_id"] == "cs_faq"
 
+    def test_tools_call_persists_redacted_trace_with_response_id(
+        self, client, captured_protocol_traces,
+    ):
+        marker = "MCP_PRIVATE_ARGUMENT_SHOULD_NOT_TRACE"
+        response = client.post(
+            "/mcp",
+            json=_rpc("tools/call", {
+                "name": "search_knowledge",
+                "arguments": {"question": marker},
+            }),
+            headers=_JSON_HEADERS,
+        )
+
+        assert response.status_code == 200
+        assert marker in response.text
+        assert len(captured_protocol_traces) == 1
+        record = captured_protocol_traces[0]
+        assert record.id == response.headers["X-Trace-ID"]
+        assert len(record.id) == 12
+        assert record.workflow_name == "mcp_protocol"
+        assert record.question == "MCP tools/call"
+        assert record.status == "success"
+        assert len(record.spans) == 1
+        span = record.spans[0]
+        assert span.input == {"tool_name": "search_knowledge"}
+        assert span.output == {"status": "succeeded"}
+        assert marker not in str({
+            "question": record.question,
+            "answer": record.answer_preview,
+            "error": record.error,
+            "metadata": record.metadata,
+            "tags": record.tags,
+            "span_input": span.input,
+            "span_output": span.output,
+        })
+
+    def test_tools_call_persists_safe_failure_trace(self, monkeypatch,
+                                                    captured_protocol_traces):
+        monkeypatch.setattr("backend.config.API_KEY", "")
+        monkeypatch.setattr("backend.config.ALLOW_UNAUTHENTICATED", True)
+        marker = "MCP_PRIVATE_EXCEPTION_SHOULD_NOT_TRACE"
+
+        class BrokenServer(FakeRAGServer):
+            def call_tool(self, tool_name: str, params: dict):
+                raise RuntimeError(marker)
+
+        manager = MCPManager()
+        manager.register(BrokenServer())
+        app = build_protocol_app(manager)
+        with TestClient(app) as test_client:
+            response = test_client.post(
+                "/mcp",
+                json=_rpc("tools/call", {
+                    "name": "search_knowledge",
+                    "arguments": {"question": "synthetic failure"},
+                }),
+                headers=_JSON_HEADERS,
+            )
+
+        assert response.status_code == 200
+        assert "internal_error" in response.text
+        assert marker not in response.text
+        assert len(captured_protocol_traces) == 1
+        record = captured_protocol_traces[0]
+        assert record.id == response.headers["X-Trace-ID"]
+        assert record.status == "failed"
+        assert record.error == {
+            "type": "mcp_tool_error",
+            "error_code": "internal_error",
+        }
+        assert len(record.spans) == 1
+        assert record.spans[0].status == "error"
+        assert record.spans[0].output == {
+            "status": "failed",
+            "error_code": "internal_error",
+        }
+        assert marker not in str({
+            "question": record.question,
+            "answer": record.answer_preview,
+            "error": record.error,
+            "metadata": record.metadata,
+            "span_input": record.spans[0].input,
+            "span_output": record.spans[0].output,
+        })
+
     def test_tools_call_rejects_arguments_outside_schema(self, client):
         response = client.post(
             "/mcp",
@@ -180,6 +295,23 @@ class TestProtocol:
         result = response.json()["result"]
         assert result["isError"] is True
         assert "超出定义范围" in result["content"][0]["text"]
+
+    def test_tools_call_rejects_enum_value_with_repair_hint(self, client):
+        response = client.post(
+            "/mcp",
+            json=_rpc("tools/call", {
+                "name": "search_knowledge",
+                "arguments": {"question": "synthetic", "kb_id": "unknown-kb"},
+            }),
+            headers=_JSON_HEADERS,
+        )
+        assert response.status_code == 200
+        result = response.json()["result"]
+        assert result["isError"] is True
+        error_text = result["content"][0]["text"]
+        assert "参数类型或允许值不符合定义" in error_text
+        assert "kb_id" in error_text
+        assert "unknown-kb" not in error_text
 
     def test_tools_call_missing_required_returns_repairable_error(self, client):
         response = client.post(

@@ -1,7 +1,7 @@
 """SQLAlchemy ORM for chat_sessions + chat_messages"""
 from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Index, JSON
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import relationship, declarative_base
+from sqlalchemy.orm import relationship, declarative_base, deferred
 from datetime import datetime, timezone
 
 Base = declarative_base()
@@ -37,6 +37,9 @@ class ChatSession(Base):
     context_summary = Column(Text, nullable=True, comment="Agent工作上下文: SQL结果/RAG文档/报告摘要聚合JSON")
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+    # Owner-visible failure receipts are never read by the model-memory path.
+    failed_attempt_history = deferred(Column(JSON().with_variant(JSONB(), "postgresql"), nullable=True))
 
     messages = relationship("ChatMessage", back_populates="session", cascade="all, delete-orphan")
 

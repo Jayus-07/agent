@@ -24,7 +24,6 @@ from backend.travel_v2.services.search_service import stable_selection_id
 from backend.travel_v2.services.trip_edit_service import (
     IdempotencyConflict,
     TripEditService,
-    VersionConflict,
 )
 from backend.travel_v2.services.trip_service import (
     TripNotFound,
@@ -350,7 +349,7 @@ class TripAIEditService:
             validate_trip_write(
                 proposed, current_document=current["document"],
             )
-            command = StructuredTripEditCommand.model_validate({
+            StructuredTripEditCommand.model_validate({
                 "expected_revision": payload.expected_revision,
                 "change_summary": candidate.change_summary,
                 "operation": operation,
@@ -385,91 +384,60 @@ class TripAIEditService:
             "operation_type": operation["op"],
             "result": "candidate_validated",
         })
-        response_extra = {
-            "status": "saved",
-            "base_revision": payload.expected_revision,
-            "new_revision": payload.expected_revision + 1,
-            "operation_key": key,
-            "change_summary": candidate.change_summary,
-            "diff": self._diff(operation),
-            "conflicts": trip_write_advisories(proposed),
-        }
-        try:
-            saved = self._edits.apply_operation(
-                trip_id=trip_id, tenant_id=tenant_id, owner_id=owner_id,
-                actor_id=actor_id, idempotency_key=key, command=command,
-                _request_hash=request_hash, _command_type="ai_edit",
-                _response_extra=response_extra, _complete_ai_request=True,
-                _ai_metadata=metadata,
-            )
-        except IdempotencyConflict:
-            return self._finish_result(
-                trip_id=trip_id, tenant_id=tenant_id, owner_id=owner_id,
-                key=key, status="failed", request=payload,
-                result=self._failure(
-                    trip_id, payload.expected_revision, key,
-                    "IDEMPOTENCY_CONFLICT",
-                    "Idempotency-Key 已用于其他编辑请求。",
-                ), metadata={**metadata, "result": "idempotency_conflict"},
-            )
-        except VersionConflict:
+        diff = self._diff_documents(
+            operation, current["document"], proposed,
+        )
+        if not diff["changes"]:
             failure = self._failure(
                 trip_id, payload.expected_revision, key,
-                "VERSION_CONFLICT", "行程在修改生成期间已变化，请刷新后重试",
-            )
-            failure["conflicts"] = [{
-                "conflict_code": "VERSION_CONFLICT",
-                "severity": "BLOCKED",
-                "message": "行程在修改生成期间已变化，请刷新后重试。",
-                "affected_item_ids": [],
-                "allowed_resolutions": [],
-            }]
-            return self._finish_result(
-                trip_id=trip_id, tenant_id=tenant_id, owner_id=owner_id,
-                key=key, status="failed", request=payload,
-                result=failure, metadata={**metadata, "result": "version_conflict"},
-            )
-        except TripWriteConflictError as exc:
-            return self._blocked_or_pending(
-                trip_id=trip_id, tenant_id=tenant_id, owner_id=owner_id,
-                key=key, request=payload, operation=operation,
-                request_id=request_id, request_sha256=request_hash,
-                change_summary=candidate.change_summary,
-                metadata=metadata, current_document=current["document"],
-                conflict=exc.conflict,
-            )
-        except ValueError as exc:  # noqa: BLE001 — 业务校验拒绝，写事务已回滚
-            failure = self._failure(
-                trip_id, payload.expected_revision, key,
-                "AI_EDIT_VALIDATION_REJECTED",
-                "服务端校验未通过，行程没有保存。",
+                "AI_EDIT_NO_CHANGES", "这项修改没有产生实际差异，正式行程没有变化。",
             )
             return self._finish_result(
                 trip_id=trip_id, tenant_id=tenant_id, owner_id=owner_id,
                 key=key, status="failed", request=payload,
                 result=failure,
-                metadata={
-                    **metadata, "result": "transaction_rejected",
-                    "rejection_type": type(exc).__name__,
-                },
+                metadata={**metadata, "result": "candidate_has_no_changes"},
             )
-        except Exception:  # noqa: BLE001 — 提交结果可能不明，绝不伪称失败
-            try:
-                with self._connect() as connection:
-                    with connection.cursor() as cursor:
-                        persisted = self._requests.get(
-                            cursor, trip_id=trip_id, tenant_id=tenant_id,
-                            owner_id=owner_id, idempotency_key=key,
-                        )
-                if persisted and persisted["status"] == "succeeded":
-                    return self._replay(
-                        persisted, request_hash, trip_id,
-                        tenant_id, owner_id, key,
-                    )
-            except Exception:  # noqa: BLE001 — 存储不可用时只返回未知状态
-                pass
-            return self._unknown(trip_id, payload.expected_revision, key)
-        return {**saved, "replayed": False}
+        pending_id = str(uuid4())
+        expires_at = (
+            datetime.now(timezone.utc) + timedelta(minutes=15)
+        ).isoformat()
+        pending_confirmation = {
+            "pending_id": pending_id,
+            "status": "pending_confirmation",
+            "base_revision": payload.expected_revision,
+            "expires_at": expires_at,
+            "change_summary": candidate.change_summary,
+            "diff": diff,
+        }
+        response = {
+            "status": "pending_confirmation",
+            "saved": False,
+            "trip_id": str(trip_id),
+            "base_revision": payload.expected_revision,
+            "operation_key": key,
+            "pending_id": pending_id,
+            "pending_confirmation": pending_confirmation,
+            "conflicts": trip_write_advisories(proposed),
+            "replayed": False,
+        }
+        return self._edits.persist_ai_pending_confirmation(
+            trip_id=trip_id, tenant_id=tenant_id, owner_id=owner_id,
+            expected_revision=payload.expected_revision,
+            idempotency_key=key, request_id=request_id,
+            request_sha256=request_hash, response={
+                name: value for name, value in response.items()
+                if name != "replayed"
+            },
+            metadata={
+                **metadata, "result": "pending_confirmation",
+                "pending_confirmation": {
+                    "operation": operation,
+                    "change_summary": candidate.change_summary,
+                    "expires_at": expires_at,
+                },
+            },
+        )
 
     def _blocked_or_pending(
         self, *, trip_id: str, tenant_id: str, owner_id: str, key: str,
@@ -690,6 +658,18 @@ class TripAIEditService:
                 "base_revision": request["expected_revision"],
                 "operation_key": operation_key,
             }
+        if status == "pending_confirmation":
+            pending = response.get("pending_confirmation") or {}
+            expiry = datetime.fromisoformat(
+                str(pending.get("expires_at", "")).replace("Z", "+00:00"),
+            )
+            if expiry <= datetime.now(timezone.utc):
+                return {
+                    **response, "status": "expired", "saved": False,
+                    "pending_confirmation": {
+                        **pending, "status": "expired",
+                    },
+                }
         if status == "pending_resolution":
             pending = response.get("pending_resolution") or {}
             expiry = datetime.fromisoformat(
@@ -780,6 +760,24 @@ class TripAIEditService:
         pending_id: str,
     ) -> dict | None:
         return self._edits.cancel_ai_pending_resolution(
+            trip_id=trip_id, tenant_id=tenant_id, owner_id=owner_id,
+            pending_id=pending_id,
+        )
+
+    def confirm_pending_confirmation(
+        self, *, trip_id: str, tenant_id: str, owner_id: str,
+        actor_id: str, pending_id: str,
+    ) -> dict | None:
+        return self._edits.confirm_ai_edit_draft(
+            trip_id=trip_id, tenant_id=tenant_id, owner_id=owner_id,
+            actor_id=actor_id, pending_id=pending_id,
+        )
+
+    def cancel_pending_confirmation(
+        self, *, trip_id: str, tenant_id: str, owner_id: str,
+        pending_id: str,
+    ) -> dict | None:
+        return self._edits.cancel_ai_edit_draft(
             trip_id=trip_id, tenant_id=tenant_id, owner_id=owner_id,
             pending_id=pending_id,
         )
@@ -1471,6 +1469,124 @@ class TripAIEditService:
                 total += minutes
             parsed.append(total)
         return bool(parsed) and parsed[-1] == value
+
+    @staticmethod
+    def _diff_documents(
+        operation: dict, before: dict, after: dict,
+    ) -> dict:
+        """只返回该操作实际修改的行程项字段，不泄漏无关行程内容。"""
+        def locations(document: dict) -> dict:
+            found = {}
+            for day in document["days"]:
+                for index, item in enumerate(day["items"]):
+                    found[item["item_id"]] = {
+                        "day_id": day["day_id"], "day_title": day["title"],
+                        "index": index, "item": item,
+                    }
+            return found
+
+        old_items = locations(before)
+        new_items = locations(after)
+        op = operation["op"]
+        item_id = operation.get("item_id")
+        changes = []
+
+        def item_title(entry: dict | None) -> str | None:
+            return entry["item"].get("title") if entry else None
+
+        def place_value(item: dict) -> dict | None:
+            place = item.get("place")
+            if not place:
+                return None
+            return {
+                "name": place.get("name"),
+                "address": place.get("address"),
+            }
+
+        if op == "add_activity":
+            added_ids = [value for value in new_items if value not in old_items]
+            if added_ids:
+                entry = new_items[added_ids[0]]
+                item = entry["item"]
+                changes.append({
+                    "item_id": added_ids[0],
+                    "item_title": item.get("title"),
+                    "field": "item",
+                    "before": None,
+                    "after": {
+                        "title": item.get("title"),
+                        "start_time": item.get("start_time"),
+                        "duration_min": item.get("duration_min"),
+                        "note": item.get("note"),
+                        "place": place_value(item),
+                    },
+                })
+        elif op == "remove_item":
+            entry = old_items.get(item_id)
+            if entry:
+                item = entry["item"]
+                changes.append({
+                    "item_id": item_id, "item_title": item.get("title"),
+                    "field": "item", "before": {
+                        "title": item.get("title"),
+                        "start_time": item.get("start_time"),
+                        "duration_min": item.get("duration_min"),
+                        "note": item.get("note"),
+                        "place": place_value(item),
+                    }, "after": None,
+                })
+        elif op == "reorder_day":
+            day_id = operation["day_id"]
+            old_day = next(day for day in before["days"] if day["day_id"] == day_id)
+            new_day = next(day for day in after["days"] if day["day_id"] == day_id)
+            old_order = [item.get("title") for item in old_day["items"]]
+            new_order = [item.get("title") for item in new_day["items"]]
+            if old_order != new_order:
+                changes.append({
+                    "item_id": None, "item_title": old_day["title"],
+                    "field": "order", "before": old_order, "after": new_order,
+                })
+        elif item_id in old_items and item_id in new_items:
+            old = old_items[item_id]
+            new = new_items[item_id]
+            if op == "move_item" and old["day_id"] != new["day_id"]:
+                changes.append({
+                    "item_id": item_id, "item_title": item_title(old),
+                    "field": "day",
+                    "before": old["day_title"], "after": new["day_title"],
+                })
+            if op == "move_item" and old["index"] != new["index"]:
+                changes.append({
+                    "item_id": item_id, "item_title": item_title(old),
+                    "field": "position",
+                    "before": old["index"] + 1, "after": new["index"] + 1,
+                })
+
+            fields = (
+                ("start_time", "start_time"),
+                ("duration_min", "duration_min"),
+                ("note", "note"),
+                ("title", "title"),
+            )
+            for field, source in fields:
+                before_value = old["item"].get(source)
+                after_value = new["item"].get(source)
+                if before_value != after_value:
+                    changes.append({
+                        "item_id": item_id, "item_title": item_title(new),
+                        "field": field, "before": before_value,
+                        "after": after_value,
+                    })
+            if op == "replace_place":
+                before_value = place_value(old["item"])
+                after_value = place_value(new["item"])
+                if before_value != after_value:
+                    changes.append({
+                        "item_id": item_id, "item_title": item_title(new),
+                        "field": "place", "before": before_value,
+                        "after": after_value,
+                    })
+        return {"changes": changes}
 
     @staticmethod
     def _diff(operation: dict) -> dict:

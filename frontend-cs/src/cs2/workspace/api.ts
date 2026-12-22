@@ -125,11 +125,48 @@ export async function closeConversation(conversationId: string): Promise<{
 export async function sendAgentMessage(
   conversationId: string,
   content: string,
+  idempotencyKey: string,
 ): Promise<{ message_id: string; sender_type: string; content: string; created_at: string }> {
   return request(`/api/cs/conversations/${conversationId}/agent-messages`, {
     method: 'POST',
+    headers: { 'Idempotency-Key': idempotencyKey },
     body: JSON.stringify({ agent_id: '', content }),
   })
+}
+
+export interface IdempotencyOperationStatus {
+  client_key: string
+  operation: string
+  status: string
+  attempt: number
+  error_code: string | null
+  has_result: boolean
+  created_at?: string | null
+  updated_at?: string | null
+  expires_at?: string | null
+}
+
+/** 使用后端相同的会话/坐席摘要查询幂等状态，不传也不保存回复正文。 */
+export async function getAgentReplyOperationStatus(
+  conversationId: string,
+  agentId: string,
+  idempotencyKey: string,
+): Promise<IdempotencyOperationStatus> {
+  const material = new TextEncoder().encode(
+    `${conversationId}\0${agentId}\0${idempotencyKey}`,
+  )
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', material)
+  const scopedClientKey = Array.from(
+    new Uint8Array(digest),
+    (value) => value.toString(16).padStart(2, '0'),
+  ).join('')
+  const status = await request<IdempotencyOperationStatus>(
+    `/api/idempotency/operations/${scopedClientKey}`,
+  )
+  if (status.client_key !== scopedClientKey) {
+    throw new Error('幂等状态查询键不匹配')
+  }
+  return status
 }
 
 export async function issueWsTicket(): Promise<{ ticket: string; ws_path: string; ttl: number }> {

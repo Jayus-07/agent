@@ -6,6 +6,7 @@ import pytest
 
 from backend.config import database
 from backend.tests import test_mcp_dynamic_e2e as mcp_e2e
+from backend.tests.mcp_registry import test_persistent_state as mcp_persistence
 
 
 def _configure_databases(monkeypatch, memory_name, business_name, host="127.0.0.1"):
@@ -71,3 +72,22 @@ def test_e2e_rejects_remote_database_host_even_with_safe_names(monkeypatch):
 
     with pytest.raises(RuntimeError, match="本机隔离 PostgreSQL"):
         mcp_e2e._assert_isolated_test_databases()
+
+
+def test_mcp_persistence_accepts_unique_local_test_databases(monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    _configure_databases(
+        monkeypatch,
+        "mcp_e2e_0123456789ab_memory_test",
+        "mcp_e2e_0123456789ab_business_test",
+    )
+
+    mcp_persistence._require_local_test_databases()
+
+
+def test_mcp_persistence_rejects_fixed_local_test_databases(monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    _configure_databases(monkeypatch, "agent_memory_test", "agent_business_test")
+
+    with pytest.raises(RuntimeError, match="MCP E2E 拒绝"):
+        mcp_persistence._require_local_test_databases()

@@ -1,0 +1,57 @@
+{
+  "fixture_id": "travel-v2-draft-workbench-20261208",
+  "purpose": "同一 owner、同一 synthetic Trip 的真实浏览器候选验收契约；此文件不创建或修改数据库数据。",
+  "trip_id_env": "TRAVEL_QA_TRIP_ID",
+  "synthetic_profile": {
+    "status": "active",
+    "days": 2,
+    "target_day_index_zero_based": 1,
+    "target_item_title": "蓝窗馆",
+    "initial_start_time": "14:00",
+    "ai_proposed_start_time": "18:00",
+    "manual_conflict_start_time": "16:00",
+    "target_item_must_be_unlocked": true
+  },
+  "prompts": {
+    "single_field_change": "只把第二天蓝窗馆的开始时间从14:00改为18:00，不改其他行程项、日期、地点、时长、备注或顺序。"
+  },
+  "cases": {
+    "TRV-09b": {
+      "should_appear": ["同一 operation_key 对应的 pending_id 和真实差异", "确认前正式 Revision 与蓝窗馆 14:00 不变", "同源 opener 新页面恢复同一草案，重复确认只新增一个正式 Revision", "硬刷新后显示 18:00 与新 Revision，撤销入口可用"],
+      "should_not_appear": ["复制页面重新 POST /ai-edits 或再次调用模型", "确认前正式时间轴变化或“已保存”反馈", "并发确认产生两个正式 Revision"],
+      "business_trace": "草案生成适用；确认、状态查询、刷新、撤销无模型业务 Trace。按 P6-acceptance-20261206.md 只读 SQL 对账。"
+    },
+    "TRV-09c": {
+      "should_appear": ["独立浏览器上下文经正常登录访问同一 Trip", "服务端关联历史恢复同一 operation_key、差异和 pending_id", "恢复只读查询原操作状态，正式 Revision 与 14:00 不变"],
+      "should_not_appear": ["继承另一上下文 sessionStorage 或认证状态", "恢复时再次 POST /ai-edits、再次生成草案或提前修改正式行程"],
+      "business_trace": "草案生成适用；历史恢复与状态 GET 无模型业务 Trace。按 P6-acceptance-20261206.md 只读 SQL 对账。"
+    },
+    "TRV-11a": {
+      "should_appear": ["同页先显示基于 r 的草案；手工保存 16:00 后正式版为 r+1", "页面获知 r+1 后收起旧草案应用/取消动作，显示正式 16:00"],
+      "should_not_appear": ["旧草案确认请求或成功提示", "AI 草案自动重放、覆盖手工编辑或产生额外 Revision"],
+      "business_trace": "草案生成适用；手工 edits、旧草案收口和刷新无模型业务 Trace。按 P6-acceptance-20261206.md 只读 SQL 对账。"
+    },
+    "TRV-11b": {
+      "should_appear": ["A、B 均在 r 打开同一 Trip；A 留草案，B 手工保存 16:00 到 r+1", "仅当 A 旧确认仍可用时，验证真实 HTTP 409 VERSION_CONFLICT 和刷新后的 r+1/16:00"],
+      "should_not_appear": ["把前端禁用按钮说成服务端冲突通过", "旧草案写入、成功提示、自动重放或额外 Revision"],
+      "business_trace": "草案生成适用；手工编辑与冲突确认无模型业务 Trace。前端阻断时服务端冲突未触发。按 P6-acceptance-20261206.md 只读 SQL 对账。"
+    }
+  },
+  "preconditions": [
+    "目标 Trip 由获批隔离 QA fixture 创建；仅合成数据，属于本次临时 owner/tenant，不能用真实用户或行程；数据库与 Trip 必须可在取证后整体丢弃。",
+    "第二天蓝窗馆为 14:00 且未锁定，Trip 为 active；脚本先只读核验，不符即停止。",
+    "候选前端、API、网关和 PostgreSQL 已由外部 QA 编排就绪且隔离；脚本不启动或重启服务。",
+    "候选 API 使用明确无账单的确定性 QA 模型；脚本最多发起三次草案生成。",
+    "Playwright npm 包和 Chromium 已预装；脚本不安装、不下载。",
+    "外部 QA 核实 API 镜像不可变 sha256 digest 和 Next BUILD_ID；脚本只验证 BUILD_ID 静态 manifest 可取，不证明容器身份。",
+    "TRV-09b 自动步骤检查 Chromium 同源 window.open opener 继承语义，不等于浏览器菜单原生“复制标签”。"
+  ],
+  "evidence_policy": {
+    "screenshot_viewports": ["1280x900 desktop", "390x844 narrow"],
+    "never_record": ["账号/密码", "token、cookie、完整请求头或请求体", "真实个人数据、完整 Trip 文档、prompt/answer 或 Trace 内容"],
+    "database": "脚本不连接数据库。每个写入前后按 P6-acceptance-20261206.md §取证口径使用只读、绑定参数 SQL 查 trips、trip_revisions、edit_operations、ai_edit_requests。",
+    "trace": "只对草案生成核对 ai_edit_requests.metadata.trace_id 与管理端业务 Trace；confirm/cancel/status/manual edit/restore 无模型业务 Trace。access log/X-Trace-Id 不替代业务 Trace。",
+    "completion": "浏览器 UI/API 断言成功仍只表示浏览器层通过；数据库账行和适用 Trace 对账之前，整体验收为 UNVERIFIED。",
+    "cleanup": "成功时脚本仅把 Trip 正式内容恢复到基线，保留新增 Revision、操作账本和 AI 请求记录；11a/11b 旧草案可能仍 pending/已过期。完整取证后丢弃本次隔离库/Trip，不复用。异常中止后脚本不自动写入/清理；若 evidence 显示发生 POST，先只读核对数据库并停止复跑。"
+  }
+}

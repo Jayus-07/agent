@@ -4,8 +4,24 @@ import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
 
+function safeReferenceLabel(label: string): string | null {
+  const normalized = label.trim().replace(/[\t ]+/g, ' ')
+  if (
+    !normalized
+    || normalized.length > 40
+    || /[\\/<>\[\]{}]/.test(normalized)
+    || /\.(?:md|pdf|docx?|xlsx?)\b/i.test(normalized)
+    || /(?:相关度|相似度|评分|分数|score|similarity|relevance|参考来源|参考文献|引用)/i.test(normalized)
+    || /[0-9a-f]{10,}/i.test(normalized)
+    || /\d/.test(normalized)
+    || !/[\u4e00-\u9fff]/.test(normalized)
+  ) return null
+
+  return normalized
+}
+
 function normalizeCustomerAnswer(content: string): string {
-  const referenceHeader = /^[\t ]*(?:#{1,6}[\t ]*)?参考(?:文献|来源)[\t ]*[:：]?[\t ]*$/im
+  const referenceHeader = /(?:^|[\r\n]|---[\t ]*)(?:[\t ]*#{1,6}[\t ]*)?参考(?:文献|来源)[\t ]*[:：]?/im
   const cautionText = '（以上信息仅供参考，如有疑问建议联系人工客服确认。）'
   const cautionMatch = new RegExp(`${cautionText}\\s*$`).exec(content)
   const cautionSuffix = cautionMatch ? cautionText : ''
@@ -19,15 +35,15 @@ function normalizeCustomerAnswer(content: string): string {
   if (headerMatch?.index !== undefined) {
     const referenceSection = sourceContent.slice(headerMatch.index)
     sourceNames = Array.from(
-      referenceSection.matchAll(/^[\t ]*\d+\.[\t ]+\*\*([^*]+)\*\*/gm),
-      (match) => match[1]?.trim() ?? '',
-    ).filter((name) => name && !/^(?:[0-9a-f]{10,64}|[0-9a-f-]{32,36})$/i.test(name))
+      referenceSection.matchAll(/(?:^|[\r\n\t ])(?:\d{1,2}[.、]|[-*])[\t ]+\*\*[^*\r\n]+\*\*[\t ]*\(([^)\r\n]{1,80})\)/gm),
+      (match) => safeReferenceLabel(match[1] ?? '') ?? '',
+    ).filter(Boolean)
     answer = sourceContent.slice(0, headerMatch.index)
   }
 
   answer = answer
     .replace(/\[E\d+\]/gi, '')
-    .replace(/\[已过滤\]/g, '相关信息暂无法提供')
+    .replace(/\[已过滤\]/g, '')
     .replace(/(?<=[：:])\s*(?=\d{1,2}[.、](?!\d))/g, '\n')
     .replace(/(?<=[。！？])\s*(?=\d{1,2}[.、](?!\d))/g, '\n')
     .replace(/(?<=[。！？])\s*(?=[\u4e00-\u9fff]{2,10}[：:])/g, '\n\n')

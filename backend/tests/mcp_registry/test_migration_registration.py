@@ -13,6 +13,7 @@ def test_mcp_governance_migrations_are_registered_to_their_base_tables():
     assert unregistered == []
     assert MIGRATION_TARGETS["157_mcp_user_confirmation_records.sql"] == "business"
     assert MIGRATION_TARGETS["158_mcp_oauth_on_behalf_of.sql"] == "memory"
+    assert MIGRATION_TARGETS["160_mcp_local_oauth_authorization_server.sql"] == "memory"
 
 
 def test_approval_ledger_upgrade_does_not_rewrite_the_legacy_migration():

@@ -1,0 +1,193 @@
+# 客服专用隔离验收覆盖层。
+# 必须与根 Compose、4c8g、本地资源层和 digest 发布层一起使用；不可单独启动。
+networks:
+  agent-net:
+    internal: true
+  cs-acceptance-admin-edge:
+    internal: true
+
+services:
+  apisix:
+    image: ${CS_ACCEPTANCE_APISIX_IMAGE:?required}
+    container_name: ${CS_ACCEPTANCE_CONTAINER_PREFIX:?required}-apisix
+    ports: !override
+      - 127.0.0.1:${CS_ACCEPTANCE_GATEWAY_PORT:?required}:9080
+    networks: !override
+      - agent-net
+      - cs-acceptance-admin-edge
+
+  app:
+    ports: !reset []
+    depends_on: !override
+      db-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      auth-redis:
+        condition: service_healthy
+    environment:
+      - CS_BUSINESS_GATEWAY_MODE=sandbox
+      - CS_REFUND_REQUEST_MODE=sandbox
+      - CS_INVOICE_MODE=disabled
+      - CS_AUTO_DUPLICATE_REFUND_MODE=disabled
+      - CS_DEMO_MODE=false
+      - CS_DISPATCH_MODE=enforce
+      - CS_TIMEOUT_TICKET_SUMMARY_ENABLED=false
+      - CS_AGENT_ASSIST_ENABLED=false
+      - CS_CHAT_FALLBACK_ENABLED=false
+      - CS_UNDERSTANDING_LLM_ENABLED=false
+      - CS_SLOT_LLM_ENABLED=false
+      - CS_RESPONSE_COMPOSER_ENABLED=false
+      - CS_CONFIRM_LLM_CANDIDATE_ENABLED=false
+      - CS_COMPLAINT_LLM_ENABLED=false
+      - CS_SUPERVISOR_LLM_ENABLED=false
+      - CS_REDIRECT_MAIN_LLM_ENABLED=false
+      - ENABLE_LLM_METADATA_EXTRACT=false
+      - ENABLE_LLM_GUARD=false
+      - AI_TOOLS_ENABLED=false
+      - TRAVEL_ENABLED=false
+      - KAFKA_ENABLED=false
+      - KAFKA_CONSUMER_ENABLED=false
+      - OLLAMA_HOST=http://model-disabled.invalid:11434
+      - EVAL_RUNS_HOST_DIR=${CS_ACCEPTANCE_EVAL_RUNS_DIR:?required}
+
+  rag-service:
+    ports: !reset []
+
+  business-mock:
+    ports: !reset []
+
+  frontend:
+    ports: !override
+      - 127.0.0.1:${CS_ACCEPTANCE_CUSTOMER_PORT:?required}:3000
+
+  frontend-admin:
+    container_name: ${CS_ACCEPTANCE_CONTAINER_PREFIX:?required}-frontend-admin
+    environment:
+      API_URL: http://apisix:9080
+      API_KEY: ${API_KEY:?API_KEY is required}
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      NODE_OPTIONS: --max-old-space-size=160
+    ports: !override
+      - 127.0.0.1:${CS_ACCEPTANCE_ADMIN_PORT:?required}:3000
+    cpuset: "0-3"
+    cpu_shares: 256
+    deploy:
+      resources:
+        limits: { memory: 256m, cpus: "0.5" }
+    networks: !override
+      - cs-acceptance-admin-edge
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/login',{signal:AbortSignal.timeout(3000)}).then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  frontend-cs:
+    ports: !override
+      - 127.0.0.1:${CS_ACCEPTANCE_AGENT_PORT:?required}:3000
+
+  postgres:
+    image: ${CS_ACCEPTANCE_POSTGRES_IMAGE:?required}
+    ports: !reset []
+
+  redis:
+    image: ${CS_ACCEPTANCE_REDIS_IMAGE:?required}
+    ports: !reset []
+
+  auth-redis:
+    image: ${CS_ACCEPTANCE_REDIS_IMAGE:?required}
+    container_name: ${CS_ACCEPTANCE_CONTAINER_PREFIX:?required}-auth-redis
+
+  redis-broker:
+    image: ${CS_ACCEPTANCE_REDIS_IMAGE:?required}
+    container_name: ${CS_ACCEPTANCE_CONTAINER_PREFIX:?required}-redis-broker
+    ports: !reset []
+
+  pgbouncer:
+    image: ${CS_ACCEPTANCE_PGBOUNCER_IMAGE:?required}
+    ports: !reset []
+
+  cs-dispatcher:
+    deploy:
+      replicas: 1
+    environment:
+      - CS_DISPATCH_MODE=enforce
+      - CS_REFUND_REQUEST_MODE=sandbox
+      - CS_TIMEOUT_TICKET_SUMMARY_ENABLED=false
+
+  maintenance-worker:
+    environment:
+      CS_BUSINESS_GATEWAY_MODE: sandbox
+      CS_REFUND_REQUEST_MODE: sandbox
+      CS_TIMEOUT_TICKET_SUMMARY_ENABLED: "false"
+      CS_CHAT_FALLBACK_ENABLED: "false"
+      CS_UNDERSTANDING_LLM_ENABLED: "false"
+      CS_SLOT_LLM_ENABLED: "false"
+      CS_RESPONSE_COMPOSER_ENABLED: "false"
+      CS_CONFIRM_LLM_CANDIDATE_ENABLED: "false"
+      CS_COMPLAINT_LLM_ENABLED: "false"
+      CS_SUPERVISOR_LLM_ENABLED: "false"
+      CS_REDIRECT_MAIN_LLM_ENABLED: "false"
+      CS_AGENT_ASSIST_ENABLED: "false"
+      ENABLE_LLM_METADATA_EXTRACT: "false"
+      ENABLE_LLM_GUARD: "false"
+      OLLAMA_HOST: http://model-disabled.invalid:11434
+
+  beat:
+    ports: !reset []
+
+  db-migrate:
+    ports: !reset []
+
+  pg-backup:
+    container_name: ${CS_ACCEPTANCE_CONTAINER_PREFIX:?required}-pg-backup
+    ports: !reset []
+
+  kafka:
+    ports: !reset []
+
+  ollama:
+    ports: !reset []
+
+  prometheus:
+    ports: !reset []
+
+  grafana:
+    ports: !reset []
+
+  alertmanager:
+    ports: !reset []
+
+  alert-bridge:
+    ports: !reset []
+
+  tempo:
+    ports: !reset []
+
+  loki:
+    ports: !reset []
+
+  redis-exporter:
+    ports: !reset []
+
+  redis-broker-exporter:
+    ports: !reset []
+
+  postgres-exporter:
+    ports: !reset []
+
+  celery-exporter:
+    ports: !reset []
+
+  mcp-12306:
+    container_name: ${CS_ACCEPTANCE_CONTAINER_PREFIX:?required}-mcp-12306
+    ports: !reset []

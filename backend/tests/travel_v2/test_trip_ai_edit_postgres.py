@@ -15,7 +15,9 @@ from backend.infra.db import get_memory_engine
 from backend.tests.travel_v2.postgres_test_support import assert_isolated_travel_postgres
 from backend.tests.travel_v2.test_trip_document import valid_document
 from backend.travel_v2.api.router import router
+from backend.travel_v2.db import TravelV2PersistenceError
 from backend.travel_v2.models.ai_edit import AITripEditCandidate, AITripEditRequest
+from backend.travel_v2.repositories.ai_edit_request_repository import AIEditRequestRepository
 from backend.travel_v2.repositories.revision_repository import RevisionRepository
 from backend.travel_v2.repositories.trip_repository import TripRepository
 from backend.travel_v2.services.trip_ai_edit_service import (
@@ -190,6 +192,22 @@ def _pending_trip(trip_api, monkeypatch) -> tuple[str, dict, str, dict]:
     )
     assert response.status_code == 200
     assert response.json()["status"] == "pending_resolution"
+    return trip_id, headers, key, response.json()
+
+
+def _pending_confirmation_trip(trip_api, monkeypatch) -> tuple[str, dict, str, dict]:
+    trip_id, headers = _create_trip(trip_api, valid_document())
+    key = f"ai-confirm-{uuid.uuid4().hex}"
+    _install_candidate(monkeypatch, {
+        "op": "update_item", "item_id": "item-1", "start_time": "10:00",
+    })
+    response = trip_api.post(
+        f"/travel/v2/trips/{trip_id}/ai-edits",
+        headers={**headers, "Idempotency-Key": key},
+        json={"expected_revision": 1, "user_message": "把西湖开始时间调整到10:00"},
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "pending_confirmation"
     return trip_id, headers, key, response.json()
 
 
@@ -1478,5 +1496,155 @@ def test_status_query_keeps_processing_and_unknown_read_only(trip_api, monkeypat
                 assert cursor.fetchone()[0] == "processing"
         finally:
             connection.close()
+    finally:
+        _cleanup(trip_id)
+
+def _stored_item_start_time(trip_id: str) -> tuple[int, str | None]:
+    connection = get_memory_engine().raw_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT revision, document #>> '{days,0,items,0,start_time}'
+                     FROM travel_v2.trips WHERE trip_id=%s::uuid""",
+                (trip_id,),
+            )
+            revision, start_time = cursor.fetchone()
+            return int(revision), start_time
+    finally:
+        connection.close()
+
+
+def test_ordinary_ai_edit_draft_is_durable_without_writing_formal_revision(
+    trip_api, monkeypatch,
+) -> None:
+    trip_id, headers, key, pending_response = _pending_confirmation_trip(
+        trip_api, monkeypatch,
+    )
+    try:
+        assert pending_response["status"] == "pending_confirmation"
+        assert pending_response["saved"] is False
+        assert pending_response["pending_confirmation"]["diff"]["changes"]
+
+        state = _database_state(trip_id, key)
+        assert state[:4] == (1, 1, 0, "pending_confirmation")
+        assert _stored_item_start_time(trip_id) == (1, "09:00")
+
+        recovered = trip_api.get(
+            f"/travel/v2/trips/{trip_id}/ai-edits/{key}",
+            headers=headers,
+        )
+        assert recovered.status_code == 200
+        assert recovered.json()["status"] == "pending_confirmation"
+        assert recovered.json()["pending_id"] == pending_response["pending_id"]
+        assert _database_state(trip_id, key)[:3] == (1, 1, 0)
+    finally:
+        _cleanup(trip_id)
+
+
+def test_pending_confirmation_concurrent_confirm_commits_one_revision(
+    trip_api, monkeypatch,
+) -> None:
+    trip_id, headers, key, pending_response = _pending_confirmation_trip(
+        trip_api, monkeypatch,
+    )
+    pending_id = pending_response["pending_id"]
+    url = f"/travel/v2/trips/{trip_id}/ai-edits/drafts/{pending_id}/confirm"
+    barrier = threading.Barrier(2)
+
+    def confirm():
+        barrier.wait(timeout=5)
+        return trip_api.post(url, headers=headers)
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda _index: confirm(), range(2)))
+
+        assert [response.status_code for response in responses] == [200, 200]
+        assert [response.json()["status"] for response in responses] == [
+            "succeeded", "succeeded",
+        ]
+        assert sorted(response.json()["replayed"] for response in responses) == [
+            False, True,
+        ]
+        assert _database_state(trip_id, key)[:4] == (2, 2, 1, "succeeded")
+        assert _stored_item_start_time(trip_id) == (2, "10:00")
+    finally:
+        _cleanup(trip_id)
+
+
+def test_pending_confirmation_confirm_cancel_race_has_one_winner(
+    trip_api, monkeypatch,
+) -> None:
+    trip_id, headers, key, pending_response = _pending_confirmation_trip(
+        trip_api, monkeypatch,
+    )
+    pending_id = pending_response["pending_id"]
+    base = f"/travel/v2/trips/{trip_id}/ai-edits/drafts/{pending_id}"
+    barrier = threading.Barrier(2)
+
+    def confirm():
+        barrier.wait(timeout=5)
+        return trip_api.post(f"{base}/confirm", headers=headers)
+
+    def cancel():
+        barrier.wait(timeout=5)
+        return trip_api.post(f"{base}/cancel", headers=headers)
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            confirmed = pool.submit(confirm)
+            cancelled = pool.submit(cancel)
+            confirm_response = confirmed.result(timeout=10)
+            cancel_response = cancelled.result(timeout=10)
+
+        if confirm_response.json()["status"] == "succeeded":
+            assert confirm_response.status_code == 200
+            assert cancel_response.status_code == 409
+            assert cancel_response.json()["status"] == "succeeded"
+            assert _database_state(trip_id, key)[:4] == (2, 2, 1, "succeeded")
+            assert _stored_item_start_time(trip_id) == (2, "10:00")
+        else:
+            assert confirm_response.status_code == 409
+            assert confirm_response.json()["status"] == "cancelled"
+            assert cancel_response.status_code == 200
+            assert cancel_response.json()["status"] == "cancelled"
+            assert _database_state(trip_id, key)[:4] == (1, 1, 0, "cancelled")
+            assert _stored_item_start_time(trip_id) == (1, "09:00")
+    finally:
+        _cleanup(trip_id)
+
+
+def test_pending_confirmation_transaction_rolls_back_trip_revision_and_ledgers(
+    trip_api, monkeypatch,
+) -> None:
+    trip_id, headers, key, pending_response = _pending_confirmation_trip(
+        trip_api, monkeypatch,
+    )
+    original_transition = AIEditRequestRepository.transition_pending_confirmation
+
+    def fail_after_terminal_update(repository, cursor, **kwargs):
+        original_transition(repository, cursor, **kwargs)
+        cursor.execute("SELECT 1 / 0")
+
+    monkeypatch.setattr(
+        AIEditRequestRepository,
+        "transition_pending_confirmation",
+        fail_after_terminal_update,
+    )
+
+    try:
+        with pytest.raises(TravelV2PersistenceError, match="事务失败"):
+            TripAIEditService().confirm_pending_confirmation(
+                trip_id=trip_id,
+                tenant_id=headers["X-Tenant-Id"],
+                owner_id=headers["X-User-Id"],
+                actor_id=headers["X-User-Id"],
+                pending_id=pending_response["pending_id"],
+            )
+
+        assert _database_state(trip_id, key)[:4] == (
+            1, 1, 0, "pending_confirmation",
+        )
+        assert _stored_item_start_time(trip_id) == (1, "09:00")
     finally:
         _cleanup(trip_id)

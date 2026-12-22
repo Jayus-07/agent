@@ -101,7 +101,10 @@ describe('AuthGate 受保护页', () => {
 
   it('无 token 但静默续期成功 → 放行且不跳转', async () => {
     nav.pathname = '/travel'
-    auth.tryRefreshOnce.mockResolvedValue(true)
+    auth.tryRefreshOnce.mockImplementation(async () => {
+      auth.getAccessToken.mockReturnValue('token-after-refresh')
+      return true
+    })
     const container = mount()
     // 检查期间渲染 null，避免受保护内容闪烁
     expect(container.querySelector('#guarded')).toBeNull()

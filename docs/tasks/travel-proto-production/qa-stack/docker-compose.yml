@@ -1,0 +1,161 @@
+# Travel V2 P6 隔离 QA 栈（草稿，从未运行；说明见同目录 README.md）
+#
+# 设计边界：
+# 1. 独立 Compose 项目 tv2-p6-qa、独立网络、一次性 tmpfs PostgreSQL；不挂共享卷、不接共享网络；
+# 2. 只有 APISIX 发布回环端口 127.0.0.1:29080，其余服务只在 internal 网络 tv2qa-net 内可达；
+# 3. 不内置任何密钥值，TV2QA_* 变量由 run-qa-stack.ps1 在进程内随机生成后注入；
+# 4. 后端/初始化/模型桩共用本机镜像 agent-eval-browser-qa:targets-dec07-v2——
+#    它是否与当前候选源码同版必须按 digest 与源码哈希对账，不一致就先重建，不要把旧镜像当候选。
+name: tv2-p6-qa
+
+networks:
+  tv2qa-net:
+    driver: bridge
+    internal: true
+  tv2qa-edge:
+    driver: bridge
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      - POSTGRES_DB=agent_memory
+      - POSTGRES_USER=tv2qa_owner
+      - POSTGRES_PASSWORD=${TV2QA_PGPASSWORD:?TV2QA_PGPASSWORD is required}
+    tmpfs:
+      - /var/lib/postgresql/data:rw,size=768m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U tv2qa_owner -d agent_memory"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [tv2qa-net]
+    deploy:
+      resources:
+        limits: { memory: 768m, cpus: "1.0" }
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks: [tv2qa-net]
+    deploy:
+      resources:
+        limits: { memory: 192m, cpus: "0.5" }
+
+  auth-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks: [tv2qa-net]
+    deploy:
+      resources:
+        limits: { memory: 192m, cpus: "0.5" }
+
+  redis-broker:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks: [tv2qa-net]
+    deploy:
+      resources:
+        limits: { memory: 192m, cpus: "0.5" }
+
+  llm-stub:
+    image: agent-eval-browser-qa:targets-dec07-v2
+    entrypoint: ["python", "/qa/llm_stub.py"]
+    volumes:
+      # 桩服务监听 0.0.0.0 仅为让同网络的 app 容器可达；所在网络为 internal，不发布宿主端口。
+      - ./llm_stub.py:/qa/llm_stub.py:ro
+    networks: [tv2qa-net]
+    deploy:
+      resources:
+        limits: { memory: 128m, cpus: "0.25" }
+
+  db-init:
+    image: agent-eval-browser-qa:targets-dec07-v2
+    entrypoint: ["python", "scripts/init_db.py"]
+    volumes:
+      # 相对本文件向上四层即仓库根目录。
+      - ../../../../scripts/init_db.py:/app/scripts/init_db.py:ro
+      - ../../../../backend/sql/migrations:/app/backend/sql/migrations:ro
+    environment:
+      - PGHOST=postgres
+      - PGPORT=5432
+      - PGUSER=tv2qa_owner
+      - PGPASSWORD=${TV2QA_PGPASSWORD:?TV2QA_PGPASSWORD is required}
+      - MEMORY_PGDATABASE=agent_memory
+      - BUSINESS_PGDATABASE=agent_business
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [tv2qa-net]
+    restart: "no"
+
+  app:
+    image: agent-eval-browser-qa:targets-dec07-v2
+    volumes:
+      - ../../../../backend/travel_v2:/app/backend/travel_v2:ro
+      - ../../../../backend/sql/migrations:/app/backend/sql/migrations:ro
+    environment:
+      - PGHOST=postgres
+      - PGPORT=5432
+      - PGUSER=tv2qa_owner
+      - PGPASSWORD=${TV2QA_PGPASSWORD:?TV2QA_PGPASSWORD is required}
+      - MEMORY_PGDATABASE=agent_memory
+      - BUSINESS_PGDATABASE=agent_business
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - AUTH_REDIS_HOST=auth-redis
+      - AUTH_REDIS_PORT=6379
+      - REDIS_BROKER_HOST=redis-broker
+      - REDIS_BROKER_PORT=6379
+      - API_KEY=${TV2QA_API_KEY:?TV2QA_API_KEY is required}
+      - JWT_SECRET=${TV2QA_JWT_SECRET:?TV2QA_JWT_SECRET is required}
+      - GATEWAY_TRUST_SECRET=${TV2QA_GATEWAY_TRUST_SECRET:?TV2QA_GATEWAY_TRUST_SECRET is required}
+      - ALLOW_UNAUTHENTICATED=false
+      # 桩服务的占位密钥，只在本隔离网络内有效，不是真实凭据。
+      - LLM_BASE_URL=http://llm-stub:18080/v1
+      - LLM_API_KEY=tv2qa-stub
+      - OPENAI_BASE_URL=http://llm-stub:18080/v1
+      - OPENAI_API_KEY=tv2qa-stub
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      auth-redis:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+    networks: [tv2qa-net]
+    deploy:
+      resources:
+        limits: { memory: 1536m, cpus: "1.5" }
+
+  apisix:
+    image: apache/apisix:3.13.0-debian
+    ports:
+      - "127.0.0.1:29080:9080"
+    volumes:
+      - ../../../../apisix/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
+      - ../../../../apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+      - ../../../../apisix/plugins:/usr/local/apisix/custom_plugins/apisix/plugins:ro
+    depends_on:
+      - app
+    networks: [tv2qa-net, tv2qa-edge]
+    deploy:
+      resources:
+        limits: { memory: 384m, cpus: "0.5" }

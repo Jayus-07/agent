@@ -7,6 +7,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import { Package } from 'lucide-react'
+import { createIdempotencyKey } from '@/api/client'
 import {
   acceptOffer,
   claimConversation,
@@ -18,6 +19,8 @@ import {
   getConversationEvents,
   getHandoffMessages,
   getHandoffQueue,
+  getAgentReplyOperationStatus,
+  getMyStatus,
   getPendingProposal,
   listMyOffers,
   sendAgentMessage,
@@ -28,6 +31,11 @@ import {
   type OfferItem,
   type PendingProposal,
 } from './api'
+import {
+  clearPendingReplyRecovery,
+  readPendingReplyRecoveries,
+  savePendingReplyRecovery,
+} from './reply-recovery'
 import { useAgentSocket } from './useAgentSocket'
 import { AgentStatusBar, NotificationCenter, type NoticeItem } from './AgentTopBar'
 import TransferDialog from './TransferDialog'
@@ -90,6 +98,31 @@ export default function WorkbenchPage() {
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
   const queueRequestRef = useRef(0)
   const offersRequestRef = useRef(0)
+  const pendingAgentRepliesRef = useRef(new Map<string, {
+    content: string
+    idempotencyKey: string
+  }>())
+  const [, setPendingAgentReplyVersion] = useState(0)
+  const recoveredAgentRepliesRef = useRef(new Map<string, {
+    idempotencyKey: string
+    status: 'checking' | 'unknown'
+  }>())
+  const checkingRecoveredRepliesRef = useRef(new Set<string>())
+  const [, setRecoveredAgentReplyVersion] = useState(0)
+  const [replyRecoveryReady, setReplyRecoveryReady] = useState(false)
+  const [sendingReplyConversations, setSendingReplyConversations] = useState<Set<string>>(
+    () => new Set(),
+  )
+  const sendingReplyConversationsRef = useRef(new Set<string>())
+  const sendingReply = selectedId
+    ? sendingReplyConversations.has(selectedId)
+    : false
+  const pendingAgentReply = selectedId
+    ? pendingAgentRepliesRef.current.get(selectedId) ?? null
+    : null
+  const recoveredAgentReply = selectedId
+    ? recoveredAgentRepliesRef.current.get(selectedId) ?? null
+    : null
 
   const refreshQueue = useCallback(() => {
     const request = ++queueRequestRef.current
@@ -173,6 +206,110 @@ export default function WorkbenchPage() {
   const pushNotice = useCallback((n: Omit<NoticeItem, 'id' | 'at'>) => {
     setNotices((prev) => [{ ...n, id: crypto.randomUUID(), at: Date.now() }, ...prev].slice(0, 30))
   }, [])
+
+  const setRecoveredAgentReply = useCallback((
+    conversationId: string,
+    reply: { idempotencyKey: string; status: 'checking' | 'unknown' } | null,
+  ) => {
+    if (reply) recoveredAgentRepliesRef.current.set(conversationId, reply)
+    else recoveredAgentRepliesRef.current.delete(conversationId)
+    setRecoveredAgentReplyVersion((version) => version + 1)
+  }, [])
+
+  const setConversationReplySending = useCallback((
+    conversationId: string,
+    sending: boolean,
+  ) => {
+    const next = new Set(sendingReplyConversationsRef.current)
+    if (sending) next.add(conversationId)
+    else next.delete(conversationId)
+    sendingReplyConversationsRef.current = next
+    setSendingReplyConversations(next)
+  }, [])
+
+  const checkRecoveredAgentReply = useCallback(async (conversationId: string) => {
+    const saved = recoveredAgentRepliesRef.current.get(conversationId)
+    if (!saved || checkingRecoveredRepliesRef.current.has(conversationId)) return
+    checkingRecoveredRepliesRef.current.add(conversationId)
+    setRecoveredAgentReply(conversationId, {
+      idempotencyKey: saved.idempotencyKey,
+      status: 'checking',
+    })
+
+    try {
+      const currentAgent = await getMyStatus()
+      const result = await getAgentReplyOperationStatus(
+        conversationId,
+        currentAgent.agent_id,
+        saved.idempotencyKey,
+      )
+      if (
+        result.operation === 'cs_agent_message_send'
+        && result.status === 'succeeded'
+        && result.has_result
+      ) {
+        clearPendingReplyRecovery(conversationId)
+        setRecoveredAgentReply(conversationId, null)
+        if (selectedRef.current === conversationId) reloadSelected(conversationId)
+        pushNotice({
+          level: 'info',
+          text: '上一条人工回复已确认提交；打开会话记录核对内容。',
+          conversationId,
+        })
+        return
+      }
+      if (
+        result.operation === 'cs_agent_message_send'
+        && result.status === 'failed'
+        && !result.has_result
+        && Boolean(result.error_code)
+        && result.error_code !== 'IDEMPOTENCY_UNCERTAIN'
+      ) {
+        clearPendingReplyRecovery(conversationId)
+        setRecoveredAgentReply(conversationId, null)
+        pushNotice({
+          level: 'warn',
+          text: '上一条人工回复已确认未提交；正文未保存在浏览器，请重新输入后发送。',
+          conversationId,
+        })
+        return
+      }
+    } catch {
+      // 404、503、登录状态变化和网络错误均是“无法确认”，不推断为失败。
+    } finally {
+      checkingRecoveredRepliesRef.current.delete(conversationId)
+    }
+
+    setRecoveredAgentReply(conversationId, {
+      idempotencyKey: saved.idempotencyKey,
+      status: 'unknown',
+    })
+    pushNotice({
+      level: 'warn',
+      text: '上一条人工回复状态仍无法确认；系统未重发。请稍后重新查询状态。',
+      conversationId,
+    })
+  }, [pushNotice, reloadSelected, setRecoveredAgentReply])
+
+  useEffect(() => {
+    const recoveries = readPendingReplyRecoveries()
+    for (const recovery of recoveries) {
+      recoveredAgentRepliesRef.current.set(recovery.conversationId, {
+        idempotencyKey: recovery.idempotencyKey,
+        status: 'checking',
+      })
+    }
+    if (recoveries.length) setRecoveredAgentReplyVersion((version) => version + 1)
+    setReplyRecoveryReady(true)
+  }, [])
+
+  useEffect(() => {
+    if (!replyRecoveryReady) return
+    const recoveries = [...recoveredAgentRepliesRef.current.keys()]
+    for (const conversationId of recoveries) {
+      void checkRecoveredAgentReply(conversationId)
+    }
+  }, [checkRecoveredAgentReply, replyRecoveryReady])
 
   const refreshOffers = useCallback(() => {
     const request = ++offersRequestRef.current
@@ -371,6 +508,8 @@ export default function WorkbenchPage() {
       // 同步置位：晚到的旧会话响应据此丢弃，防竞态覆盖新选中会话
       selectedRef.current = conversationId
       setSelectedId(conversationId)
+      const pendingReply = pendingAgentRepliesRef.current.get(conversationId)
+      if (pendingReply) setInput(pendingReply.content)
       setMessages([])
       setDetail(null)
       lastIdRef.current = 0
@@ -459,23 +598,90 @@ export default function WorkbenchPage() {
   const send = useCallback(async () => {
     const cid = selectedRef.current
     const content = input.trim()
-    if (!cid || !content || handoffState === 'closed') return
+    if (!cid || handoffState === 'closed' || !replyRecoveryReady) return
+    if (sendingReplyConversationsRef.current.has(cid)) return
+
+    if (recoveredAgentRepliesRef.current.has(cid)) {
+      pushNotice({
+        level: 'warn',
+        text: '上一条人工回复仍未确认；先查询结果，系统不会自动重发。',
+        conversationId: cid,
+      })
+      return
+    }
+
+    const pending = pendingAgentRepliesRef.current.get(cid)
+    if (pending && pending.content !== content) {
+      setInput(pending.content)
+      pushNotice({
+        level: 'warn',
+        text: '上一条回复结果尚未确认，已恢复原文；先重试或确认结果，再发新回复。',
+        conversationId: cid,
+      })
+      return
+    }
+    if (!content) return
+    const operation = pending ?? {
+      content,
+      idempotencyKey: createIdempotencyKey(),
+    }
+    if (
+      !pending
+      && !savePendingReplyRecovery({
+        conversationId: cid,
+        idempotencyKey: operation.idempotencyKey,
+      })
+    ) {
+      pushNotice({
+        level: 'warn',
+        text: '浏览器暂不能保存本次回复的操作标识，未发送该回复；请检查标签页存储后重试。',
+        conversationId: cid,
+      })
+      return
+    }
+    pendingAgentRepliesRef.current.set(cid, operation)
+    setPendingAgentReplyVersion((version) => version + 1)
+    setConversationReplySending(cid, true)
     setInput('')
     try {
-      const res = await sendAgentMessage(cid, content)
-      appendMessages([
-        {
-          message_id: res.message_id,
-          sender_type: res.sender_type ?? 'human_agent',
-          content: res.content ?? content,
-          content_type: 'text',
-          created_at: res.created_at ?? new Date().toISOString(),
-        },
-      ])
+      const res = await sendAgentMessage(cid, content, operation.idempotencyKey)
+      if (selectedRef.current === cid) {
+        appendMessages([
+          {
+            message_id: res.message_id,
+            sender_type: res.sender_type ?? 'human_agent',
+            content: res.content ?? content,
+            content_type: 'text',
+            created_at: res.created_at ?? new Date().toISOString(),
+          },
+        ])
+      }
+      if (
+        pendingAgentRepliesRef.current.get(cid)?.idempotencyKey
+        === operation.idempotencyKey
+      ) {
+        pendingAgentRepliesRef.current.delete(cid)
+        setPendingAgentReplyVersion((version) => version + 1)
+      }
+      clearPendingReplyRecovery(cid)
     } catch {
-      /* 发送失败：输入不回填，避免重复点击重复发送 */
+      if (selectedRef.current === cid) setInput((draft) => draft || content)
+      pushNotice({
+        level: 'warn',
+        text: '回复结果未确认，点击“重试发送”会复用原请求标识。',
+        conversationId: cid,
+      })
+    } finally {
+      setConversationReplySending(cid, false)
     }
-  }, [appendMessages, handoffState, input])
+  }, [
+    appendMessages,
+    handoffState,
+    input,
+    pushNotice,
+    replyRecoveryReady,
+    setConversationReplySending,
+  ])
 
   const lastIntent = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -697,15 +903,16 @@ export default function WorkbenchPage() {
                 onClose={() => setCannedOpen(false)}
                 onInsert={insertIntoInput}
               />
-              <div className="flex items-end gap-2">
-                <textarea
+              <div className="flex flex-col gap-1">
+                <div className="flex items-end gap-2">
+                  <textarea
                   ref={inputRef}
                   className="min-h-14 flex-1 resize-none rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-base text-slate-900 outline-none focus:border-indigo-500 disabled:opacity-60"
                   rows={2}
                   placeholder={closed ? '会话已关闭（用户侧将收到满意度评价邀请）' : '输入回复…（Enter 发送，Shift+Enter 换行）'}
                   aria-label="回复输入框"
                   value={input}
-                  disabled={closed}
+                  disabled={closed || sendingReply || !replyRecoveryReady || Boolean(recoveredAgentReply)}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
@@ -713,15 +920,47 @@ export default function WorkbenchPage() {
                       void send()
                     }
                   }}
-                />
-                <button
+                  />
+                  <button
                   type="button"
                   className="min-h-14 rounded-xl bg-indigo-600 px-4 text-sm text-white hover:opacity-90 disabled:opacity-45"
-                  disabled={closed}
+                  disabled={closed || sendingReply || !replyRecoveryReady || Boolean(recoveredAgentReply)}
                   onClick={() => void send()}
-                >
-                  发送
-                </button>
+                  >
+                    {sendingReply
+                      ? '发送中…'
+                      : pendingAgentReply
+                        ? pendingAgentReply.content === input.trim()
+                          ? '重试发送'
+                          : '恢复待确认回复'
+                        : '发送'}
+                  </button>
+                </div>
+                {recoveredAgentReply && !sendingReply && (
+                  <div className="flex items-center gap-2 text-xs text-amber-700" role="status">
+                    <span>
+                      {recoveredAgentReply.status === 'checking'
+                        ? '正在核对上次回复状态；此期间不会重发。'
+                        : '上次回复结果暂无法确认；系统未重发，请重新查询。'}
+                    </span>
+                    {recoveredAgentReply.status === 'unknown' && selectedId && (
+                      <button
+                        type="button"
+                        className="rounded border border-amber-300 px-2 py-1 hover:bg-amber-50"
+                        onClick={() => void checkRecoveredAgentReply(selectedId)}
+                      >
+                        重新查询状态
+                      </button>
+                    )}
+                  </div>
+                )}
+                {pendingAgentReply && !sendingReply && (
+                  <p className="text-xs text-amber-700" role="status">
+                    {pendingAgentReply.content === input.trim()
+                      ? '上次发送结果未确认；重试会复用同一请求标识。'
+                      : '有未确认回复；请恢复原文后重试，再发送新内容。'}
+                  </p>
+                )}
               </div>
             </div>
           </>

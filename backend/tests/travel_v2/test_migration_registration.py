@@ -15,6 +15,7 @@ def test_travel_v2_and_model_health_migrations_run_in_safe_order() -> None:
         "096_travel_v2_revision_shares.sql",
         "097_llm_model_health_probe_source.sql",
         "101_travel_v2_trip_conversations.sql",
+        "162_travel_v2_ai_edit_pending_confirmation.sql",
     ]
     for migration in sequence:
         assert MIGRATION_TARGETS[migration] == "memory"
@@ -34,3 +35,36 @@ def test_travel_v2_template_seed_is_registered_and_runs_after_schema() -> None:
     assert names.index("129_travel_v2_template_seed.sql") > names.index(
         "084_travel_v2_schema.sql"
     )
+
+def test_ai_edit_pending_confirmation_preserves_existing_status_constraint() -> None:
+    import re
+    from pathlib import Path
+
+    migrations = Path(__file__).resolve().parents[3] / "backend" / "sql" / "migrations"
+    previous = (migrations / "095_travel_v2_ai_edit_pending_resolution.sql").read_text(
+        encoding="utf-8",
+    )
+    candidate = (migrations / "162_travel_v2_ai_edit_pending_confirmation.sql").read_text(
+        encoding="utf-8",
+    )
+
+    assert re.search(
+        r"ALTER\s+COLUMN\s+status\s+TYPE\s+VARCHAR\(32\)",
+        previous,
+        re.IGNORECASE,
+    )
+
+    def allowed_statuses(sql: str) -> set[str]:
+        constraint = re.search(
+            r"CHECK\s*\(\s*status\s+IN\s*\((.*?)\)\s*\)",
+            sql,
+            re.IGNORECASE | re.DOTALL,
+        )
+        assert constraint is not None
+        return set(re.findall(r"'([^']+)'", constraint.group(1)))
+
+    previous_statuses = allowed_statuses(previous)
+    candidate_statuses = allowed_statuses(candidate)
+    assert previous_statuses <= candidate_statuses
+    assert "pending_confirmation" in candidate_statuses - previous_statuses
+    assert max(map(len, candidate_statuses)) <= 32

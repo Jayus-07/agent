@@ -480,8 +480,8 @@ def g12_observability() -> bool:
     return fam_ok and ups > 0
 
 
-def g13_mcp() -> bool:
-    """经 APISIX 验收运行中的 MCP 服务 OAuth 发现和未授权拒绝。"""
+def g13_mcp(*, allow_legacy_mcp_during_transition: bool = False) -> bool:
+    """经 APISIX 验收 MCP OAuth；发布切换时可暂留旧兼容服务。"""
 
     def _normalized_https_url(value: str) -> str:
         parsed = urlparse(str(value or "").strip())
@@ -524,9 +524,15 @@ def g13_mcp() -> bool:
         if "mcp-domains" in active_profiles
         else frozenset(("mcp-service",))
     )
-    if active_mcp_services != expected_mcp_services:
+    allowed_mcp_services = expected_mcp_services
+    if allow_legacy_mcp_during_transition and "mcp-domains" in active_profiles:
+        allowed_mcp_services |= frozenset(("mcp-service",))
+    if (
+        not expected_mcp_services.issubset(active_mcp_services)
+        or not active_mcp_services.issubset(allowed_mcp_services)
+    ):
         missing = sorted(expected_mcp_services - active_mcp_services)
-        unexpected = sorted(active_mcp_services - expected_mcp_services)
+        unexpected = sorted(active_mcp_services - allowed_mcp_services)
         DETAIL["g13"] = (
             "mcp_topology_mismatch:"
             f"missing={','.join(missing) or 'none'};"
@@ -537,10 +543,58 @@ def g13_mcp() -> bool:
     routes = [
         (service, *MCP_SERVICE_ROUTES[service])
         for service in MCP_SERVICE_ROUTES
-        if service in active_services
+        if service in expected_mcp_services and service in active_services
     ]
     if not routes:
         DETAIL["g13"] = "running_mcp_services=none"
+        return False
+
+    expected_issuer = _normalized_https_url(
+        os.getenv("MCP_OAUTH_ISSUER_URL", "")
+    )
+    as_status, as_body = _request(
+        "GET", f"{GATEWAY}/.well-known/oauth-authorization-server",
+        timeout=15, include_platform_api_key=False,
+    )
+    try:
+        as_metadata = json.loads(as_body) if as_status == 200 else {}
+    except (TypeError, ValueError):
+        as_metadata = {}
+    expected_endpoints = {
+        name: f"{expected_issuer}/api/auth/oauth/{path}"
+        for name, path in (
+            ("authorization_endpoint", "authorize"),
+            ("token_endpoint", "token"),
+            ("registration_endpoint", "register"),
+            ("introspection_endpoint", "introspect"),
+            ("revocation_endpoint", "revoke"),
+        )
+    }
+    grant_types = (
+        as_metadata.get("grant_types_supported", [])
+        if isinstance(as_metadata, dict) else []
+    )
+    pkce_methods = (
+        as_metadata.get("code_challenge_methods_supported", [])
+        if isinstance(as_metadata, dict) else []
+    )
+    as_contract_ok = (
+        isinstance(as_metadata, dict)
+        and expected_issuer
+        and _normalized_https_url(as_metadata.get("issuer")) == expected_issuer
+        and all(
+            _normalized_https_url(as_metadata.get(name)) == endpoint
+            for name, endpoint in expected_endpoints.items()
+        )
+        and isinstance(grant_types, list)
+        and "authorization_code" in grant_types
+        and "refresh_token" in grant_types
+        and isinstance(pkce_methods, list)
+        and "S256" in pkce_methods
+        and as_metadata.get("resource_parameter_supported") is True
+    )
+    if not as_contract_ok:
+        DETAIL["g13"] = f"authorization_server_metadata={as_status}:invalid_contract"
         return False
 
     results = []
@@ -568,9 +622,6 @@ def g13_mcp() -> bool:
         resource = urlparse(resource_value)
         expected_resource = _normalized_https_url(
             os.getenv(MCP_RESOURCE_ENV[domain], "")
-        )
-        expected_issuer = _normalized_https_url(
-            os.getenv("MCP_OAUTH_ISSUER_URL", "")
         )
         authorization_servers = metadata.get("authorization_servers")
         issuer_values = authorization_servers if isinstance(
@@ -654,7 +705,7 @@ def g13_mcp() -> bool:
             f"challenge={challenge_ok} invalid_token={invalid_token_status}"
         )
 
-    DETAIL["g13"] = "; ".join(results)
+    DETAIL["g13"] = "authorization_server_metadata=200; " + "; ".join(results)
     return bool(routes) and all(
         "metadata=200 unauth=401 challenge=True invalid_token=401" in result
         for result in results
@@ -708,6 +759,11 @@ def main() -> int:
     ap.add_argument("--password", required=True)
     ap.add_argument("--no-record", action="store_true",
                     help="本地调试：跳过发布记录落库")
+    ap.add_argument(
+        "--allow-legacy-mcp-during-transition",
+        action="store_true",
+        help="仅发布切换期间允许旧 mcp-service 共存；仍只验收目标分域服务",
+    )
     args = ap.parse_args()
     started_at = time.time()
 
@@ -733,7 +789,11 @@ def main() -> int:
         ("Gate10_TaskRuntime", g10_task),
         ("Gate11_Model", lambda: g11_model(editor)),
         ("Gate12_Observability", g12_observability),
-        ("Gate13_MCP", g13_mcp),
+        ("Gate13_MCP", lambda: g13_mcp(
+            allow_legacy_mcp_during_transition=(
+                args.allow_legacy_mcp_during_transition
+            ),
+        )),
     ]
     # 配置自检（fail-fast）：checks 项必须零参可调用——#496 部署实测
     # 「g8_travel_direct 漏包 lambda → 门禁 ERROR → 部署失败」的教训，

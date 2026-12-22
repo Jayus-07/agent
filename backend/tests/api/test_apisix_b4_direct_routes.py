@@ -90,6 +90,91 @@ def test_mcp_call_routes_limit_request_body_before_protocol_service():
         assert plugins["client-control"]["max_body_size"] == 1048576
 
 
+def test_local_mcp_oauth_discovery_and_endpoints_use_limited_auth_route():
+    config = _load_config()
+    routes = {route["id"]: route for route in config["routes"]}
+
+    discovery = routes["oauth-authorization-server-metadata"]
+    assert discovery["uri"] == "/.well-known/oauth-authorization-server"
+    assert discovery["upstream_id"] == "app"
+    assert "gateway-auth" not in discovery["plugins"]
+    assert discovery["plugins"]["limit-count"]["count"] == 300
+
+    introspection = routes["oauth-token-introspection"]
+    assert introspection["uri"] == "/api/auth/oauth/introspect"
+    assert introspection["upstream_id"] == "app"
+    assert "gateway-auth" not in introspection["plugins"]
+    assert introspection["plugins"]["limit-count"]["count"] == 1800
+    assert introspection["plugins"]["client-control"]["max_body_size"] == 8192
+
+    auth = routes["auth-service"]
+    assert auth["uri"] == "/api/auth/*"
+    assert auth["plugins"]["client-control"]["max_body_size"] == 65536
+    assert auth["plugins"]["limit-count"]["count"] == 30
+
+
+def test_production_nginx_main_hosts_route_oauth_and_mcp_through_apisix():
+    import re
+
+    root = Path(__file__).resolve().parents[3]
+    nginx_dir = root / "部署" / "prod-4c8g" / "nginx"
+    expected_paths = (
+        "/api/auth/oauth/authorize",
+        "/api/auth/oauth/token",
+        "/api/auth/oauth/register/mcp-client",
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource/mcp/domains/knowledge",
+        "/mcp/domains/data",
+    )
+    excluded_paths = (
+        "/api/auth/login",
+        "/api/users/me",
+        "/mcp/domains/travel",
+        "/mcp/domains/knowledge/tools/call",
+    )
+
+    for filename in ("agent-platform.conf", "ip-entry.conf"):
+        content = (nginx_dir / filename).read_text(encoding="utf-8")
+        match = re.search(r"^\s*location\s+~\s+(.+?)\s*\{", content, re.MULTILINE)
+        assert match, f"{filename} must define a narrow MCP/OAuth route"
+        public_route = re.compile(match.group(1))
+        assert all(public_route.match(path) for path in expected_paths)
+        assert all(not public_route.match(path) for path in excluded_paths)
+        assert "proxy_pass http://127.0.0.1:9080;" in content
+        assert "proxy_set_header X-Client-IP $remote_addr;" in content
+        assert "proxy_set_header X-Forwarded-For $remote_addr;" in content
+        assert "proxy_buffering off;" in content
+        assert "access_log /var/log/nginx/agent-platform.access.log agent_mcp_safe;" in content
+
+    domain_content = (nginx_dir / "agent-platform.conf").read_text(encoding="utf-8")
+    safe_log = re.search(r"log_format\s+agent_mcp_safe\s+(.+?);", domain_content, re.DOTALL)
+    assert safe_log and "$uri" in safe_log.group(1)
+    assert all(
+        unsafe not in safe_log.group(1)
+        for unsafe in ("$request ", "$request_uri", "$args", "$query_string", "$http_referer")
+    )
+    assert "if ($scheme = http) { return 308 https://$host$request_uri; }" in domain_content
+
+
+def test_mcp_oauth_authorization_query_is_redacted_from_gateway_logs():
+    root = Path(__file__).resolve().parents[3]
+    config = yaml.safe_load((root / "apisix" / "config.yaml").read_text(encoding="utf-8"))
+    http = config["nginx_config"]
+
+    assert '"query":"$access_log_query"' in http["http"]["access_log_format"]
+    assert "map $uri $access_log_query" in http["http_configuration_snippet"]
+    assert "~^/login$ \"\";" in http["http_configuration_snippet"]
+    assert "~^/(api/)?auth/oauth/authorize$" in http["http_configuration_snippet"]
+
+    plugin = (root / "apisix" / "plugins" / "gateway-access-log.lua").read_text(
+        encoding="utf-8"
+    )
+    assert 'uri == "/login"' in plugin
+    assert 'uri == "/api/auth/oauth/authorize"' in plugin
+    assert 'uri == "/auth/oauth/authorize"' in plugin
+    assert 'query = "[redacted]"' in plugin
+
+
 def test_mcp_protocol_services_are_not_published_around_the_gateway():
     root = Path(__file__).resolve().parents[3]
     compose = yaml.safe_load(

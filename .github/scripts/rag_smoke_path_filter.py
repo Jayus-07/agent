@@ -34,6 +34,7 @@ NON_RAG_EXACT_ENTRIES = frozenset({
     "backend/infra/llm/price_page_monitor.py",
     "backend/sql/migrations/099_model_price_source_monitor.sql",
     "backend/sql/migrations/159_cs_timeout_ticket_summary_jobs.sql",
+    "backend/sql/migrations/160_mcp_local_oauth_authorization_server.sql",
     "backend/evaluation/datasets/memory_golden.manifest.json",
     "backend/evaluation/runners/travel.py",
     "backend/evaluation/datasets/travel/cases.jsonl",
@@ -88,6 +89,7 @@ PR_STATIC_ONLY_ENTRIES = frozenset({
     # MCP 身份、协议、Selector、回调和发布门禁的定向回归只跑 PR 免费检查。
     "backend/tests/api/test_agent_chat_tasks.py",
     "backend/tests/api/test_apisix_b4_direct_routes.py",
+    "backend/tests/api/test_mcp_oauth_authorization_server.py",
     "backend/tests/evaluation/test_router_candidate_eval.py",
     "backend/tests/evaluation/test_tool_selector_eval_reporting.py",
     "backend/tests/mcp_worker_revocation_task.py",
@@ -363,6 +365,11 @@ NON_AI_MIGRATION_ENTRIES = frozenset({
     # MCP 用户确认与 OAuth/OBO 凭证状态迁移，不改变模型推理或计费面。
     "backend/sql/migrations/157_mcp_user_confirmation_records.sql",
     "backend/sql/migrations/158_mcp_oauth_on_behalf_of.sql",
+    # Agent 会话失败回执（chat_sessions.failed_attempt_history，仅展示用，
+    # 不改变模型调用面）；init_db.py 已登记为 memory
+    "backend/sql/migrations/161_agent_failed_attempt_history.sql",
+    # Travel V2 AI 草案确认扩展既有请求账本，不改变模型推理或计费契约。
+    "backend/sql/migrations/162_travel_v2_ai_edit_pending_confirmation.sql",
 })
 
 

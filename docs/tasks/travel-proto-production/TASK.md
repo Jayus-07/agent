@@ -1,6 +1,6 @@
 # TASK: 旅游平台原型生产化（travel-proto-production）——原型功能全集复刻进真实前端
 
-> 创建：2026-11-01 · 状态：**执行中（T1/D0/P1/P3/P4a 已合并；P4b 已合并；T2 已合并 #262；生成输入修正已合并 #263；P2 对照完成；P5 已合并 #266（merge e6dc26b）；P6 机器侧总验收完成；2026-11-03 会话移交接手：对话窗三件套/助手列四件套/SSE run_id 真机修复/热门城市常量清单/对话窗减法+回车发送/日期追问槽+自动保存+地图分色连线，全部真机验收 + travel 域测试全绿（1472+，证据见 PROGRESS 2026-11-03 各段）；待用户逐页人工验收 + 确认提交）**
+> 创建：2026-11-01 · 状态：**执行中（D0/T1/P1/P2/P3/P4a/P4b/T2/生成输入修正/P5 均已完成；P6 普通 AI 持久草案/确认实现、离线回归及隔离 PostgreSQL 四场景已验证，当前候选 Next 普通生产构建与 loopback 启动烟测通过；真实 APISIX/登录/浏览器整页、游客分享与 Trace 对账仍未完成；未提交、未部署。详见 [P6 会话收尾接手计划](HANDOFF-P6-CLOSEOUT-20261208.md) 与 PROGRESS 最新记录）**
 > 用户需求原话（2026-11-01）：「现在的生产旅游平台不是用我的原型图，需要把原型图完全复刻到生产环境……首页点和 AI 聊聊跳转的原型图页面，相当于原型图出来用户系统外，全替换原来生产的旅游平台」；补充：「原型图不只布局，还有很多功能是原来旅游平台没有的。目前原型图是可以模拟生产，只是差后端真实数据」。
 
 ## 0. 需求解读（执行会话开工前与用户复核一遍）
@@ -112,8 +112,8 @@
 | **P4a 生成流引擎 + 工作台生成态** | useTravelPlanGeneration 单一实现（ChatPage 10/10 回归）+ `/travel/itineraries/new` 三列生成态（草稿概览/地图+生成面板+对话伴随）+ 保存 replace 进工作台；后端冲突消息可读性修复 | TravelChatPage/新 hook/新视图/trips.py | ✅ 合并 #246；真机 4+ 轮链路点测 |
 | **P4b 入口切换 + chat 废弃** | 首页输入卡/胶囊改指 `/travel/itineraries/new`；`/travel/chat` 服务端重定向（trip_id→工作台，prompt→生成态，旧链接兼容）；删 TravelChatPage（工作台已内嵌对话，移动端「对话」钮改指工作台）；测试迁移（UNKNOWN 重试/决策令牌/澄清断言迁 WorkbenchGenerate.test） | TravelHome/app/travel/chat/删 TravelChatPage | ✅ 合并 #254；旧链接兼容真机核对通过 |
 | **T2 排程车程衔接修复**（2026-11-02 根因修正） | 根因是 transit_service.schedule_day 光标未计车程，非提示词问题；车程先计到达时刻再叠加开门等待。新增5用例；上会话 travel/travel_v2 1569 passed；本轮三城真实生成、保存及自动跳转全部通过 | transit_service.py、test_schedule_travel_buffer.py（validator/前端/提示词只读不动） | ✅ 合并 #262（7fc468f），证据见 PROGRESS T2 执行记录 |
-| **P5 历史/列表/地图形态校对** | W9 抽屉/时间线样式、L1 照片卡视觉、W14 invalidateSize 校正（CDN 回退已排除）、W15 断点点测；2026-11-03 修复输入框裁切（对话宿主缺 flex 列）与只读咨询两层失败（后端 message 限长 2000→20000、extract_destination 空候选崩溃），真实页面验收通过 | HistoryPanel/TemplateCatalog/TravelV2Map/TravelV2TripWorkspace/travel.py/requirement_agent.py | ✅ 修复与验收完成待提交确认；证据见 PROGRESS 2026-11-03 续工 |
-| **P6 总验收** | 原型逐场景浏览器点测（全页面）；移动端断点；408+tsc；`devctl.bat rebuild` 运行态全链；PROGRESS 回填 F 清单 | — | 用户逐页验收 |
+| **P5 历史/列表/地图形态校对** | W9 抽屉/时间线、L1 照片卡、W14 地图、W15 断点及输入裁切/只读咨询修复 | ✅ PR #266 已合并；证据见 PROGRESS 2026-11-03 续工 |
+| **P6 总验收** | 普通 V2 AI 持久草案/确认与 T02–T05 离线回归已实施；migration 160 + 隔离 PostgreSQL 四场景、候选 Next 普通生产构建/loopback 启动烟测已通过；真实 APISIX 登录、浏览器整页、角色/视口、分享与 Trace 对账仍待验 | **实现未提交；P6 总验收 BLOCKED / UNVERIFIED**；接手计划见 HANDOFF-P6-CLOSEOUT-20261208.md |
 
 > P1/P2 先行可独立交付价值（首页焕新不依赖 P4）；P4 是体验重构核心，安排在骨架稳定后；**T1 独立于前端阶段，随时可插队执行**（后端+治理变更，与前端重构无文件交集）。
 
