@@ -9,7 +9,11 @@
     "lint": "next lint",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "test:e2e:mock": "playwright test --config=playwright.config.ts",
+    "test:e2e:acceptance": "playwright test --config=playwright.acceptance.config.ts",
+    "test:e2e:list:mock": "playwright test --config=playwright.config.ts --list",
+    "test:e2e:list:acceptance": "playwright test --config=playwright.acceptance.config.ts --list"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.101.2",
@@ -30,6 +34,7 @@
     "zustand": "^5.0.3"
   },
   "devDependencies": {
+    "@playwright/test": "1.61.0",
     "@types/leaflet": "^1.9.22",
     "@types/node": "22.20.1",
     "@types/react": "19.3.0",

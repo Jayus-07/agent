@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 2,
+  "runId": "cs-e2e-example-0001",
+  "projectName": "cs-acceptance-cs-e2e-example-0001",
+  "classification": "isolated-test",
+  "production": false,
+  "host": {
+    "dedicated": true,
+    "cpuCores": 4,
+    "memoryMiB": 8192,
+    "availableMemoryMiB": 2048
+  },
+  "domains": {
+    "customerOrigin": "https://customer.cs-e2e.example.invalid",
+    "agentOrigin": "https://agent.cs-e2e.example.invalid",
+    "gatewayOrigin": "https://api.cs-e2e.example.invalid",
+    "adminOrigin": "https://admin.cs-e2e.example.invalid",
+    "productionHostnames": ["admin.anyanyan.me", "anyanyan.me", "cs.anyanyan.me"]
+  },
+  "ports": {
+    "customer": 4310,
+    "admin": 4320,
+    "agent": 4330,
+    "gateway": 4380
+  },
+  "namespaces": {
+    "database": "cs-e2e-example-0001-database",
+    "redis": "cs-e2e-example-0001-redis",
+    "runtime": "cs-e2e-example-0001-runtime",
+    "queue": "cs-e2e-example-0001-queue"
+  },
+  "controls": {
+    "paidModelCallsDisabled": true,
+    "modelCallsDisabled": true,
+    "noModelProvidersConfigured": true,
+    "realRefundsDisabled": true,
+    "externalCallbacksDisabled": true,
+    "noSeedData": true,
+    "tenantCreatedThroughNormalFlow": true,
+    "businessGatewayMode": "sandbox",
+    "refundRequestMode": "sandbox"
+  },
+  "release": {
+    "sourceSha": "0000000000000000000000000000000000000000",
+    "gatewayConfigSha": "0000000000000000000000000000000000000000",
+    "images": {
+      "backend": {
+        "ref": "ghcr.io/example/agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sourceSha": "0000000000000000000000000000000000000000"
+      },
+      "frontend": {
+        "ref": "ghcr.io/example/agent@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "sourceSha": "0000000000000000000000000000000000000000"
+      },
+      "admin": {
+        "ref": "ghcr.io/example/agent@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "sourceSha": "0000000000000000000000000000000000000000"
+      },
+      "cs": {
+        "ref": "ghcr.io/example/agent@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "sourceSha": "0000000000000000000000000000000000000000"
+      }
+    },
+    "buildOrigins": {
+      "customerOrigin": "https://customer.cs-e2e.example.invalid",
+      "customerAdminUrl": "https://admin.cs-e2e.example.invalid",
+      "customerCsUrl": "https://agent.cs-e2e.example.invalid",
+      "agentWsOrigin": "wss://api.cs-e2e.example.invalid"
+    }
+  },
+  "infrastructureImages": {
+    "apisix": "apache/apisix@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "postgres": "pgvector/pgvector@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    "redis": "redis@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+    "pgbouncer": "edoburu/pgbouncer@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "paths": {
+    "composeEnvFile": "/srv/cs-acceptance/cs-e2e-example-0001/compose.env",
+    "runtimeEnvFile": "/srv/cs-acceptance/cs-e2e-example-0001/runtime.env",
+    "releaseManifestFile": "/srv/cs-acceptance/cs-e2e-example-0001/acceptance-images.json",
+    "evalRunsHostDir": "/srv/cs-acceptance/cs-e2e-example-0001/eval-runs"
+  }
+}

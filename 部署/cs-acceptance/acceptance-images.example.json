@@ -1,0 +1,42 @@
+{
+  "acceptanceRunId": "cs-e2e-example-0001",
+  "commit": "0000000000000000000000000000000000000000",
+  "gatewayConfigSha": "0000000000000000000000000000000000000000",
+  "images": {
+    "backend": "ghcr.io/example/agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "frontend": "ghcr.io/example/agent@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "admin": "ghcr.io/example/agent@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "cs": "ghcr.io/example/agent@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "imageSources": {
+    "backend": "0000000000000000000000000000000000000000",
+    "frontend": "0000000000000000000000000000000000000000",
+    "admin": "0000000000000000000000000000000000000000",
+    "cs": "0000000000000000000000000000000000000000"
+  },
+  "imageSizesBytes": {
+    "backend": 850000000,
+    "frontend": 210000000,
+    "admin": 200000000,
+    "cs": 220000000
+  },
+  "tags": {
+    "backend": "ghcr.io/example/agent:cs-acceptance-cs-e2e-example-0001-123456789-1-backend-0000000",
+    "frontend": "ghcr.io/example/agent:cs-acceptance-cs-e2e-example-0001-123456789-1-frontend-0000000",
+    "admin": "ghcr.io/example/agent:cs-acceptance-cs-e2e-example-0001-123456789-1-admin-0000000",
+    "cs": "ghcr.io/example/agent:cs-acceptance-cs-e2e-example-0001-123456789-1-cs-0000000"
+  },
+  "infrastructureImages": {
+    "apisix": "apache/apisix@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "postgres": "pgvector/pgvector@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    "redis": "redis@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+    "pgbouncer": "edoburu/pgbouncer@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "buildOrigins": {
+    "customerOrigin": "https://customer.cs-e2e.example.invalid",
+    "customerAdminUrl": "https://admin.cs-e2e.example.invalid",
+    "customerCsUrl": "https://agent.cs-e2e.example.invalid",
+    "agentWsOrigin": "wss://api.cs-e2e.example.invalid"
+  },
+  "productionHostnames": ["admin.anyanyan.me", "anyanyan.me", "cs.anyanyan.me"]
+}

@@ -1,0 +1,267 @@
+name: Build CS acceptance images
+
+on:
+  push:
+    branches:
+      - "cs-acceptance-build/**"
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Unique batch; must match the suffix of cs-acceptance-build/<run_id>
+        required: true
+        type: string
+      customer_origin:
+        description: Dedicated HTTPS customer entry origin
+        required: true
+        type: string
+      admin_origin:
+        description: Dedicated non-production HTTPS navigation origin compiled into customer UI
+        required: true
+        type: string
+      agent_origin:
+        description: Dedicated HTTPS agent and supervisor UI origin
+        required: true
+        type: string
+      gateway_ws_origin:
+        description: Dedicated WSS API gateway origin compiled into agent UI
+        required: true
+        type: string
+      apisix_image:
+        description: Pinned APISIX image from the isolated deployment profile
+        required: true
+        type: string
+      postgres_image:
+        description: Pinned PostgreSQL image from the isolated deployment profile
+        required: true
+        type: string
+      redis_image:
+        description: Pinned Redis image from the isolated deployment profile
+        required: true
+        type: string
+      pgbouncer_image:
+        description: Pinned PgBouncer image from the isolated deployment profile
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cs-acceptance-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-inputs:
+    name: Validate isolated build inputs
+    runs-on: ubuntu-latest
+    outputs:
+      run_id: ${{ steps.validate.outputs.run_id }}
+      customer_origin: ${{ steps.validate.outputs.customer_origin }}
+      admin_origin: ${{ steps.validate.outputs.admin_origin }}
+      agent_origin: ${{ steps.validate.outputs.agent_origin }}
+      gateway_ws_origin: ${{ steps.validate.outputs.gateway_ws_origin }}
+      build_origins_json: ${{ steps.validate.outputs.build_origins_json }}
+      infrastructure_images_json: ${{ steps.validate.outputs.infrastructure_images_json }}
+      production_hostnames_json: ${{ steps.validate.outputs.production_hostnames_json }}
+    steps:
+      - name: Checkout selected source ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Reject missing or production build inputs
+        id: validate
+        env:
+          CS_ACCEPTANCE_BUILD_CONFIG_JSON: ${{ vars.CS_ACCEPTANCE_BUILD_CONFIG_JSON || '' }}
+          RUN_ID: ${{ inputs.run_id }}
+          CUSTOMER_ORIGIN: ${{ inputs.customer_origin }}
+          ADMIN_ORIGIN: ${{ inputs.admin_origin }}
+          AGENT_ORIGIN: ${{ inputs.agent_origin }}
+          GATEWAY_WS_ORIGIN: ${{ inputs.gateway_ws_origin }}
+          PRODUCTION_ADMIN_ORIGIN: ${{ vars.PRODUCTION_ADMIN_URL || 'https://admin.anyanyan.me' }}
+          PRODUCTION_AGENT_ORIGIN: ${{ vars.PRODUCTION_CS_URL || 'https://cs.anyanyan.me' }}
+          PRODUCTION_WS_ORIGIN: ${{ vars.PRODUCTION_CS_WS_ORIGIN || 'wss://cs.anyanyan.me' }}
+          APISIX_IMAGE: ${{ inputs.apisix_image }}
+          POSTGRES_IMAGE: ${{ inputs.postgres_image }}
+          REDIS_IMAGE: ${{ inputs.redis_image }}
+          PGBOUNCER_IMAGE: ${{ inputs.pgbouncer_image }}
+        run: python3 部署/cs-acceptance/github_build.py validate
+
+  build-images:
+    name: Build isolated ${{ matrix.target.name }} image
+    needs: validate-inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - name: backend
+            context: .
+            file: ./Dockerfile
+            scope: backend
+          - name: frontend
+            context: ./frontend
+            file: ./frontend/Dockerfile
+            scope: frontend
+          - name: admin
+            context: ./frontend-admin
+            file: ./frontend-admin/Dockerfile
+            scope: frontend-admin
+          - name: cs
+            context: ./frontend-cs
+            file: ./frontend-cs/Dockerfile
+            scope: frontend-cs
+    steps:
+      - name: Checkout selected source ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR with job-scoped token
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Prepare unique acceptance tag and build arguments
+        id: target-config
+        env:
+          TARGET_NAME: ${{ matrix.target.name }}
+          ACCEPTANCE_RUN_ID: ${{ needs.validate-inputs.outputs.run_id }}
+          ADMIN_ORIGIN: ${{ needs.validate-inputs.outputs.admin_origin }}
+          AGENT_ORIGIN: ${{ needs.validate-inputs.outputs.agent_origin }}
+          GATEWAY_WS_ORIGIN: ${{ needs.validate-inputs.outputs.gateway_ws_origin }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image_base="ghcr.io/${GITHUB_REPOSITORY,,}"
+          short_sha="${GITHUB_SHA:0:7}"
+          image_tag="${image_base}:cs-acceptance-${ACCEPTANCE_RUN_ID}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${TARGET_NAME}-${short_sha}"
+          build_args_file="$RUNNER_TEMP/build-args.txt"
+          case "$TARGET_NAME" in
+            backend)
+              printf 'API_URL=http://apisix:9080\nGIT_COMMIT=%s\nBUILD_TIME=%s\nGIT_DIRTY=false\n' \
+                "$short_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$build_args_file"
+              ;;
+            frontend)
+              printf 'API_URL=http://apisix:9080\nNEXT_PUBLIC_ADMIN_URL=%s\nNEXT_PUBLIC_CS_URL=%s\n' \
+                "$ADMIN_ORIGIN" "$AGENT_ORIGIN" > "$build_args_file"
+              ;;
+            admin)
+              printf 'API_URL=http://apisix:9080\n' > "$build_args_file"
+              ;;
+            cs)
+              printf 'API_URL=http://apisix:9080\nNEXT_PUBLIC_WS_ORIGIN=%s\n' \
+                "$GATEWAY_WS_ORIGIN" > "$build_args_file"
+              ;;
+            *)
+              echo "Unsupported image target." >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo "image_base=$image_base"
+            echo "image_tag=$image_tag"
+            echo "build_args<<EOF"
+            cat "$build_args_file"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push only a unique acceptance tag
+        id: image
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.target.context }}
+          file: ${{ matrix.target.file }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.target-config.outputs.image_tag }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            com.agent-platform.build-channel=cs-acceptance
+          build-args: ${{ steps.target-config.outputs.build_args }}
+          cache-from: type=gha,scope=${{ matrix.target.scope }}
+          cache-to: type=gha,mode=max,scope=cs-acceptance-${{ matrix.target.scope }}
+          provenance: false
+          sbom: false
+
+      - name: Record immutable digest and compressed image size
+        env:
+          IMAGE_BASE: ${{ steps.target-config.outputs.image_base }}
+          IMAGE_TAG: ${{ steps.target-config.outputs.image_tag }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          TARGET_NAME: ${{ matrix.target.name }}
+          ACCEPTANCE_RUN_ID: ${{ needs.validate-inputs.outputs.run_id }}
+          BUILD_ORIGINS_JSON: ${{ needs.validate-inputs.outputs.build_origins_json }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect --raw "${IMAGE_BASE}@${IMAGE_DIGEST}" > "$RUNNER_TEMP/registry-manifest.json"
+          python3 部署/cs-acceptance/github_build.py record-image \
+            --component "$TARGET_NAME" \
+            --repository "$IMAGE_BASE" \
+            --tag "$IMAGE_TAG" \
+            --digest "$IMAGE_DIGEST" \
+            --source-sha "$GITHUB_SHA" \
+            --run-id "$ACCEPTANCE_RUN_ID" \
+            --registry-manifest "$RUNNER_TEMP/registry-manifest.json" \
+            --output "$RUNNER_TEMP/${TARGET_NAME}.json"
+
+      - name: Upload private per-image metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs-acceptance-metadata-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target.name }}
+          path: ${{ runner.temp }}/${{ matrix.target.name }}.json
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-manifest-artifact:
+    name: Assemble immutable acceptance manifest
+    needs: [validate-inputs, build-images]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout selected source ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download this run's image metadata
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cs-acceptance-metadata-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/acceptance-image-metadata
+          merge-multiple: true
+
+      - name: Create digest, size, source and origin manifest
+        env:
+          BUILD_ORIGINS_JSON: ${{ needs.validate-inputs.outputs.build_origins_json }}
+          INFRASTRUCTURE_IMAGES_JSON: ${{ needs.validate-inputs.outputs.infrastructure_images_json }}
+          PRODUCTION_HOSTNAMES_JSON: ${{ needs.validate-inputs.outputs.production_hostnames_json }}
+          ACCEPTANCE_RUN_ID: ${{ needs.validate-inputs.outputs.run_id }}
+        run: |
+          python3 部署/cs-acceptance/github_build.py manifest \
+            --metadata-dir "${{ runner.temp }}/acceptance-image-metadata" \
+            --run-id "$ACCEPTANCE_RUN_ID" \
+            --source-sha "$GITHUB_SHA" \
+            --output "${{ runner.temp }}/acceptance-images.json"
+
+      - name: Upload private acceptance manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs-acceptance-manifest-${{ needs.validate-inputs.outputs.run_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/acceptance-images.json
+          if-no-files-found: error
+          retention-days: 14
