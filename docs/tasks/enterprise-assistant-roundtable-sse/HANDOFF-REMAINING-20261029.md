@@ -20,7 +20,7 @@ COMPOSE_PATH_SEPARATOR=';' docker compose up -d --build app business-mock apisix
 #   后端直连 API（8000）→ 请求头 X-API-Key（worktree .env 的 API_KEY 行）
 #   BFF/网关链路（:3200/api，含 trace 查询）→ 登录换 JWT：
 #     凭据文件 C:/Users/wh/Desktop/local_super_admin-temp-password.txt（账号 local_super_admin，只在内存用）
-#   页面测试账号（已注册）：13800002029 / Aa12345678（3100 主前端）
+#   页面测试账号（已注册）：口令已轮换，账号信息不再写入仓库（3100 主前端）
 # trace 查询：GET http://127.0.0.1:3200/api/observability/traces/{trace_id}（带 JWT）
 # 限流注意：chat 路由每用户并发 3 + 30 次/分钟，压测脚本别超
 
