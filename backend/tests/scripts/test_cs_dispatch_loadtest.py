@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from scripts.cs_dispatch_loadtest import _pool_size, run_sustained, summarize
+import scripts.cs_dispatch_loadtest as loadtest
+from scripts.cs_dispatch_loadtest import _pool_size, summarize
 
 
 def test_summary_excludes_errors_from_latency_percentiles():
@@ -41,17 +43,24 @@ def test_summary_small_sample_indices_do_not_underflow():
 
 
 @pytest.mark.parametrize("rps,duration", [(20, 2), (50, 1)])
-async def test_sustained_emits_near_target_rate(rps, duration):
-    """open-loop 发射速率必须接近目标（旧串行实现达不到）。"""
+async def test_sustained_emits_near_target_rate(rps, duration, monkeypatch):
+    """open-loop 发射速率必须接近目标（旧串行实现达不到）。
+
+    发射节拍由虚拟时钟驱动：脚本里的时钟与 sleep 只在本用例内换成按节拍
+    精确推进的假实现，请求桩仍按真实时间耗 50ms。旧写法拿真实墙上时钟
+    断言，CI 负载高时 asyncio.sleep 多睡，50rps×1s 实测只发出 28 个。
+    """
 
     class _SlowClient:
-        """每个请求耗 50ms 的最小桩（不触网）。"""
+        """每个请求耗 50ms 的最小桩（不触网），并记下每次发起的真实时刻。"""
 
         def __init__(self):
             self.calls = 0
+            self.called_at = []
 
         async def get(self, url, headers=None):  # noqa: ARG002
             self.calls += 1
+            self.called_at.append(time.perf_counter())
             await asyncio.sleep(0.05)
 
             class _Resp:
@@ -59,18 +68,27 @@ async def test_sustained_emits_near_target_rate(rps, duration):
 
             return _Resp()
 
+    virtual_now = [0.0]
+
+    async def _advance(seconds):
+        virtual_now[0] += max(0.0, seconds)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(loadtest, "time", SimpleNamespace(perf_counter=lambda: virtual_now[0]))
+    monkeypatch.setattr(loadtest, "asyncio", SimpleNamespace(
+        create_task=asyncio.create_task, gather=asyncio.gather, sleep=_advance,
+        TimeoutError=asyncio.TimeoutError,
+    ))
+
     client = _SlowClient()
-    start = time.perf_counter()
-    records, emit_rps, _finish_rps = await run_sustained(
+    records, emit_rps, _finish_rps = await loadtest.run_sustained(
         client, "http://stub", {}, rps=rps, duration_s=duration,
     )
-    wall = time.perf_counter() - start
-    # 串行实现此时只能发出 ~wall/0.05 个请求（20rps×2s 串行=8 个），
-    # open-loop 应发出接近 rps×duration 的量
-    assert len(records) == pytest.approx(rps * duration, rel=0.25)
-    assert emit_rps == pytest.approx(rps, rel=0.3)
-    # open-loop 不等待响应：总耗时受发射节拍主导，远短于串行总耗时
-    assert wall < duration + len(records) * 0.05 + 1.0
+    # 节拍由时钟精确决定，浮点累计误差最多多发出一个
+    assert abs(len(records) - rps * duration) <= 1
+    assert emit_rps == pytest.approx(rps, rel=0.05)
+    # open-loop 不等待响应：全部请求在远短于串行耗时（每请求 50ms）内发起
+    assert client.called_at[-1] - client.called_at[0] < len(records) * 0.05 / 2
     assert all(status == 200 for _lat, status in records)
 
 
