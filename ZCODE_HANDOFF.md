@@ -19,7 +19,7 @@ main 工作区 tmp/ 删除为其他会话残留，未代处理
 2. **self_correction v2**：旧 rel-191e954a 实为 failed（模板注入缺陷受害轮），重评 **24/24** → publish，六进程 self_correction=2。
 3. **三大根因修复**：①供应商 temp=0 非确定性（001/004 同 sha 不同答案实锤）→ v16/v17 提示词把作答盆地做大；②RRF 标识符加成在 dense 3.0 权重下刀刃截断（023）→ 加成基准=最强单路第 1 名等效分；③**发布门禁从未评测过候选模板**（bind_prompt_versions 对草稿静默跳过、生成回落已发布版）→ EvalConfig.prompt_templates + bind_prompt_entries 显式注入。④ 查询点名来源文件时融合后只保留该文件候选（RAG_QUERY_FILE_SCOPE 可回滚）——枚举在物理上不可能。⑤ approve 被 ck 约束打 500 → _transition 补写 approved_at/published_at。
 4. **P95/小并发**：串行 12 题×5 轮 + 独立会话 3 并发×5 轮全类达标（首反馈 P95≤0.32s；rag 热 P95 总 8.0s/并发 5.4s；sql 2.7/5.5s；web 3.2s），done 率 1.0。
-5. **browser-use 验收 PASS**：3100 真实注册→企业助手页面支付问全链路正确（答案+FAQ 出处 0.92），截图 D:/tmp/agent-v17-browser-acceptance-20261029.png。测试账号 13800002029/Aa12345678。
+5. **browser-use 验收 PASS**：3100 真实注册→企业助手页面支付问全链路正确（答案+FAQ 出处 0.92），截图 D:/tmp/agent-v17-browser-acceptance-20261029.png。（当时使用的测试账号口令已轮换，账号信息不再写入仓库。）
 6. **计费复查**：归属完整（eval→tenant=eval、线上→user），9 行无归属=发布预热调用。
 
 ## 3. 剩余事项（下一会话从这里做）
